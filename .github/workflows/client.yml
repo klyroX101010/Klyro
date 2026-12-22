@@ -46,8 +46,18 @@ jobs:
             throw "Visual C++ build tools were not found"
           }
 
+          $versionMatch = Select-String -Path client/CMakeLists.txt -Pattern 'project\(KlyroClient VERSION ([0-9]+\.[0-9]+\.([0-9]+))'
+          if (-not $versionMatch) {
+            throw "Could not read the client version"
+          }
+          $versionParts = $versionMatch.Matches[0].Groups[1].Value.Split('.')
+          if ($env:GITHUB_REF -eq 'refs/heads/main' -or $env:GITHUB_REF -eq 'refs/heads/master') {
+            $versionParts[2] = ([int]$versionParts[2] + [int]$env:GITHUB_RUN_NUMBER).ToString()
+          }
+          $clientVersion = $versionParts -join '.'
+
           $vsDevCmd = Join-Path $vsPath "Common7\Tools\VsDevCmd.bat"
-          $configure = 'cmake -S client -B build/client -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DVCPKG_TARGET_TRIPLET=x64-windows-static -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake'
+          $configure = "cmake -S client -B build/client -G `"NMake Makefiles`" -DCMAKE_BUILD_TYPE=Release -DKLYRO_CLIENT_VERSION=$clientVersion -DVCPKG_TARGET_TRIPLET=x64-windows-static -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake"
           $build = 'cmake --build build/client --config Release'
           cmd.exe /d /c "`"$vsDevCmd`" -arch=x64 -host_arch=x64 && $configure && $build"
           if ($LASTEXITCODE -ne 0) {
@@ -75,9 +85,12 @@ jobs:
 
   release:
     name: Publish Windows release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
     needs: windows-client
     runs-on: windows-latest
+    concurrency:
+      group: klyro-windows-release
+      cancel-in-progress: false
     permissions:
       contents: write
 
@@ -92,32 +105,43 @@ jobs:
           path: build/client/package
 
       - name: Prepare release assets
+        id: release-assets
         shell: pwsh
         run: |
           $versionMatch = Select-String -Path client/CMakeLists.txt -Pattern 'project\(KlyroClient VERSION ([0-9]+\.[0-9]+\.[0-9]+)'
           if (-not $versionMatch) {
             throw "Could not read the client version"
           }
-          $version = $versionMatch.Matches[0].Groups[1].Value
-          $expectedTag = "v$version"
-          if ($env:GITHUB_REF_NAME -ne $expectedTag) {
-            throw "Release tag $env:GITHUB_REF_NAME does not match client version $version"
+          $versionParts = $versionMatch.Matches[0].Groups[1].Value.Split('.')
+          if ($env:GITHUB_REF -eq 'refs/heads/main' -or $env:GITHUB_REF -eq 'refs/heads/master') {
+            $versionParts[2] = ([int]$versionParts[2] + [int]$env:GITHUB_RUN_NUMBER).ToString()
+            $version = $versionParts -join '.'
+            $tag = "v$version"
+          }
+          else {
+            $version = $versionParts -join '.'
+            $tag = "v$version"
+            if ($env:GITHUB_REF_NAME -ne $tag) {
+              throw "Release tag $env:GITHUB_REF_NAME does not match client version $version"
+            }
           }
           if (-not (Test-Path build/client/package/Klyro-Setup.exe)) {
             throw "Klyro setup executable is missing"
           }
           Compress-Archive -Path build/client/package/klyro-client.exe, build/client/package/assets `
             -DestinationPath build/client/Klyro-windows-x64.zip -Force
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag" -Encoding utf8
 
       - name: Create GitHub release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release-assets.outputs.tag }}
         run: |
-          $tag = $env:GITHUB_REF_NAME
+          $tag = $env:RELEASE_TAG
           gh release view $tag *> $null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $tag --title "Klyro $tag" --generate-notes --verify-tag
+            gh release create $tag --title "Klyro $tag" --generate-notes --target $env:GITHUB_SHA
             if ($LASTEXITCODE -ne 0) {
               throw "Could not create GitHub release $tag"
             }

@@ -26,8 +26,8 @@ A C++20 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - Calibri-compatible Carlito UI font bundled with the desktop client
 - Windows builds launch directly into the GUI without a command prompt window
 - Windows artifacts include a portable folder and a native, self-contained `Klyro-Setup.exe` installer
-- Installed Windows clients check GitHub Releases at startup and automatically install newer stable versions
-- Pushing a version tag matching the client version (for example, `v1.0.0`) builds and publishes the Windows installer and portable ZIP as a GitHub release
+- Installed Windows clients check GitHub Releases at startup and show a branded progress window while downloading updates
+- Every push to `main` or `master` builds and publishes a versioned Windows release; matching `vX.Y.Z` tags can also publish releases
 - CMake builds for the backend and Windows client
 
 ## Build

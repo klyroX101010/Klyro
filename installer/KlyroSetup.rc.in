@@ -18,11 +18,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Klyro\0"
             VALUE "FileDescription", "Klyro Desktop Setup\0"
-            VALUE "FileVersion", "@KlyroClient_VERSION@\0"
+            VALUE "FileVersion", "@KLYRO_CLIENT_VERSION@\0"
             VALUE "InternalName", "Klyro-Setup\0"
             VALUE "OriginalFilename", "Klyro-Setup.exe\0"
             VALUE "ProductName", "Klyro\0"
-            VALUE "ProductVersion", "@KlyroClient_VERSION@\0"
+            VALUE "ProductVersion", "@KLYRO_CLIENT_VERSION@\0"
         END
     END
     BLOCK "VarFileInfo"

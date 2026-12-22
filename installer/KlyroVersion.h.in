@@ -1,3 +1,3 @@
 #pragma once
 
-#define KLYRO_VERSION_STRING L"@KlyroClient_VERSION@"
+#define KLYRO_VERSION_STRING L"@KLYRO_CLIENT_VERSION@"

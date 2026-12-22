@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.16)
 project(KlyroClient VERSION 1.0.0 LANGUAGES CXX C)
 
+set(KLYRO_CLIENT_VERSION "${PROJECT_VERSION}" CACHE STRING
+    "Version embedded in the client and installer")
+
 if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     add_compile_definitions(NOMINMAX)
@@ -111,7 +114,7 @@ set_target_properties(klyro-client PROPERTIES
 )
 target_compile_features(klyro-client PRIVATE cxx_std_20)
 target_compile_definitions(klyro-client PRIVATE
-    KLYRO_CLIENT_VERSION="${PROJECT_VERSION}"
+    "KLYRO_CLIENT_VERSION=\"${KLYRO_CLIENT_VERSION}\""
 )
 target_include_directories(klyro-client PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -133,7 +136,7 @@ if(KLYRO_ULTIMATE_ANTICHEAT_ENABLED)
     target_link_libraries(klyro-client PRIVATE klyro-ultimate-anticheat)
 endif()
 if(WIN32)
-    target_link_libraries(klyro-client PRIVATE Crypt32 Urlmon)
+    target_link_libraries(klyro-client PRIVATE Crypt32 Urlmon Comctl32 Ole32)
 endif()
 
 add_custom_command(TARGET klyro-client POST_BUILD

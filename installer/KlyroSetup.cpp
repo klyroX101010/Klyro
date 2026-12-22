@@ -26,6 +26,8 @@ constexpr int kDesktopShortcut = 1004;
 constexpr int kLaunchClient = 1005;
 constexpr int kStatusLabel = 1006;
 constexpr int kProgressBar = 1007;
+constexpr int kUpdateLaunchButton = 1008;
+constexpr UINT kInstallUpdateMessage = WM_APP + 1;
 constexpr COLORREF kPanelColor = RGB(17, 26, 44);
 constexpr COLORREF kWindowColor = RGB(244, 246, 250);
 constexpr COLORREF kTextColor = RGB(20, 33, 58);
@@ -47,6 +49,10 @@ HFONT g_bodyFont = nullptr;
 HFONT g_smallFont = nullptr;
 HBRUSH g_windowBrush = nullptr;
 HBRUSH g_panelBrush = nullptr;
+bool g_updateMode = false;
+fs::path g_updateInstallPath;
+
+int RunInstaller(HINSTANCE instance, int showCommand);
 
 std::wstring ErrorMessage(const std::wstring& operation, DWORD error = GetLastError())
 {
@@ -627,30 +633,9 @@ int RunUpdate(DWORD gameProcessId, const fs::path& installPath)
         }
     }
 
-    std::vector<PayloadFile> files;
-    std::wstring error;
-    if (!LoadPayload(files, error) || !InstallKlyro(installPath, false, files, error))
-    {
-        ShowError(nullptr, error);
-        return 1;
-    }
-
-    const fs::path client = installPath / L"klyro-client.exe";
-    const HINSTANCE launchResult = ShellExecuteW(nullptr, L"open", client.c_str(),
-        nullptr, installPath.c_str(), SW_SHOWNORMAL);
-    if (reinterpret_cast<INT_PTR>(launchResult) <= 32)
-    {
-        ShowError(nullptr, L"Klyro was updated, but Windows could not restart the game.");
-        return 1;
-    }
-
-    wchar_t executablePath[MAX_PATH];
-    const DWORD executableLength = GetModuleFileNameW(nullptr, executablePath, MAX_PATH);
-    if (executableLength > 0 && executableLength < MAX_PATH)
-    {
-        MoveFileExW(executablePath, nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-    }
-    return 0;
+    g_updateMode = true;
+    g_updateInstallPath = installPath;
+    return RunInstaller(GetModuleHandleW(nullptr), SW_SHOWNORMAL);
 }
 
 void SetControlFont(HWND control, HFONT font)
@@ -674,6 +659,30 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     {
     case WM_CREATE:
     {
+        if (g_updateMode)
+        {
+            CreateText(window, L"KLYRO", 35, 103, 205, 48, 0, g_titleFont);
+            CreateText(window, L"DESKTOP CLIENT", 38, 151, 200, 24, 0, g_bodyFont);
+            CreateText(window, L"Keeping your client current.", 38, 203, 205, 44,
+                0, g_smallFont);
+            CreateText(window, L"Installing Klyro update", 280, 48, 250, 38,
+                0, g_titleFont);
+            CreateText(window, L"Updating the game files...", 280, 112, 250, 22,
+                0, g_bodyFont);
+            g_statusLabel = CreateText(window, L"Preparing the update...", 280, 145,
+                250, 22, kStatusLabel, g_smallFont);
+            g_progressBar = CreateWindowExW(0, PROGRESS_CLASSW, nullptr,
+                WS_CHILD | WS_VISIBLE, 280, 177, 250, 14, window,
+                reinterpret_cast<HMENU>(kProgressBar), GetModuleHandleW(nullptr), nullptr);
+            SendMessageW(g_progressBar, PBM_SETRANGE32, 0, 100);
+            HWND launch = CreateWindowW(L"BUTTON", L"Start Klyro",
+                WS_CHILD | BS_PUSHBUTTON | WS_TABSTOP, 388, 214, 142, 34,
+                window, reinterpret_cast<HMENU>(kUpdateLaunchButton),
+                GetModuleHandleW(nullptr), nullptr);
+            SetControlFont(launch, g_bodyFont);
+            return 0;
+        }
+
         CreateText(window, L"KLYRO", 35, 115, 205, 48, 0, g_titleFont);
         CreateText(window, L"DESKTOP CLIENT", 38, 164, 200, 24, 0, g_bodyFont);
         CreateText(window, L"Your games, friends, and account.", 38, 247, 205, 44, 0, g_smallFont);
@@ -732,7 +741,55 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         return 0;
     }
 
+    case kInstallUpdateMessage:
+    {
+        std::vector<PayloadFile> files;
+        std::wstring error;
+        if (!LoadPayload(files, error)
+            || !InstallKlyro(g_updateInstallPath, false, files, error))
+        {
+            SetStatus(L"The update could not be completed.", 0);
+            ShowError(window, error);
+            ShowWindow(GetDlgItem(window, kUpdateLaunchButton), SW_SHOW);
+            return 0;
+        }
+
+        SetStatus(L"Launching the updated game...", 100);
+        const fs::path client = g_updateInstallPath / L"klyro-client.exe";
+        const HINSTANCE launchResult = ShellExecuteW(window, L"open", client.c_str(),
+            nullptr, g_updateInstallPath.c_str(), SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(launchResult) <= 32)
+        {
+            SetStatus(L"The update installed, but the game did not start.", 100);
+            ShowError(window, L"Klyro was updated, but Windows could not restart the game.");
+            ShowWindow(GetDlgItem(window, kUpdateLaunchButton), SW_SHOW);
+            return 0;
+        }
+
+        wchar_t executablePath[MAX_PATH];
+        const DWORD executableLength = GetModuleFileNameW(nullptr, executablePath, MAX_PATH);
+        if (executableLength > 0 && executableLength < MAX_PATH)
+        {
+            MoveFileExW(executablePath, nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+        DestroyWindow(window);
+        return 0;
+    }
+
     case WM_COMMAND:
+        if (g_updateMode && LOWORD(wParam) == kUpdateLaunchButton)
+        {
+            const fs::path client = g_updateInstallPath / L"klyro-client.exe";
+            const HINSTANCE launchResult = ShellExecuteW(window, L"open", client.c_str(),
+                nullptr, g_updateInstallPath.c_str(), SW_SHOWNORMAL);
+            if (reinterpret_cast<INT_PTR>(launchResult) <= 32)
+            {
+                ShowError(window, L"Windows could not start Klyro.");
+                return 0;
+            }
+            DestroyWindow(window);
+            return 0;
+        }
         if (LOWORD(wParam) == kBrowseButton)
         {
             BROWSEINFOW browseInfo{};
@@ -868,9 +925,10 @@ int RunInstaller(HINSTANCE instance, int showCommand)
         return 1;
     }
 
-    RECT bounds{0, 0, 660, 420};
+    RECT bounds{0, 0, g_updateMode ? 560 : 660, g_updateMode ? 300 : 420};
     AdjustWindowRect(&bounds, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
-    g_window = CreateWindowExW(0, windowClass.lpszClassName, L"Klyro Setup",
+    g_window = CreateWindowExW(0, windowClass.lpszClassName,
+        g_updateMode ? L"Klyro Update" : L"Klyro Setup",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, bounds.right - bounds.left, bounds.bottom - bounds.top,
         nullptr, nullptr, instance, nullptr);
@@ -881,6 +939,10 @@ int RunInstaller(HINSTANCE instance, int showCommand)
     }
     ShowWindow(g_window, showCommand);
     UpdateWindow(g_window);
+    if (g_updateMode)
+    {
+        PostMessageW(g_window, kInstallUpdateMessage, 0, 0);
+    }
 
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0)
