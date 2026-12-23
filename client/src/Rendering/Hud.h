@@ -124,7 +124,7 @@ public:
     void Panel(float x, float y, float w, float h, const glm::vec3& fill,
                float radius = 12.0f) const
     {
-        Rect(x, y, w, h, glm::vec3(0.12f, 0.14f, 0.16f), 1.0f, radius);
+        Rect(x, y, w, h, glm::vec3(0.203f, 0.207f, 0.215f), 1.0f, radius);
         Rect(x + 1.0f, y + 1.0f, w - 2.0f, h - 2.0f, fill, 1.0f,
              std::max(0.0f, radius - 1.0f));
     }
