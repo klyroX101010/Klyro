@@ -12,7 +12,9 @@ inline constexpr int kProtocolVersion = 1;
 inline constexpr wchar_t kPipePrefix[] = L"\\\\.\\pipe\\KlyroDebug-";
 inline constexpr wchar_t kDebuggerProcessName[] = L"KlyroDebugger.exe";
 // Shared key for the debugger handshake. It is public source code, so it only
-// stops casual use of the debug link. It cannot stop a determined attacker.
+// stops casual use of the debug link. The client also checks the SHA-256 hash
+// of KlyroDebugger.exe that is embedded at build time. Neither check can stop
+// a determined attacker.
 inline constexpr char kHandshakeKey[] = "klyro-debug-link-v1:8f2c1a7d6be94f0e9d3a5c7b1e2f4a6c";
 
 inline std::uint32_t RotateRight(std::uint32_t value, unsigned int count)
