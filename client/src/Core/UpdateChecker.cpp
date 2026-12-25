@@ -10,7 +10,9 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <commctrl.h>
+#include <dwmapi.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <charconv>
@@ -30,13 +32,25 @@ namespace
 {
 constexpr wchar_t kWindowClassName[] = L"KlyroUpdateWindow";
 constexpr int kCancelButton = 101;
+constexpr int kProgressControl = 102;
 constexpr UINT kUpdateFoundMessage = WM_APP + 1;
 constexpr UINT kWorkerFinishedMessage = WM_APP + 2;
 constexpr UINT_PTR kAutoCloseTimer = 1;
-constexpr COLORREF kBackgroundColor = RGB(18, 25, 42);
-constexpr COLORREF kPrimaryTextColor = RGB(238, 243, 250);
-constexpr COLORREF kMutedTextColor = RGB(154, 170, 190);
-constexpr COLORREF kAccentColor = RGB(102, 191, 255);
+constexpr UINT_PTR kMarqueeTimer = 2;
+// Matches the palette in client/src/UI/UiKit.h.
+constexpr COLORREF kBackgroundColor = RGB(9, 11, 16);
+constexpr COLORREF kSurfaceColor = RGB(19, 23, 31);
+constexpr COLORREF kSurfaceRaisedColor = RGB(26, 31, 40);
+constexpr COLORREF kSurfaceHoverColor = RGB(33, 39, 51);
+constexpr COLORREF kFieldColor = RGB(12, 15, 21);
+constexpr COLORREF kBorderColor = RGB(34, 41, 55);
+constexpr COLORREF kBorderSoftColor = RGB(26, 31, 42);
+constexpr COLORREF kAccentColor = RGB(82, 139, 255);
+constexpr COLORREF kAccentHoverColor = RGB(107, 159, 255);
+constexpr COLORREF kPrimaryTextColor = RGB(237, 242, 250);
+constexpr COLORREF kSoftTextColor = RGB(189, 199, 217);
+constexpr COLORREF kMutedTextColor = RGB(133, 148, 173);
+constexpr COLORREF kFaintTextColor = RGB(92, 105, 128);
 
 using Version = std::array<unsigned int, 3>;
 
@@ -51,12 +65,15 @@ enum class UpdateOutcome
 struct UpdateState
 {
     HWND window = nullptr;
-    HWND logo = nullptr;
+    HWND brand = nullptr;
+    HWND brandDetail = nullptr;
     HWND heading = nullptr;
     HWND detail = nullptr;
     HWND status = nullptr;
     HWND progress = nullptr;
     HWND cancelButton = nullptr;
+    int progressOffset = 0;
+    bool progressActive = true;
     std::atomic_bool cancelRequested{false};
     std::atomic_bool workerFinished{false};
     std::mutex mutex;
@@ -68,8 +85,10 @@ struct UpdateState
 
 HFONT g_headingFont = nullptr;
 HFONT g_bodyFont = nullptr;
+HFONT g_smallFont = nullptr;
 HFONT g_logoFont = nullptr;
 HBRUSH g_backgroundBrush = nullptr;
+HBRUSH g_surfaceBrush = nullptr;
 
 bool ParseVersion(const std::string& text, Version& version)
 {
@@ -439,6 +458,92 @@ HWND CreateText(HWND parent, const wchar_t* text, int x, int y, int width, int h
     return control;
 }
 
+void FillRoundedRect(HDC deviceContext, const RECT& rectangle, int radius,
+    COLORREF fill, COLORREF border)
+{
+    HBRUSH brush = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ oldBrush = SelectObject(deviceContext, brush);
+    HGDIOBJ oldPen = SelectObject(deviceContext, pen);
+    RoundRect(deviceContext, rectangle.left, rectangle.top, rectangle.right,
+        rectangle.bottom, radius * 2, radius * 2);
+    SelectObject(deviceContext, oldPen);
+    SelectObject(deviceContext, oldBrush);
+    DeleteObject(pen);
+    DeleteObject(brush);
+}
+
+void ApplyDarkTitleBar(HWND window)
+{
+    const BOOL dark = TRUE;
+    constexpr DWORD kDarkModeAttribute = 20;
+    constexpr DWORD kLegacyDarkModeAttribute = 19;
+    if (FAILED(DwmSetWindowAttribute(window, kDarkModeAttribute, &dark, sizeof(dark))))
+    {
+        DwmSetWindowAttribute(window, kLegacyDarkModeAttribute, &dark, sizeof(dark));
+    }
+}
+
+void DrawProgressTrack(const DRAWITEMSTRUCT& item, int offset, bool active)
+{
+    const RECT track = item.rcItem;
+    const int trackHeight = static_cast<int>(track.bottom - track.top);
+    FillRoundedRect(item.hDC, track, std::max(1, trackHeight / 2), kFieldColor,
+        kBorderColor);
+    if (!active)
+        return;
+    const RECT inner{track.left + 1, track.top + 1, track.right - 1, track.bottom - 1};
+    const int innerWidth = static_cast<int>(inner.right - inner.left);
+    if (innerWidth <= 0)
+        return;
+    const int segment = std::max(48, innerWidth / 4);
+    const int start = inner.left - segment + offset;
+    const int clipLeft = std::max<int>(inner.left, start);
+    const int clipRight = std::min<int>(inner.right, start + segment);
+    if (clipRight <= clipLeft)
+        return;
+    const int saved = SaveDC(item.hDC);
+    IntersectClipRect(item.hDC, clipLeft, inner.top, clipRight, inner.bottom);
+    const int innerHeight = static_cast<int>(inner.bottom - inner.top);
+    FillRoundedRect(item.hDC, inner, std::max(1, innerHeight / 2), kAccentColor,
+        kAccentColor);
+    RestoreDC(item.hDC, saved);
+}
+
+void DrawOwnerButton(const DRAWITEMSTRUCT& item, HFONT font, bool primary)
+{
+    const bool disabled = (item.itemState & ODS_DISABLED) != 0;
+    const bool pressed = (item.itemState & ODS_SELECTED) != 0;
+    COLORREF fill = kSurfaceRaisedColor;
+    COLORREF border = kBorderColor;
+    COLORREF glyph = kSoftTextColor;
+    if (primary)
+    {
+        fill = pressed ? kAccentHoverColor : kAccentColor;
+        border = kAccentColor;
+        glyph = RGB(255, 255, 255);
+    }
+    else if (pressed)
+    {
+        fill = kSurfaceHoverColor;
+        glyph = kPrimaryTextColor;
+    }
+    if (disabled)
+    {
+        fill = kSurfaceRaisedColor;
+        border = kBorderSoftColor;
+        glyph = kFaintTextColor;
+    }
+    FillRoundedRect(item.hDC, item.rcItem, 9, fill, border);
+    wchar_t text[128]{};
+    GetWindowTextW(item.hwndItem, text, 128);
+    SetBkMode(item.hDC, TRANSPARENT);
+    SetTextColor(item.hDC, glyph);
+    SelectObject(item.hDC, font);
+    RECT textRect = item.rcItem;
+    DrawTextW(item.hDC, text, -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
 void ShowFailure(UpdateState& state, const wchar_t* message)
 {
     SetWindowTextW(state.heading, L"Couldn't complete the update");
@@ -446,6 +551,10 @@ void ShowFailure(UpdateState& state, const wchar_t* message)
     SetWindowTextW(state.status, message);
     SetWindowTextW(state.cancelButton, L"Start Klyro");
     EnableWindow(state.cancelButton, TRUE);
+    state.progressActive = false;
+    KillTimer(state.window, kMarqueeTimer);
+    InvalidateRect(state.progress, nullptr, FALSE);
+    InvalidateRect(state.cancelButton, nullptr, FALSE);
     SetTimer(state.window, kAutoCloseTimer, 7000, nullptr);
 }
 
@@ -464,22 +573,25 @@ LRESULT CALLBACK UpdateWindowProcedure(HWND window, UINT message, WPARAM wParam,
     switch (message)
     {
     case WM_CREATE:
-        state->logo = CreateText(window, L"KLYRO", 34, 27, 180, 40, g_logoFont);
-        state->heading = CreateText(window, L"Checking for updates", 34, 88, 440, 30,
+        state->brand = CreateText(window, L"Klyro", 82, 24, 200, 32, g_logoFont);
+        state->brandDetail = CreateText(window, L"Desktop updater", 82, 54, 200, 18,
+            g_smallFont);
+        state->heading = CreateText(window, L"Checking for updates", 28, 92, 464, 30,
             g_headingFont);
         state->detail = CreateText(window, L"Checking for the latest Klyro version...",
-            34, 125, 440, 22, g_bodyFont);
+            28, 126, 464, 20, g_bodyFont);
         state->status = CreateText(window, L"Please wait while Klyro checks for updates.",
-            34, 158, 440, 34, g_bodyFont);
-        state->progress = CreateWindowExW(0, PROGRESS_CLASSW, nullptr,
-            WS_CHILD | WS_VISIBLE | PBS_MARQUEE, 34, 198, 440, 14, window,
-            nullptr, GetModuleHandleW(nullptr), nullptr);
-        SendMessageW(state->progress, PBM_SETMARQUEE, TRUE, 25);
+            46, 172, 428, 20, g_smallFont);
+        state->progress = CreateWindowExW(0, L"STATIC", nullptr,
+            WS_CHILD | WS_VISIBLE | SS_OWNERDRAW, 46, 204, 428, 10, window,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kProgressControl)),
+            GetModuleHandleW(nullptr), nullptr);
         state->cancelButton = CreateWindowW(L"BUTTON", L"Cancel",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP, 376, 220, 98, 30,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP, 394, 252, 98, 32,
             window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kCancelButton)),
             GetModuleHandleW(nullptr), nullptr);
         SetControlFont(state->cancelButton, g_bodyFont);
+        SetTimer(window, kMarqueeTimer, 30, nullptr);
         return 0;
 
     case kUpdateFoundMessage:
@@ -507,6 +619,7 @@ LRESULT CALLBACK UpdateWindowProcedure(HWND window, UINT message, WPARAM wParam,
                 state->cancelRequested.store(true);
                 SetWindowTextW(state->status, L"Canceling update...");
                 EnableWindow(state->cancelButton, FALSE);
+                InvalidateRect(state->cancelButton, nullptr, FALSE);
             }
             return 0;
         }
@@ -522,8 +635,29 @@ LRESULT CALLBACK UpdateWindowProcedure(HWND window, UINT message, WPARAM wParam,
             state->cancelRequested.store(true);
             SetWindowTextW(state->status, L"Canceling update...");
             EnableWindow(state->cancelButton, FALSE);
+            InvalidateRect(state->cancelButton, nullptr, FALSE);
         }
         return 0;
+
+    case WM_DRAWITEM:
+    {
+        const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+        if (item == nullptr)
+            return TRUE;
+        if (item->CtlID == kProgressControl)
+        {
+            DrawProgressTrack(*item, state != nullptr ? state->progressOffset : 0,
+                state != nullptr && state->progressActive);
+            return TRUE;
+        }
+        if (item->CtlID == kCancelButton)
+        {
+            DrawOwnerButton(*item, g_bodyFont,
+                state != nullptr && state->workerFinished.load());
+            return TRUE;
+        }
+        break;
+    }
 
     case WM_TIMER:
         if (wParam == kAutoCloseTimer)
@@ -532,16 +666,58 @@ LRESULT CALLBACK UpdateWindowProcedure(HWND window, UINT message, WPARAM wParam,
             DestroyWindow(window);
             return 0;
         }
+        if (wParam == kMarqueeTimer)
+        {
+            if (state != nullptr && state->progress != nullptr)
+            {
+                RECT progress{ };
+                GetClientRect(state->progress, &progress);
+                const int innerWidth = static_cast<int>(progress.right - progress.left) - 2;
+                if (innerWidth > 0)
+                {
+                    const int segment = std::max(48, innerWidth / 4);
+                    state->progressOffset = (state->progressOffset + 6)
+                        % (innerWidth + segment);
+                }
+                InvalidateRect(state->progress, nullptr, FALSE);
+            }
+            return 0;
+        }
         break;
+
+    case WM_PAINT:
+    {
+        PAINTSTRUCT paint{};
+        HDC deviceContext = BeginPaint(window, &paint);
+        RECT tile{28, 22, 70, 64};
+        FillRoundedRect(deviceContext, tile, 10, kAccentColor, kAccentColor);
+        SetBkMode(deviceContext, TRANSPARENT);
+        SetTextColor(deviceContext, RGB(255, 255, 255));
+        SelectObject(deviceContext, g_logoFont);
+        DrawTextW(deviceContext, L"K", -1, &tile,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        const RECT card{28, 156, 492, 236};
+        FillRoundedRect(deviceContext, card, 14, kSurfaceColor, kBorderColor);
+        EndPaint(window, &paint);
+        return 0;
+    }
 
     case WM_CTLCOLORSTATIC:
     {
         HDC deviceContext = reinterpret_cast<HDC>(wParam);
         const HWND control = reinterpret_cast<HWND>(lParam);
         SetBkMode(deviceContext, TRANSPARENT);
-        SetTextColor(deviceContext, control == state->logo
-            ? kAccentColor : control == state->status
-                ? kMutedTextColor : kPrimaryTextColor);
+        if (control == state->status)
+        {
+            SetTextColor(deviceContext, kSoftTextColor);
+            return reinterpret_cast<LRESULT>(g_surfaceBrush);
+        }
+        if (control == state->brandDetail)
+            SetTextColor(deviceContext, kMutedTextColor);
+        else if (control == state->detail)
+            SetTextColor(deviceContext, kSoftTextColor);
+        else
+            SetTextColor(deviceContext, kPrimaryTextColor);
         return reinterpret_cast<LRESULT>(g_backgroundBrush);
     }
 
@@ -575,10 +751,14 @@ bool CheckForUpdatesAndLaunch()
     g_bodyFont = CreateFontW(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    g_smallFont = CreateFontW(13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
     g_logoFont = CreateFontW(24, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
     g_backgroundBrush = CreateSolidBrush(kBackgroundColor);
+    g_surfaceBrush = CreateSolidBrush(kSurfaceColor);
 
     WNDCLASSEXW windowClass{};
     windowClass.cbSize = sizeof(windowClass);
@@ -592,14 +772,22 @@ bool CheckForUpdatesAndLaunch()
         LogUpdateFailure("Klyro updater: could not register its update window");
         DeleteObject(g_headingFont);
         DeleteObject(g_bodyFont);
+        DeleteObject(g_smallFont);
         DeleteObject(g_logoFont);
         DeleteObject(g_backgroundBrush);
+        DeleteObject(g_surfaceBrush);
+        g_headingFont = nullptr;
+        g_bodyFont = nullptr;
+        g_smallFont = nullptr;
+        g_logoFont = nullptr;
+        g_backgroundBrush = nullptr;
+        g_surfaceBrush = nullptr;
         return false;
     }
 
     UpdateState state;
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    RECT bounds{0, 0, 520, 280};
+    RECT bounds{0, 0, 520, 300};
     AdjustWindowRect(&bounds, style, FALSE);
     const int width = bounds.right - bounds.left;
     const int height = bounds.bottom - bounds.top;
@@ -613,10 +801,19 @@ bool CheckForUpdatesAndLaunch()
         LogUpdateFailure("Klyro updater: could not create its update window");
         DeleteObject(g_headingFont);
         DeleteObject(g_bodyFont);
+        DeleteObject(g_smallFont);
         DeleteObject(g_logoFont);
         DeleteObject(g_backgroundBrush);
+        DeleteObject(g_surfaceBrush);
+        g_headingFont = nullptr;
+        g_bodyFont = nullptr;
+        g_smallFont = nullptr;
+        g_logoFont = nullptr;
+        g_backgroundBrush = nullptr;
+        g_surfaceBrush = nullptr;
         return false;
     }
+    ApplyDarkTitleBar(state.window);
 
     ShowWindow(state.window, SW_SHOWNORMAL);
     UpdateWindow(state.window);
@@ -710,12 +907,16 @@ bool CheckForUpdatesAndLaunch()
     }
     DeleteObject(g_headingFont);
     DeleteObject(g_bodyFont);
+    DeleteObject(g_smallFont);
     DeleteObject(g_logoFont);
     DeleteObject(g_backgroundBrush);
+    DeleteObject(g_surfaceBrush);
     g_headingFont = nullptr;
     g_bodyFont = nullptr;
+    g_smallFont = nullptr;
     g_logoFont = nullptr;
     g_backgroundBrush = nullptr;
+    g_surfaceBrush = nullptr;
     return launchInstaller;
 }
 
