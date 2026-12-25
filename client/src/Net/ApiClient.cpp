@@ -249,7 +249,7 @@ ApiResult ApiClient::FetchMe()
 
 ApiResult ApiClient::FetchGames()
 {
-    ApiResult result = Request("GET", "/api/v1/games?limit=100");
+    ApiResult result = Request("GET", "/api/v1/games?limit=100", {}, true);
     m_Games.clear();
     if (result.ok && result.data.contains("games"))
     {
@@ -289,6 +289,17 @@ ApiResult ApiClient::ToggleGameFavorite(long long gameId)
         return {false, 0, "Invalid game ID", nlohmann::json::object()};
     return Request("POST", "/api/v1/games/" + std::to_string(gameId) + "/favorite",
                    {}, true);
+}
+
+ApiResult ApiClient::SubmitReport(const std::string& targetType, long long targetId,
+                                  const std::string& reason)
+{
+    if ((targetType != "user" && targetType != "game" &&
+         targetType != "asset" && targetType != "message") || targetId <= 0)
+        return {false, 0, "Invalid report target", nlohmann::json::object()};
+    return Request("POST", "/api/v1/reports",
+                   {{"targetType", targetType}, {"targetId", targetId},
+                    {"reason", reason}}, true);
 }
 
 ApiResult ApiClient::FetchDiscovery()

@@ -487,6 +487,14 @@ static int RunApp()
     bool marketplaceSelected = false;
     std::string pageStatus;
     bool pageStatusIsError = false;
+    bool reportOpen = false;
+    std::string reportTargetType;
+    long long reportTargetId = 0;
+    std::string reportTargetLabel;
+    std::string reportReason;
+    std::string reportFeedback;
+    bool reportFeedbackIsError = false;
+    std::map<long long, int> myGameRatings;
     ClientSettings clientSettings;
     std::string settingsError;
     if (!LoadClientSettings(clientSettings, settingsError))
@@ -1215,6 +1223,53 @@ static int RunApp()
         }
     };
 
+    auto submitReport = [&]()
+    {
+        reportFeedback.clear();
+        reportFeedbackIsError = false;
+        if (reportTargetId <= 0 ||
+            (reportTargetType != "game" && reportTargetType != "user"))
+        {
+            reportFeedback = reportOpen
+                ? "Choose a game or player to report"
+                : "Select a player to report";
+            reportFeedbackIsError = true;
+            return;
+        }
+        const auto firstNonSpace = reportReason.find_first_not_of(" \t\r\n");
+        if (firstNonSpace == std::string::npos)
+        {
+            reportFeedback = "Describe the problem before you submit";
+            reportFeedbackIsError = true;
+            return;
+        }
+        const auto lastNonSpace = reportReason.find_last_not_of(" \t\r\n");
+        const std::string reason =
+            reportReason.substr(firstNonSpace, lastNonSpace - firstNonSpace + 1);
+        const ApiResult result = api.SubmitReport(reportTargetType, reportTargetId, reason);
+        if (!result.ok)
+        {
+            reportFeedback = result.message.empty()
+                ? "The report could not be submitted"
+                : result.message;
+            reportFeedbackIsError = true;
+            return;
+        }
+        reportFeedback = "Report submitted for moderator review";
+        reportFeedbackIsError = false;
+        reportReason.clear();
+        reportTargetId = 0;
+        reportTargetType.clear();
+        reportTargetLabel.clear();
+        if (reportOpen)
+        {
+            reportOpen = false;
+            pageStatus = "Report submitted for moderator review";
+            pageStatusIsError = false;
+        }
+        pageTextField = -1;
+    };
+
     // Sky / lighting settings
     const glm::vec3 ambientSky(0.45f, 0.45f, 0.70f);     // colour of the light coming from above
     const glm::vec3 groundBounce(0.25f, 0.30f, 0.22f);   // colour of light bounced up from the ground
@@ -1516,6 +1571,19 @@ static int RunApp()
         const float menuSettingsRowY = menuNavHeight + 34.0f * ui;
         const float menuSettingsToggleX = screenWidth - menuMargin - 120.0f * ui;
         const float menuSettingsToggleY = menuSettingsRowY + 12.0f * ui;
+        const float menuReportTitleY = menuNavHeight + 16.0f * ui;
+        const float menuReportSubtitleY = menuNavHeight + 42.0f * ui;
+        const float menuReportRowsY = menuNavHeight + 72.0f * ui;
+        const float menuReportRowHeight = 44.0f * ui;
+        const float menuReportInputX = menuMargin;
+        const float menuReportInputW = screenWidth - 2.0f * menuMargin;
+        const float menuReportInputH = 76.0f * ui;
+        const float menuReportSubmitH = 42.0f * ui;
+        const float menuReportSubmitW = 190.0f * ui;
+        const float menuReportSubmitX = screenWidth - menuMargin - menuReportSubmitW;
+        const float menuReportSubmitY = screenHeight - menuMargin - menuReportSubmitH;
+        const float menuReportInputY =
+            menuReportSubmitY - 12.0f * ui - menuReportInputH;
 
         const float chatX = 12.0f * ui;
         const float chatY = btnY + btnSize + 10.0f * ui;
@@ -1559,6 +1627,14 @@ static int RunApp()
                 }
             }
         }
+        std::vector<const nlohmann::json*> menuReportPlayers;
+        for (const auto& entry : menuPlayerList)
+        {
+            if (!entry.is_object() || entry.value("isSelf", false) ||
+                entry.value("userId", 0LL) <= 0)
+                continue;
+            menuReportPlayers.push_back(&entry);
+        }
         const int maxMenuPlayerScroll = std::max(
             0, static_cast<int>(menuPlayerList.size()) -
                    static_cast<int>(menuVisiblePlayers));
@@ -1572,6 +1648,14 @@ static int RunApp()
 
         // --- Escape: close chat, otherwise open/close the menu ---
         bool escapeDown = window.IsKeyDown(GLFW_KEY_ESCAPE);
+        if (escapeDown && !escapeWasDown && homeScreen && reportOpen)
+        {
+            reportOpen = false;
+            reportReason.clear();
+            reportFeedback.clear();
+            reportFeedbackIsError = false;
+            pageTextField = -1;
+        }
         if (escapeDown && !escapeWasDown && !homeScreen)
         {
             if (rebindingAction >= 0)
@@ -1587,6 +1671,7 @@ static int RunApp()
             else
             {
                 menuOpen = !menuOpen;
+                pageTextField = -1;
                 if (menuOpen)
                 {
                     menuTab = 1;
@@ -1643,6 +1728,9 @@ static int RunApp()
                 studioProject.script.begin(), studioProject.script.end(), '\n'));
             studioScriptScroll = std::max(0, lineCount - 4);
         }
+        if (pageTextField == 8 && enterPressed &&
+            (reportOpen || (menuOpen && menuTab == 3)))
+            submitReport();
         slashWasDown = slashDown;
         enterWasDown = enterDown;
 
@@ -1656,8 +1744,15 @@ static int RunApp()
                 if (mousePosition.y >= chromeHeight &&
                     mousePosition.y <= menuNavHeight)
                 {
-                    menuTab = std::clamp(
+                    const int nextTab = std::clamp(
                         static_cast<int>(mousePosition.x / menuTabWidth), 0, 5);
+                    if (nextTab != menuTab)
+                    {
+                        pageTextField = -1;
+                        reportFeedback.clear();
+                        reportFeedbackIsError = false;
+                    }
+                    menuTab = nextTab;
                 }
                 else if (menuTab == 0 &&
                          inside(menuHomeButtonX, menuResumeY, menuHomeButtonWidth,
@@ -1673,6 +1768,7 @@ static int RunApp()
                     menuOpen = false;
                     chatOpen = false;
                     homeScreen = true;
+                    pageTextField = -1;
                 }
                 else if (menuTab == 1)
                 {
@@ -1829,6 +1925,44 @@ static int RunApp()
                         }
                     }
                 }
+                else if (menuTab == 3)
+                {
+                    if (inside(menuReportInputX, menuReportInputY,
+                               menuReportInputW, menuReportInputH))
+                    {
+                        pageTextField = 8;
+                    }
+                    else
+                    {
+                        const size_t rowCapacity = static_cast<size_t>(std::max(
+                            1.0f, std::floor((menuReportInputY - 28.0f * ui -
+                                              menuReportRowsY) /
+                                             menuReportRowHeight)));
+                        const size_t rowCount =
+                            std::min(rowCapacity, menuReportPlayers.size());
+                        for (size_t row = 0; row < rowCount; ++row)
+                        {
+                            const float rowY = menuReportRowsY +
+                                static_cast<float>(row) * menuReportRowHeight;
+                            if (!inside(menuMargin, rowY,
+                                        screenWidth - 2.0f * menuMargin,
+                                        menuReportRowHeight - 4.0f * ui))
+                                continue;
+                            const auto& entry = *menuReportPlayers[row];
+                            reportTargetType = "user";
+                            reportTargetId = entry.value("userId", 0LL);
+                            reportTargetLabel = entry.value("displayName",
+                                entry.value("username", std::string("Player")));
+                            reportFeedback.clear();
+                            reportFeedbackIsError = false;
+                            pageTextField = 8;
+                            break;
+                        }
+                        if (inside(menuReportSubmitX, menuReportSubmitY,
+                                   menuReportSubmitW, menuReportSubmitH))
+                            submitReport();
+                    }
+                }
                 mousePressed = false;
             }
             else if (inside(menuBtnX, btnY, btnSize, btnSize))
@@ -1837,6 +1971,7 @@ static int RunApp()
                 menuTab = 1;
                 menuPlayerScroll = 0;
                 chatOpen = false;
+                pageTextField = -1;
                 mousePressed = false;
             }
             else if (inside(chatBtnX, btnY, btnSize, btnSize))
@@ -1924,7 +2059,7 @@ static int RunApp()
                 }
                 if (chatInput.size() > chatMaxInput) chatInput.resize(chatMaxInput);
             }
-            else if (homeScreen && pageTextField >= 0)
+            else if (pageTextField >= 0 && (homeScreen || menuOpen))
             {
                 std::string* field = nullptr;
                 switch (pageTextField)
@@ -1937,6 +2072,7 @@ static int RunApp()
                 case 5: field = &gameDescriptionInput; break;
                 case 6: field = &studioProject.name; break;
                 case 7: field = &studioProject.script; break;
+                case 8: field = &reportReason; break;
                 default: break;
                 }
                 if (field)
@@ -1951,7 +2087,8 @@ static int RunApp()
                                              pageTextField == 2 || pageTextField == 4 ? 100 :
                                              pageTextField == 3 || pageTextField == 5 ? 2000 :
                                              pageTextField == 6 ? 80 :
-                                             pageTextField == 7 ? 16384 : 0;
+                                             pageTextField == 7 ? 16384 :
+                                             pageTextField == 8 ? 400 : 0;
                     if (field->size() > maxLength)
                         field->resize(maxLength);
                 }
@@ -1973,7 +2110,7 @@ static int RunApp()
             {
                 chatInput.pop_back();
             }
-            else if (homeScreen && pageTextField >= 0)
+            else if (pageTextField >= 0 && (homeScreen || menuOpen))
             {
                 std::string* field = nullptr;
                 switch (pageTextField)
@@ -1986,6 +2123,7 @@ static int RunApp()
                 case 5: field = &gameDescriptionInput; break;
                 case 6: field = &studioProject.name; break;
                 case 7: field = &studioProject.script; break;
+                case 8: field = &reportReason; break;
                 default: break;
                 }
                 if (field && !field->empty())
@@ -2371,6 +2509,7 @@ static int RunApp()
                         {
                             authScreen = false;
                             homeScreen = true;
+                            myGameRatings.clear();
                             const bool sessionSaved = saveAuthSession();
                             authStatus = sessionSaved ? "Signed in" :
                                 "Sign-in will not be remembered on this device";
@@ -2392,6 +2531,7 @@ static int RunApp()
                     {
                         authScreen = false;
                         homeScreen = true;
+                        myGameRatings.clear();
                         const bool sessionSaved = saveAuthSession();
                         authStatus = sessionSaved ? "Signed in" :
                             "Sign-in will not be remembered on this device";
@@ -2474,6 +2614,36 @@ static int RunApp()
         const int dashboardVisibleGames = std::max(
             1, static_cast<int>((dashboardActualLowerHeight - 62.0f * ui) /
                                 dashboardRowHeight));
+        const bool dashboardShowGameActions = dashboardRecentWidth >= 300.0f * ui;
+        const bool dashboardShowGameSummary = dashboardRecentWidth >= 430.0f * ui;
+        const float dashboardActionHeight = 20.0f * ui;
+        const float dashboardActionOffsetY = 3.0f * ui;
+        const float dashboardRateSlotW = 18.0f * ui;
+        const float dashboardRateBoxW = 16.0f * ui;
+        const float dashboardFavW = 48.0f * ui;
+        const float dashboardReportW = 58.0f * ui;
+        const float dashboardActionRight = cardStartX + dashboardRecentWidth - 10.0f * ui;
+        const float dashboardReportX = dashboardActionRight - dashboardReportW;
+        const float dashboardFavX = dashboardReportX - 6.0f * ui - dashboardFavW;
+        const float dashboardRateX = dashboardFavX - 8.0f * ui - dashboardRateSlotW * 5.0f;
+        const float reportPanelWidth = std::min(
+            540.0f * ui, static_cast<float>(screenWidth) - 48.0f * ui);
+        const float reportPanelHeight = 276.0f * ui;
+        const float reportPanelX =
+            (static_cast<float>(screenWidth) - reportPanelWidth) * 0.5f;
+        const float reportPanelY =
+            (static_cast<float>(screenHeight) - reportPanelHeight) * 0.5f;
+        const float reportInputX = reportPanelX + 24.0f * ui;
+        const float reportInputY = reportPanelY + 108.0f * ui;
+        const float reportInputW = reportPanelWidth - 48.0f * ui;
+        const float reportInputH = 60.0f * ui;
+        const float reportButtonW = 150.0f * ui;
+        const float reportButtonH = 38.0f * ui;
+        const float reportButtonY =
+            reportPanelY + reportPanelHeight - 22.0f * ui - reportButtonH;
+        const float reportCancelX = reportInputX;
+        const float reportSubmitX =
+            reportPanelX + reportPanelWidth - 24.0f * ui - reportButtonW;
         const float avatarButtonX = static_cast<float>(screenWidth) - 54.0f * ui;
         const float notificationButtonX = avatarButtonX - 54.0f * ui;
         const float studioToolbarX = cardStartX + 16.0f;
@@ -2614,6 +2784,36 @@ static int RunApp()
         }
 #endif
 
+        if (!authScreen && homeScreen && reportOpen && mousePressed)
+        {
+            if (mousePosition.x >= reportInputX &&
+                mousePosition.x <= reportInputX + reportInputW &&
+                mousePosition.y >= reportInputY &&
+                mousePosition.y <= reportInputY + reportInputH)
+            {
+                pageTextField = 8;
+            }
+            else if (mousePosition.x >= reportSubmitX &&
+                     mousePosition.x <= reportSubmitX + reportButtonW &&
+                     mousePosition.y >= reportButtonY &&
+                     mousePosition.y <= reportButtonY + reportButtonH)
+            {
+                submitReport();
+            }
+            else if (mousePosition.x >= reportCancelX &&
+                     mousePosition.x <= reportCancelX + reportButtonW &&
+                     mousePosition.y >= reportButtonY &&
+                     mousePosition.y <= reportButtonY + reportButtonH)
+            {
+                reportOpen = false;
+                reportReason.clear();
+                reportFeedback.clear();
+                reportFeedbackIsError = false;
+                pageTextField = -1;
+            }
+            mousePressed = false;
+        }
+
         if (!authScreen && homeScreen && mousePressed)
         {
             if (mousePosition.y >= 12.0f * ui &&
@@ -2744,6 +2944,29 @@ static int RunApp()
                 for (size_t i = 0; i < pageUsers.size() && i < 4; ++i)
                 {
                     const float rowY = 226.0f + static_cast<float>(i) * 38.0f;
+                    const float searchReportX = cardStartX + 20.0f + 384.0f;
+                    if (mousePosition.x >= searchReportX &&
+                        mousePosition.x <= searchReportX + 70.0f &&
+                        mousePosition.y >= rowY && mousePosition.y <= rowY + 30.0f)
+                    {
+                        if (pageUsers[i].value("id", 0LL) != api.CurrentUser().id)
+                        {
+                            reportOpen = true;
+                            reportTargetType = "user";
+                            reportTargetId = pageUsers[i].value("id", 0LL);
+                            const std::string displayName =
+                                pageUsers[i].value("displayName", std::string(""));
+                            const std::string username =
+                                pageUsers[i].value("username", std::string("User"));
+                            reportTargetLabel = displayName.empty() ? username : displayName;
+                            reportReason.clear();
+                            reportFeedback.clear();
+                            reportFeedbackIsError = false;
+                            pageTextField = 8;
+                        }
+                        mousePressed = false;
+                        break;
+                    }
                     if (mousePosition.x >= leftActionX && mousePosition.x <= leftActionX + 78.0f &&
                         mousePosition.y >= rowY && mousePosition.y <= rowY + 30.0f)
                     {
@@ -2765,6 +2988,30 @@ static int RunApp()
                             pageStatus = result.message;
                             pageStatusIsError = true;
                         }
+                        break;
+                    }
+                }
+                const float friendReportX = cardStartX + contentWidth - 86.0f;
+                for (size_t i = 0; i < pageFriends.size() && i < 4; ++i)
+                {
+                    const float rowY = 184.0f + static_cast<float>(i) * 36.0f;
+                    if (mousePosition.x >= friendReportX &&
+                        mousePosition.x <= friendReportX + 70.0f &&
+                        mousePosition.y >= rowY - 4.0f &&
+                        mousePosition.y <= rowY + 22.0f)
+                    {
+                        reportOpen = true;
+                        reportTargetType = "user";
+                        reportTargetId = pageFriends[i].value("id", 0LL);
+                        const std::string displayName =
+                            pageFriends[i].value("displayName", std::string(""));
+                        const std::string username =
+                            pageFriends[i].value("username", std::string("Friend"));
+                        reportTargetLabel = displayName.empty() ? username : displayName;
+                        reportReason.clear();
+                        reportFeedback.clear();
+                        reportFeedbackIsError = false;
+                        pageTextField = 8;
                         break;
                     }
                 }
@@ -3441,6 +3688,14 @@ static int RunApp()
                     authScreen = true;
                     homeScreen = true;
                     loginPassword.clear();
+                    myGameRatings.clear();
+                    reportOpen = false;
+                    reportTargetId = 0;
+                    reportTargetType.clear();
+                    reportTargetLabel.clear();
+                    reportReason.clear();
+                    reportFeedback.clear();
+                    reportFeedbackIsError = false;
 #ifdef KLYRO_HAS_ULTIMATE_ANTICHEAT
                     showDeviceConsent = false;
                     deviceConsentDecided = false;
@@ -3474,7 +3729,79 @@ static int RunApp()
                         mousePosition.y > rowY + dashboardRowHeight - 4.0f * ui)
                         continue;
 
-                    const long long launchedGameId = dashboardGames[i]->id;
+                    const KlyroGame selectedGame = *dashboardGames[i];
+                    if (dashboardShowGameActions &&
+                        mousePosition.y >= rowY + dashboardActionOffsetY &&
+                        mousePosition.y <= rowY + dashboardActionOffsetY + dashboardActionHeight)
+                    {
+                        if (mousePosition.x >= dashboardReportX &&
+                            mousePosition.x <= dashboardReportX + dashboardReportW)
+                        {
+                            reportOpen = true;
+                            reportTargetType = "game";
+                            reportTargetId = selectedGame.id;
+                            reportTargetLabel = selectedGame.name;
+                            reportReason.clear();
+                            reportFeedback.clear();
+                            reportFeedbackIsError = false;
+                            pageTextField = 8;
+                            mousePressed = false;
+                            break;
+                        }
+                        if (mousePosition.x >= dashboardFavX &&
+                            mousePosition.x <= dashboardFavX + dashboardFavW)
+                        {
+                            const ApiResult favoriteResult =
+                                api.ToggleGameFavorite(selectedGame.id);
+                            if (favoriteResult.ok)
+                            {
+                                const ApiResult gamesResult = api.FetchGames();
+                                gameCatalogError = gamesResult.ok ? "" : gamesResult.message;
+                                pageStatus = std::string(
+                                    favoriteResult.data.value("isFavorite", false)
+                                        ? "Added to favorites: "
+                                        : "Removed from favorites: ") + selectedGame.name;
+                                pageStatusIsError = !gamesResult.ok;
+                            }
+                            else
+                            {
+                                pageStatus = favoriteResult.message;
+                                pageStatusIsError = true;
+                            }
+                            mousePressed = false;
+                            break;
+                        }
+                        if (mousePosition.x >= dashboardRateX &&
+                            mousePosition.x <= dashboardRateX + dashboardRateSlotW * 5.0f)
+                        {
+                            const int rating = std::clamp(
+                                static_cast<int>((mousePosition.x - dashboardRateX) /
+                                                 dashboardRateSlotW) + 1, 1, 5);
+                            const ApiResult ratingResult = api.RateGame(selectedGame.id, rating);
+                            if (ratingResult.ok)
+                            {
+                                myGameRatings[selectedGame.id] = rating;
+                                const ApiResult gamesResult = api.FetchGames();
+                                gameCatalogError = gamesResult.ok ? "" : gamesResult.message;
+                                const int tenths = static_cast<int>(
+                                    ratingResult.data.value("averageRating", 0.0) * 10.0 + 0.5);
+                                pageStatus = "You rated " + selectedGame.name + " " +
+                                    std::to_string(rating) + "/5. Average: " +
+                                    std::to_string(tenths / 10) + "." +
+                                    std::to_string(tenths % 10);
+                                pageStatusIsError = !gamesResult.ok;
+                            }
+                            else
+                            {
+                                pageStatus = ratingResult.message;
+                                pageStatusIsError = true;
+                            }
+                            mousePressed = false;
+                            break;
+                        }
+                    }
+
+                    const long long launchedGameId = selectedGame.id;
 #ifdef KLYRO_HAS_ULTIMATE_ANTICHEAT
                     if (!deviceConsentDecided)
                     {
@@ -4071,13 +4398,115 @@ static int RunApp()
                 }
                 else if (menuTab == 3)
                 {
-                    hud.DrawText("REPORT A PLAYER", menuMargin,
-                                 menuNavHeight + 42.0f * ui,
+                    hud.DrawText("REPORT A PLAYER", menuMargin, menuReportTitleY,
                                  16.0f * ui, glm::vec3(0.93f));
-                    hud.DrawText("Choose People to view players in this server.",
-                                 menuMargin,
-                                 menuNavHeight + 72.0f * ui,
-                                 13.0f * ui, glm::vec3(0.60f));
+                    hud.DrawText("Select a player, describe the problem, then submit.",
+                                 menuMargin, menuReportSubtitleY, 12.0f * ui,
+                                 glm::vec3(0.60f));
+                    const size_t rowCapacity = static_cast<size_t>(std::max(
+                        1.0f, std::floor((menuReportInputY - 28.0f * ui -
+                                          menuReportRowsY) / menuReportRowHeight)));
+                    const size_t rowCount =
+                        std::min(rowCapacity, menuReportPlayers.size());
+                    if (rowCount == 0)
+                        hud.DrawText("No other players are listed in this server.",
+                                     menuMargin + 12.0f * ui, menuReportRowsY + 8.0f * ui,
+                                     13.0f * ui, glm::vec3(0.64f));
+                    for (size_t row = 0; row < rowCount; ++row)
+                    {
+                        const float rowY = menuReportRowsY +
+                            static_cast<float>(row) * menuReportRowHeight;
+                        const auto& entry = *menuReportPlayers[row];
+                        const bool selected = reportTargetType == "user" &&
+                            reportTargetId == entry.value("userId", 0LL);
+                        const bool hovered = inside(menuMargin, rowY,
+                                                    screenWidth - 2.0f * menuMargin,
+                                                    menuReportRowHeight - 4.0f * ui);
+                        hud.Rect(menuMargin, rowY, screenWidth - 2.0f * menuMargin,
+                                 menuReportRowHeight - 4.0f * ui,
+                                 selected ? glm::vec3(0.32f, 0.20f, 0.20f)
+                                          : hovered ? glm::vec3(0.16f, 0.18f, 0.21f)
+                                                    : rowColor, 1.0f);
+                        hud.Rect(menuMargin + 10.0f * ui, rowY + 5.0f * ui,
+                                 26.0f * ui, 26.0f * ui,
+                                 AvatarColor(entry.value("avatarColor", std::string("blue"))),
+                                 1.0f);
+                        std::string name = entry.value("displayName", std::string("Player"));
+                        if (name.size() > 32)
+                            name = name.substr(0, 29) + "...";
+                        hud.DrawText(name, menuMargin + 46.0f * ui, rowY + 10.0f * ui,
+                                     13.0f * ui, glm::vec3(0.94f));
+                        hud.DrawText(selected ? "SELECTED" : "CLICK TO SELECT",
+                                     screenWidth - menuMargin - 140.0f * ui,
+                                     rowY + 10.0f * ui, 11.0f * ui,
+                                     selected ? glm::vec3(1.0f, 0.72f, 0.68f)
+                                              : glm::vec3(0.56f, 0.62f, 0.72f));
+                    }
+
+                    hud.DrawText("REASON", menuMargin, menuReportInputY - 18.0f * ui,
+                                 11.0f * ui, glm::vec3(0.62f, 0.72f, 0.88f));
+                    hud.Rect(menuReportInputX, menuReportInputY, menuReportInputW,
+                             menuReportInputH,
+                             pageTextField == 8 ? glm::vec3(0.12f, 0.16f, 0.23f)
+                                                : glm::vec3(0.07f, 0.085f, 0.115f), 1.0f);
+                    const float reportTextW = menuReportInputW - 24.0f * ui;
+                    if (reportReason.empty())
+                    {
+                        hud.DrawText("Describe what happened (max 400 characters)",
+                                     menuReportInputX + 12.0f * ui,
+                                     menuReportInputY + 12.0f * ui, 13.0f * ui,
+                                     glm::vec3(0.48f, 0.54f, 0.64f));
+                    }
+                    else
+                    {
+                        std::string remaining = reportReason;
+                        float lineY = menuReportInputY + 9.0f * ui;
+                        for (int line = 0; line < 3 && !remaining.empty(); ++line)
+                        {
+                            size_t take = remaining.size();
+                            while (take > 1 &&
+                                   hud.TextWidth(remaining.substr(0, take), 13.0f * ui) >
+                                       reportTextW)
+                                --take;
+                            std::string part = remaining.substr(0, take);
+                            remaining.erase(0, take);
+                            if (line == 2 && !remaining.empty())
+                            {
+                                while (part.size() > 1 &&
+                                       hud.TextWidth(part + "...", 13.0f * ui) >
+                                           reportTextW)
+                                    part.pop_back();
+                                part += "...";
+                                remaining.clear();
+                            }
+                            hud.DrawText(part, menuReportInputX + 12.0f * ui, lineY,
+                                         13.0f * ui, glm::vec3(0.94f, 0.96f, 1.0f));
+                            lineY += 20.0f * ui;
+                        }
+                    }
+
+                    const bool submitHovered = inside(menuReportSubmitX, menuReportSubmitY,
+                                                      menuReportSubmitW,
+                                                      menuReportSubmitH);
+                    hud.Rect(menuReportSubmitX, menuReportSubmitY, menuReportSubmitW,
+                             menuReportSubmitH,
+                             submitHovered ? glm::vec3(0.58f, 0.21f, 0.23f)
+                                           : glm::vec3(0.40f, 0.15f, 0.17f), 1.0f);
+                    hud.DrawTextCentered("SUBMIT REPORT",
+                                         menuReportSubmitX + menuReportSubmitW * 0.5f,
+                                         menuReportSubmitY + 14.0f * ui, 13.0f * ui,
+                                         glm::vec3(1.0f));
+                    if (!reportFeedback.empty())
+                    {
+                        std::string feedback = reportFeedback;
+                        if (feedback.size() > 90)
+                            feedback = feedback.substr(0, 87) + "...";
+                        hud.DrawText(feedback, menuMargin,
+                                     menuReportSubmitY + 14.0f * ui, 12.0f * ui,
+                                     reportFeedbackIsError
+                                         ? glm::vec3(1.0f, 0.55f, 0.50f)
+                                         : glm::vec3(0.50f, 0.85f, 0.60f));
+                    }
                 }
                 else if (menuTab == 4)
                 {
@@ -4550,6 +4979,89 @@ static int RunApp()
                                   dashboardRecentWidth - 18.0f * ui,
                                   dashboardRowHeight - 4.0f * ui,
                                   glm::vec3(0.11f, 0.14f, 0.19f), 6.0f * ui);
+                    if (dashboardShowGameActions)
+                    {
+                        const float textY = rowY + 5.0f * ui;
+                        const float actionY = rowY + dashboardActionOffsetY;
+                        const int tenths = static_cast<int>(game.averageRating * 10.0 + 0.5);
+                        const std::string summaryText =
+                            std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) +
+                            " (" + std::to_string(game.ratingCount) + ")  " +
+                            formatMetric(std::max(0LL, game.visits));
+                        float nameRight = dashboardRateX - 8.0f * ui;
+                        if (dashboardShowGameSummary)
+                        {
+                            const float summaryWidth = hud.TextWidth(summaryText, 10.0f * ui);
+                            drawRightText(summaryText, dashboardRateX - 10.0f * ui,
+                                          textY, 10.0f * ui, glm::vec3(0.62f, 0.70f, 0.82f));
+                            nameRight = dashboardRateX - 18.0f * ui - summaryWidth;
+                        }
+                        std::string label = game.name;
+                        while (label.size() > 1 &&
+                               hud.TextWidth(label, 10.0f * ui) >
+                                   nameRight - (cardStartX + 16.0f * ui))
+                            label = label.substr(0, label.size() - 2) + "~";
+                        hud.DrawText(label.c_str(), cardStartX + 16.0f * ui, textY,
+                                     10.0f * ui, glm::vec3(0.79f, 0.83f, 0.90f));
+
+                        const auto ratingIt = myGameRatings.find(game.id);
+                        const int myRating =
+                            ratingIt == myGameRatings.end() ? 0 : ratingIt->second;
+                        for (int rating = 1; rating <= 5; ++rating)
+                        {
+                            const float x = dashboardRateX +
+                                static_cast<float>(rating - 1) * dashboardRateSlotW;
+                            const bool chosen = myRating == rating;
+                            const bool hovered = mousePosition.x >= x &&
+                                mousePosition.x <= x + dashboardRateBoxW &&
+                                mousePosition.y >= actionY &&
+                                mousePosition.y <= actionY + dashboardActionHeight;
+                            const glm::vec3 fill = chosen
+                                ? glm::vec3(0.93f, 0.74f, 0.30f)
+                                : hovered ? glm::vec3(0.26f, 0.35f, 0.52f)
+                                          : glm::vec3(0.13f, 0.17f, 0.24f);
+                            hud.Panel(x, actionY, dashboardRateBoxW,
+                                      dashboardActionHeight, fill, 4.0f * ui);
+                            hud.DrawTextCentered(std::to_string(rating),
+                                x + dashboardRateBoxW * 0.5f, actionY + 4.5f * ui,
+                                10.0f * ui,
+                                chosen ? glm::vec3(0.10f, 0.09f, 0.04f)
+                                       : glm::vec3(0.80f, 0.85f, 0.94f));
+                        }
+
+                        const bool favHovered = mousePosition.x >= dashboardFavX &&
+                            mousePosition.x <= dashboardFavX + dashboardFavW &&
+                            mousePosition.y >= actionY &&
+                            mousePosition.y <= actionY + dashboardActionHeight;
+                        const glm::vec3 favFill = game.isFavorite
+                            ? (favHovered ? glm::vec3(1.0f, 0.82f, 0.38f)
+                                          : glm::vec3(0.90f, 0.71f, 0.28f))
+                            : (favHovered ? glm::vec3(0.22f, 0.27f, 0.37f)
+                                          : glm::vec3(0.14f, 0.18f, 0.25f));
+                        hud.Panel(dashboardFavX, actionY, dashboardFavW,
+                                  dashboardActionHeight, favFill, 5.0f * ui);
+                        hud.DrawTextCentered(game.isFavorite ? "UNFAV" : "FAV",
+                            dashboardFavX + dashboardFavW * 0.5f, actionY + 4.5f * ui,
+                            9.0f * ui,
+                            game.isFavorite ? glm::vec3(0.10f, 0.09f, 0.04f)
+                                            : glm::vec3(0.86f, 0.90f, 0.96f));
+
+                        const bool reportHovered = mousePosition.x >= dashboardReportX &&
+                            mousePosition.x <= dashboardReportX + dashboardReportW &&
+                            mousePosition.y >= actionY &&
+                            mousePosition.y <= actionY + dashboardActionHeight;
+                        hud.Panel(dashboardReportX, actionY, dashboardReportW,
+                                  dashboardActionHeight,
+                                  reportHovered ? glm::vec3(0.58f, 0.21f, 0.23f)
+                                                : glm::vec3(0.38f, 0.14f, 0.16f),
+                                  5.0f * ui);
+                        hud.DrawTextCentered("REPORT",
+                            dashboardReportX + dashboardReportW * 0.5f,
+                            actionY + 4.5f * ui, 9.0f * ui,
+                            glm::vec3(1.0f, 0.78f, 0.76f));
+                        continue;
+                    }
+
                     std::string label = game.name;
                     const size_t maxLabelLength = dashboardRecentWidth < 360.0f * ui ? 18 : 32;
                     if (label.size() > maxLabelLength)
@@ -4828,6 +5340,9 @@ static int RunApp()
                                 pageUsers[i].value("id", 0LL) == api.CurrentUser().id;
                             drawButton(isSelf ? "YOU" : "ADD", leftX + 300.0f, rowY,
                                        74.0f, 30.0f, isSelf);
+                            if (!isSelf)
+                                drawButton("REPORT", leftX + 384.0f, rowY,
+                                           70.0f, 30.0f, false);
                         }
                         hud.Rect(cardStartX + contentWidth * 0.49f, 150.0f, 1.0f,
                                  pageCardHeight - 36.0f, glm::vec3(0.25f));
@@ -4837,8 +5352,10 @@ static int RunApp()
                             const float rowY = 184.0f + static_cast<float>(i) * 36.0f;
                             std::string name = pageFriends[i].value("displayName",
                                 pageFriends[i].value("username", "Friend"));
-                            if (name.size() > 36) name.resize(36);
+                            if (name.size() > 24) name.resize(24);
                             hud.DrawText(name, rightX, rowY, 14.0f, glm::vec3(1.0f));
+                            drawButton("REPORT", cardStartX + contentWidth - 86.0f,
+                                       rowY - 4.0f, 70.0f, 26.0f, false);
                         }
                         if (pageFriends.empty())
                             hud.DrawText("Your friends will appear here.",
@@ -5423,6 +5940,96 @@ static int RunApp()
                                          220.0f, 32.0f, glm::vec3(0.72f));
                 }
             }
+        }
+
+        if (!authScreen && homeScreen && reportOpen)
+        {
+            hud.Rect(0.0f, 0.0f, static_cast<float>(screenWidth),
+                     static_cast<float>(screenHeight),
+                     glm::vec3(0.015f, 0.020f, 0.030f), 0.78f);
+            hud.Panel(reportPanelX, reportPanelY, reportPanelWidth, reportPanelHeight,
+                      glm::vec3(0.085f, 0.105f, 0.145f), 12.0f * ui);
+            hud.DrawText(reportTargetType == "user" ? "REPORT PLAYER" : "REPORT GAME",
+                         reportPanelX + 24.0f * ui, reportPanelY + 22.0f * ui,
+                         17.0f * ui, glm::vec3(1.0f, 0.72f, 0.68f));
+            std::string reportTarget =
+                (reportTargetType == "user" ? "Player: " : "Game: ") + reportTargetLabel;
+            if (reportTarget.size() > 58)
+                reportTarget = reportTarget.substr(0, 55) + "...";
+            hud.DrawText(reportTarget, reportPanelX + 24.0f * ui,
+                         reportPanelY + 50.0f * ui, 13.0f * ui,
+                         glm::vec3(0.78f, 0.83f, 0.92f));
+            hud.DrawText("A moderator reviews every report. Do not include personal data.",
+                         reportPanelX + 24.0f * ui, reportPanelY + 78.0f * ui,
+                         11.0f * ui, glm::vec3(0.58f, 0.64f, 0.74f));
+
+            hud.Panel(reportInputX, reportInputY, reportInputW, reportInputH,
+                      pageTextField == 8 ? glm::vec3(0.12f, 0.16f, 0.23f)
+                                         : glm::vec3(0.045f, 0.061f, 0.09f), 7.0f * ui);
+            const float reportTextW = reportInputW - 24.0f * ui;
+            if (reportReason.empty())
+            {
+                hud.DrawText("Describe the problem...", reportInputX + 12.0f * ui,
+                             reportInputY + 11.0f * ui, 12.0f * ui,
+                             glm::vec3(0.48f, 0.54f, 0.64f));
+            }
+            else
+            {
+                std::string remaining = reportReason;
+                float lineY = reportInputY + 9.0f * ui;
+                for (int line = 0; line < 3 && !remaining.empty(); ++line)
+                {
+                    size_t take = remaining.size();
+                    while (take > 1 &&
+                           hud.TextWidth(remaining.substr(0, take), 12.0f * ui) > reportTextW)
+                        --take;
+                    std::string part = remaining.substr(0, take);
+                    remaining.erase(0, take);
+                    if (line == 2 && !remaining.empty())
+                    {
+                        while (part.size() > 1 &&
+                               hud.TextWidth(part + "...", 12.0f * ui) > reportTextW)
+                            part.pop_back();
+                        part += "...";
+                        remaining.clear();
+                    }
+                    hud.DrawText(part, reportInputX + 12.0f * ui, lineY, 12.0f * ui,
+                                 glm::vec3(0.94f, 0.96f, 1.0f));
+                    lineY += 16.0f * ui;
+                }
+            }
+
+            if (!reportFeedback.empty())
+            {
+                std::string feedback = reportFeedback;
+                if (feedback.size() > 70)
+                    feedback = feedback.substr(0, 67) + "...";
+                hud.DrawText(feedback, reportInputX,
+                             reportInputY + reportInputH + 9.0f * ui, 11.0f * ui,
+                             reportFeedbackIsError ? glm::vec3(1.0f, 0.55f, 0.50f)
+                                                   : glm::vec3(0.50f, 0.85f, 0.60f));
+            }
+
+            const bool cancelHovered = mousePosition.x >= reportCancelX &&
+                mousePosition.x <= reportCancelX + reportButtonW &&
+                mousePosition.y >= reportButtonY &&
+                mousePosition.y <= reportButtonY + reportButtonH;
+            hud.Panel(reportCancelX, reportButtonY, reportButtonW, reportButtonH,
+                      cancelHovered ? glm::vec3(0.22f, 0.27f, 0.36f)
+                                    : glm::vec3(0.14f, 0.18f, 0.25f), 7.0f * ui);
+            hud.DrawTextCentered("CANCEL", reportCancelX + reportButtonW * 0.5f,
+                                 reportButtonY + 12.0f * ui, 12.0f * ui,
+                                 glm::vec3(0.88f, 0.92f, 0.98f));
+            const bool submitHovered = mousePosition.x >= reportSubmitX &&
+                mousePosition.x <= reportSubmitX + reportButtonW &&
+                mousePosition.y >= reportButtonY &&
+                mousePosition.y <= reportButtonY + reportButtonH;
+            hud.Panel(reportSubmitX, reportButtonY, reportButtonW, reportButtonH,
+                      submitHovered ? glm::vec3(0.56f, 0.22f, 0.24f)
+                                    : glm::vec3(0.42f, 0.16f, 0.18f), 7.0f * ui);
+            hud.DrawTextCentered("SUBMIT REPORT", reportSubmitX + reportButtonW * 0.5f,
+                                 reportButtonY + 12.0f * ui, 12.0f * ui,
+                                 glm::vec3(1.0f));
         }
 
 #ifdef KLYRO_HAS_ULTIMATE_ANTICHEAT
