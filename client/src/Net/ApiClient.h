@@ -55,6 +55,8 @@ public:
     ApiResult FetchGames();
     ApiResult RateGame(long long gameId, int rating);
     ApiResult ToggleGameFavorite(long long gameId);
+    ApiResult SubmitReport(const std::string& targetType, long long targetId,
+                           const std::string& reason);
     ApiResult FetchDiscovery();
     ApiResult DeleteGame(long long gameId);
     ApiResult UpdateGame(long long gameId, const std::string& name,
