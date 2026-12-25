@@ -47,7 +47,7 @@ target_include_directories(klyro-setup PRIVATE
     "${CMAKE_CURRENT_BINARY_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}"
 )
-target_link_libraries(klyro-setup PRIVATE comctl32 ole32 shell32 advapi32 uuid)
+target_link_libraries(klyro-setup PRIVATE comctl32 ole32 shell32 advapi32 uuid dwmapi)
 set_target_properties(klyro-setup PROPERTIES
     OUTPUT_NAME "Klyro-Setup"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
