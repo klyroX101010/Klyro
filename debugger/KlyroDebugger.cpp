@@ -128,6 +128,7 @@ HBRUSH g_borderBrush = nullptr;
 bool g_commandFocused = false;
 bool g_trackingMouse = false;
 int g_hoveredRow = -1;
+int g_dpi = 96;
 
 std::vector<ClientProcess> g_processes;
 int g_selectedIndex = -1;
@@ -145,16 +146,39 @@ nlohmann::json g_state = nlohmann::json::object();
 std::vector<LogEntry> g_log;
 int g_logScroll = 0;
 
-void SetControlFont(HWND control, HFONT font)
+int Px(int value)
 {
-    SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    if (g_dpi == 96 || value == 0)
+        return value;
+    return MulDiv(value, g_dpi, 96);
 }
 
-void FillRoundedRect(HDC deviceContext, const RECT& rectangle, int radius,
+int Unscale(int value)
+{
+    if (g_dpi == 96 || value == 0)
+        return value;
+    return MulDiv(value, 96, g_dpi);
+}
+
+RECT ScaleRect(const RECT& logical)
+{
+    const int left = Px(logical.left);
+    const int top = Px(logical.top);
+    return RECT{left, top, left + Px(logical.right - logical.left),
+        top + Px(logical.bottom - logical.top)};
+}
+
+void SetControlFont(HWND control, HFONT font)
+{
+    if (control != nullptr && font != nullptr)
+        SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+}
+
+void FillRoundedRectPixels(HDC deviceContext, const RECT& rectangle, int radius,
     COLORREF fill, COLORREF border)
 {
     HBRUSH brush = CreateSolidBrush(fill);
-    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HPEN pen = CreatePen(PS_SOLID, std::max(1, Px(1)), border);
     HGDIOBJ oldBrush = SelectObject(deviceContext, brush);
     HGDIOBJ oldPen = SelectObject(deviceContext, pen);
     RoundRect(deviceContext, rectangle.left, rectangle.top, rectangle.right,
@@ -163,6 +187,123 @@ void FillRoundedRect(HDC deviceContext, const RECT& rectangle, int radius,
     SelectObject(deviceContext, oldBrush);
     DeleteObject(pen);
     DeleteObject(brush);
+}
+
+void FillRoundedRect(HDC deviceContext, const RECT& rectangle, int radius,
+    COLORREF fill, COLORREF border)
+{
+    FillRoundedRectPixels(deviceContext, ScaleRect(rectangle),
+        std::max(1, Px(radius)), fill, border);
+}
+
+void EnableDpiAwareness()
+{
+    using SetProcessDpiAwarenessContextFn = BOOL (WINAPI*)(HANDLE);
+    const HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32 != nullptr)
+    {
+        const auto setContext = reinterpret_cast<SetProcessDpiAwarenessContextFn>(
+            GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
+        if (setContext != nullptr
+            && setContext(reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-4))) != FALSE)
+        {
+            return;
+        }
+    }
+    SetProcessDPIAware();
+}
+
+UINT QueryDpi(HWND window)
+{
+    const HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32 != nullptr)
+    {
+        if (window != nullptr)
+        {
+            using GetDpiForWindowFn = UINT (WINAPI*)(HWND);
+            const auto getDpi = reinterpret_cast<GetDpiForWindowFn>(
+                GetProcAddress(user32, "GetDpiForWindow"));
+            if (getDpi != nullptr)
+            {
+                const UINT dpi = getDpi(window);
+                if (dpi != 0)
+                    return dpi;
+            }
+        }
+        else
+        {
+            using GetDpiForSystemFn = UINT (WINAPI*)();
+            const auto getDpi = reinterpret_cast<GetDpiForSystemFn>(
+                GetProcAddress(user32, "GetDpiForSystem"));
+            if (getDpi != nullptr)
+            {
+                const UINT dpi = getDpi();
+                if (dpi != 0)
+                    return dpi;
+            }
+        }
+    }
+    HDC deviceContext = GetDC(window);
+    if (deviceContext != nullptr)
+    {
+        const int dpi = GetDeviceCaps(deviceContext, LOGPIXELSX);
+        ReleaseDC(window, deviceContext);
+        if (dpi > 0)
+            return static_cast<UINT>(dpi);
+    }
+    return 96;
+}
+
+void DestroyFonts()
+{
+    if (g_titleFont != nullptr)
+        DeleteObject(g_titleFont);
+    if (g_bodyFont != nullptr)
+        DeleteObject(g_bodyFont);
+    if (g_smallFont != nullptr)
+        DeleteObject(g_smallFont);
+    if (g_monoFont != nullptr)
+        DeleteObject(g_monoFont);
+    g_titleFont = nullptr;
+    g_bodyFont = nullptr;
+    g_smallFont = nullptr;
+    g_monoFont = nullptr;
+}
+
+void CreateFonts()
+{
+    g_titleFont = CreateFontW(Px(17), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    g_bodyFont = CreateFontW(Px(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    g_smallFont = CreateFontW(Px(12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    g_monoFont = CreateFontW(Px(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        FIXED_PITCH | FF_MODERN, L"Consolas");
+}
+
+void LayoutControls(HWND window)
+{
+    if (g_refreshButton != nullptr)
+        MoveWindow(g_refreshButton, Px(20), Px(452), Px(96), Px(32), FALSE);
+    if (g_attachButton != nullptr)
+        MoveWindow(g_attachButton, Px(124), Px(452), Px(114), Px(32), FALSE);
+    if (g_sendButton != nullptr)
+        MoveWindow(g_sendButton, Px(814), Px(510), Px(84), Px(34), FALSE);
+    if (g_commandInput != nullptr)
+    {
+        MoveWindow(g_commandInput, Px(275), Px(511), Px(528), Px(32), FALSE);
+        SetWindowRgn(g_commandInput,
+            CreateRoundRectRgn(0, 0, Px(529), Px(33), Px(16), Px(16)), TRUE);
+        SendMessageW(g_commandInput, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+            MAKELONG(Px(8), Px(8)));
+    }
+    if (window != nullptr)
+        InvalidateRect(window, nullptr, FALSE);
 }
 
 void ApplyDarkTitleBar(HWND window)
@@ -212,23 +353,32 @@ void DrawWide(HDC deviceContext, int x, int y, int width, const std::wstring& te
     SetBkMode(deviceContext, TRANSPARENT);
     SetTextColor(deviceContext, color);
     HGDIOBJ oldFont = SelectObject(deviceContext, font);
-    RECT rectangle{x, y, x + width, y + 26};
+    const int left = Px(x);
+    const int top = Px(y);
+    RECT rectangle{left, top, left + Px(width), top + Px(26)};
     DrawTextW(deviceContext, text.c_str(), static_cast<int>(text.size()), &rectangle,
         DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     SelectObject(deviceContext, oldFont);
 }
 
-void DrawWideCentered(HDC deviceContext, RECT rectangle, const std::wstring& text,
-    HFONT font, COLORREF color)
+void DrawTextCenteredPixels(HDC deviceContext, const RECT& rectangle,
+    const std::wstring& text, HFONT font, COLORREF color)
 {
     if (text.empty())
         return;
     SetBkMode(deviceContext, TRANSPARENT);
     SetTextColor(deviceContext, color);
     HGDIOBJ oldFont = SelectObject(deviceContext, font);
-    DrawTextW(deviceContext, text.c_str(), static_cast<int>(text.size()), &rectangle,
+    RECT textRect = rectangle;
+    DrawTextW(deviceContext, text.c_str(), static_cast<int>(text.size()), &textRect,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(deviceContext, oldFont);
+}
+
+void DrawWideCentered(HDC deviceContext, RECT rectangle, const std::wstring& text,
+    HFONT font, COLORREF color)
+{
+    DrawTextCenteredPixels(deviceContext, ScaleRect(rectangle), text, font, color);
 }
 
 void DrawOwnerButton(const DRAWITEMSTRUCT& item, ButtonTone tone, HFONT font)
@@ -261,10 +411,10 @@ void DrawOwnerButton(const DRAWITEMSTRUCT& item, ButtonTone tone, HFONT font)
         border = kBorderSoftColor;
         glyph = kFaintColor;
     }
-    FillRoundedRect(item.hDC, item.rcItem, 9, fill, border);
+    FillRoundedRectPixels(item.hDC, item.rcItem, std::max(1, Px(9)), fill, border);
     wchar_t text[128]{};
     GetWindowTextW(item.hwndItem, text, 128);
-    DrawWideCentered(item.hDC, item.rcItem, text, font, glyph);
+    DrawTextCenteredPixels(item.hDC, item.rcItem, text, font, glyph);
 }
 
 std::string JsonText(const nlohmann::json& object, const char* key,
@@ -972,7 +1122,7 @@ void PaintWindow(HDC deviceContext)
     SIZE pillSize{};
     GetTextExtentPoint32W(deviceContext, pillText.c_str(),
         static_cast<int>(pillText.size()), &pillSize);
-    const int pillWidth = pillSize.cx + 24;
+    const int pillWidth = Unscale(pillSize.cx) + 24;
     RECT pill{kStateCardRight - pillWidth, 18, kStateCardRight, 40};
     FillRoundedRect(deviceContext, pill, 11, pillFill, pillBorder);
     DrawWideCentered(deviceContext, pill, pillText, g_smallFont, pillGlyph);
@@ -1050,34 +1200,55 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     case WM_CREATE:
     {
         g_refreshButton = CreateWindowW(L"BUTTON", L"Refresh",
-            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP, 20, 452, 96, 32,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP, 0, 0, 0, 0,
             window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kRefreshButton)),
             GetModuleHandleW(nullptr), nullptr);
         SetControlFont(g_refreshButton, g_bodyFont);
         g_attachButton = CreateWindowW(L"BUTTON", L"Attach",
-            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP, 124, 452, 114, 32,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP, 0, 0, 0, 0,
             window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAttachButton)),
             GetModuleHandleW(nullptr), nullptr);
         SetControlFont(g_attachButton, g_bodyFont);
         EnableWindow(g_attachButton, FALSE);
         g_sendButton = CreateWindowW(L"BUTTON", L"Send",
-            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP, 814, 510, 84, 34,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP, 0, 0, 0, 0,
             window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSendButton)),
             GetModuleHandleW(nullptr), nullptr);
         SetControlFont(g_sendButton, g_bodyFont);
         EnableWindow(g_sendButton, FALSE);
         g_commandInput = CreateWindowExW(0, L"EDIT", L"",
-            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 275, 511, 528, 32, window,
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, window,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(kCommandInput)),
             GetModuleHandleW(nullptr), nullptr);
         SetControlFont(g_commandInput, g_bodyFont);
-        SetWindowRgn(g_commandInput, CreateRoundRectRgn(0, 0, 529, 33, 16, 16), TRUE);
-        SendMessageW(g_commandInput, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
-            MAKELONG(8, 8));
         g_commandEditProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g_commandInput,
             GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(CommandEditProc)));
+        LayoutControls(window);
         RefreshProcesses();
         SetTimer(window, kProcessTimer, 1500, nullptr);
+        return 0;
+    }
+
+    case WM_DPICHANGED:
+    {
+        const UINT dpi = HIWORD(wParam);
+        const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+        if (dpi != 0 && suggested != nullptr)
+        {
+            g_dpi = static_cast<int>(dpi);
+            DestroyFonts();
+            CreateFonts();
+            SetControlFont(g_refreshButton, g_bodyFont);
+            SetControlFont(g_attachButton, g_bodyFont);
+            SetControlFont(g_sendButton, g_bodyFont);
+            SetControlFont(g_commandInput, g_bodyFont);
+            LayoutControls(window);
+            SetWindowPos(window, nullptr, suggested->left, suggested->top,
+                suggested->right - suggested->left,
+                suggested->bottom - suggested->top,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+            InvalidateRect(window, nullptr, TRUE);
+        }
         return 0;
     }
 
@@ -1087,9 +1258,10 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         RECT client{};
         GetClientRect(window, &client);
         FillRect(deviceContext, &client, g_windowBrush);
-        RECT sidebar{0, 0, kSidebarWidth, client.bottom};
+        RECT sidebar{0, 0, Px(kSidebarWidth), client.bottom};
         FillRect(deviceContext, &sidebar, g_sidebarBrush);
-        RECT divider{kSidebarWidth, 0, kSidebarWidth + 1, client.bottom};
+        RECT divider{Px(kSidebarWidth), 0, Px(kSidebarWidth) + std::max(1, Px(1)),
+            client.bottom};
         FillRect(deviceContext, &divider, g_borderBrush);
         return 1;
     }
@@ -1174,8 +1346,8 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
 
     case WM_MOUSEMOVE:
     {
-        const int x = static_cast<short>(LOWORD(lParam));
-        const int y = static_cast<short>(HIWORD(lParam));
+        const int x = Unscale(static_cast<short>(LOWORD(lParam)));
+        const int y = Unscale(static_cast<short>(HIWORD(lParam)));
         int row = -1;
         if (x >= kListLeft && x <= kListRight && y >= kListTop
             && y < kListTop + kMaxVisibleClients * kRowHeight)
@@ -1209,8 +1381,8 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
 
     case WM_LBUTTONDOWN:
     {
-        const int x = static_cast<short>(LOWORD(lParam));
-        const int y = static_cast<short>(HIWORD(lParam));
+        const int x = Unscale(static_cast<short>(LOWORD(lParam)));
+        const int y = Unscale(static_cast<short>(HIWORD(lParam)));
         if (x >= kListLeft && x <= kListRight && y >= kListTop
             && y < kListTop + kMaxVisibleClients * kRowHeight)
         {
@@ -1228,6 +1400,8 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     {
         POINT point{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
         ScreenToClient(window, &point);
+        point.x = Unscale(point.x);
+        point.y = Unscale(point.y);
         if (point.x >= 274 && point.x <= kStateCardRight
             && point.y >= kLogCardTop && point.y <= kLogCardBottom)
         {
@@ -1272,18 +1446,9 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
 {
-    g_titleFont = CreateFontW(17, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    g_bodyFont = CreateFontW(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    g_smallFont = CreateFontW(12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    g_monoFont = CreateFontW(13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        FIXED_PITCH | FF_MODERN, L"Consolas");
+    EnableDpiAwareness();
+    g_dpi = static_cast<int>(QueryDpi(nullptr));
+    CreateFonts();
     g_windowBrush = CreateSolidBrush(kWindowColor);
     g_sidebarBrush = CreateSolidBrush(kSidebarColor);
     g_fieldBrush = CreateSolidBrush(kFieldColor);
@@ -1304,9 +1469,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         return 1;
     }
 
-    RECT bounds{0, 0, kWindowWidth, kWindowHeight};
+    RECT bounds{0, 0, Px(kWindowWidth), Px(kWindowHeight)};
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    AdjustWindowRect(&bounds, style, FALSE);
+    AdjustWindowRectEx(&bounds, style, FALSE, 0);
     g_window = CreateWindowExW(0, windowClass.lpszClassName, L"Klyro Debugger", style,
         CW_USEDEFAULT, CW_USEDEFAULT, bounds.right - bounds.left,
         bounds.bottom - bounds.top, nullptr, nullptr, instance, nullptr);
@@ -1328,10 +1493,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     }
 
     DetachFromClient("", 2);
-    DeleteObject(g_titleFont);
-    DeleteObject(g_bodyFont);
-    DeleteObject(g_smallFont);
-    DeleteObject(g_monoFont);
+    DestroyFonts();
     DeleteObject(g_windowBrush);
     DeleteObject(g_sidebarBrush);
     DeleteObject(g_fieldBrush);
