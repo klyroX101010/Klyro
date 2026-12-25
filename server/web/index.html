@@ -66,7 +66,8 @@
     .button {
       min-height: 46px; display: inline-flex; align-items: center; justify-content: center;
       gap: 9px; padding: 0 17px; border: 1px solid transparent; border-radius: 8px;
-      font-size: 13px; font-weight: 720; transition: transform .18s, background .18s;
+      background: transparent; font-size: 13px; font-weight: 720; cursor: pointer;
+      transition: transform .18s, background .18s;
     }
     .button:hover { transform: translateY(-2px); }
     .button-primary { background: var(--lime); color: #151910; }
@@ -115,9 +116,11 @@
     .game-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; min-height: 190px; }
     .game-card {
       min-height: 190px; padding: 19px; border: 1px solid var(--line); border-radius: 12px;
-      background: linear-gradient(145deg, #1a1d19, #151713); transition: transform .2s, border-color .2s;
+      background: linear-gradient(145deg, #1a1d19, #151713); cursor: pointer;
+      transition: transform .2s, border-color .2s;
     }
-    .game-card:hover { transform: translateY(-3px); border-color: rgba(211,243,107,.42); }
+    .game-card:hover, .game-card:focus-visible { transform: translateY(-3px); border-color: rgba(211,243,107,.42); }
+    .game-card:focus-visible { outline: 2px solid var(--lime); outline-offset: 2px; }
     .game-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
     .game-icon {
       width: 42px; height: 42px; display: grid; place-items: center; flex: 0 0 auto;
@@ -133,6 +136,33 @@
     .game-stats strong { color: #d6d8cf; font-weight: 650; }
     .state { grid-column: 1 / -1; display: grid; place-items: center; padding: 35px; border: 1px dashed var(--line); border-radius: 12px; color: var(--muted); text-align: center; font-size: 13px; }
     .state button { margin-top: 12px; color: var(--lime); border: 0; background: transparent; cursor: pointer; }
+
+    .game-dialog {
+      width: min(560px, calc(100% - 32px)); max-width: none; max-height: calc(100% - 32px);
+      padding: 0; color: #f3f2ea; border: 1px solid rgba(211,243,107,.28); border-radius: 16px;
+      background: linear-gradient(145deg, #1d211b, #141612 70%);
+      box-shadow: 0 30px 80px rgba(0,0,0,.55); overflow: hidden;
+    }
+    .game-dialog::backdrop { background: rgba(8, 10, 7, .72); backdrop-filter: blur(3px); }
+    .game-dialog[open] { animation: dialog-in .18s ease-out; }
+    @keyframes dialog-in { from { opacity: 0; transform: translateY(8px) scale(.98); } to { opacity: 1; transform: none; } }
+    .game-dialog-body { padding: 26px; text-align: left; overflow-y: auto; max-height: calc(100vh - 34px); }
+    .game-dialog-head { display: flex; align-items: flex-start; gap: 14px; }
+    .game-dialog-head .game-icon { width: 52px; height: 52px; border-radius: 14px; font-size: 21px; }
+    .game-dialog-heading { flex: 1; min-width: 0; }
+    .game-dialog-heading h2 { margin: 9px 0 4px; font-size: 24px; letter-spacing: -.04em; overflow-wrap: anywhere; }
+    .dialog-close {
+      width: 34px; height: 34px; display: grid; place-items: center; flex: 0 0 auto;
+      padding: 0; color: #b7baaf; border: 1px solid var(--line); border-radius: 8px;
+      background: transparent; font-size: 18px; line-height: 1; cursor: pointer;
+    }
+    .dialog-close:hover, .dialog-close:focus-visible { color: var(--lime); border-color: rgba(211,243,107,.65); }
+    .game-dialog-description { margin: 18px 0 0; color: #c4c7bb; font-size: 13px; line-height: 1.7; white-space: pre-line; overflow-wrap: anywhere; }
+    .game-dialog-stats { margin-top: 18px; flex-wrap: wrap; gap: 8px 18px; font-size: 12px; }
+    .game-dialog-cta { display: grid; gap: 16px; margin-top: 22px; padding: 18px; border: 1px solid var(--line); border-radius: 12px; background: rgba(211,243,107,.05); }
+    .game-dialog-cta h3 { margin: 0; font-size: 15px; letter-spacing: -.02em; }
+    .game-dialog-cta p { margin: 6px 0 0; color: var(--muted); font-size: 12px; line-height: 1.65; }
+    .game-dialog-actions { display: flex; flex-wrap: wrap; gap: 10px; }
 
     .about { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; }
     .about-card { padding: 25px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
@@ -267,9 +297,45 @@
     </footer>
   </div>
 
+  <dialog class="game-dialog" id="game-dialog" aria-labelledby="game-dialog-title">
+    <div class="game-dialog-body">
+      <div class="game-dialog-head">
+        <div class="game-icon" id="game-dialog-icon" aria-hidden="true">K</div>
+        <div class="game-dialog-heading">
+          <span class="genre" id="game-dialog-genre">All</span>
+          <h2 id="game-dialog-title">World</h2>
+          <div class="creator" id="game-dialog-creator"></div>
+        </div>
+        <button class="dialog-close" id="game-dialog-close" type="button" aria-label="Close dialog">
+          <span aria-hidden="true">×</span>
+        </button>
+      </div>
+      <p class="game-dialog-description" id="game-dialog-description"></p>
+      <div class="game-stats game-dialog-stats" id="game-dialog-stats"></div>
+      <div class="game-dialog-cta">
+        <div>
+          <h3>Play in the Klyro app</h3>
+          <p>Klyro worlds run in the desktop app for Windows. Download it, sign in, and open this world from Discover to play with friends.</p>
+        </div>
+        <div class="game-dialog-actions">
+          <a class="button button-primary" href="https://github.com/klyroX101010/Klyro/releases" target="_blank" rel="noopener noreferrer">Download for desktop <span aria-hidden="true">↗</span></a>
+          <button class="button button-secondary" id="game-dialog-done" type="button">Close</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
   <script>
     const grid = document.getElementById("game-grid");
     const search = document.getElementById("game-search");
+    const gameDialog = document.getElementById("game-dialog");
+    const gameDialogTitle = document.getElementById("game-dialog-title");
+    const gameDialogCreator = document.getElementById("game-dialog-creator");
+    const gameDialogIcon = document.getElementById("game-dialog-icon");
+    const gameDialogGenre = document.getElementById("game-dialog-genre");
+    const gameDialogDescription = document.getElementById("game-dialog-description");
+    const gameDialogStats = document.getElementById("game-dialog-stats");
+    let gameDialogTrigger = null;
     let searchTimer;
     let requestId = 0;
 
@@ -286,9 +352,62 @@
       return element;
     }
 
+    function addStat(parent, value, label) {
+      const stat = document.createElement("span");
+      const strong = document.createElement("strong");
+      strong.textContent = value;
+      stat.appendChild(strong);
+      stat.appendChild(document.createTextNode(" " + label));
+      parent.appendChild(stat);
+    }
+
+    function openGameDialog(game, trigger) {
+      const name = String(game.name || "Untitled world");
+      gameDialogTitle.textContent = name;
+      gameDialogCreator.textContent = "by " + String(game.creatorName || "Klyro creator");
+      gameDialogIcon.textContent = name.trim().charAt(0).toUpperCase() || "K";
+      gameDialogGenre.textContent = String(game.genre || "All");
+      gameDialogDescription.textContent = String(game.description || "A new community world to discover.");
+      gameDialogStats.replaceChildren();
+      addStat(gameDialogStats, formatCount(game.playing), "playing");
+      addStat(gameDialogStats, formatCount(game.visits), "visits");
+      const ratingCount = Number(game.ratingCount);
+      const averageRating = Number(game.averageRating);
+      if (Number.isFinite(ratingCount) && ratingCount > 0 && Number.isFinite(averageRating) && averageRating > 0) {
+        addStat(gameDialogStats, averageRating.toFixed(1) + " / 5", ratingCount === 1 ? "from 1 rating" : "from " + formatCount(ratingCount) + " ratings");
+      }
+      const maxPlayers = Number(game.maxPlayers);
+      if (Number.isFinite(maxPlayers) && maxPlayers > 0) {
+        addStat(gameDialogStats, "Up to " + formatCount(maxPlayers), "players per world");
+      }
+      gameDialogTrigger = trigger || null;
+      if (typeof gameDialog.showModal === "function") gameDialog.showModal();
+      else gameDialog.setAttribute("open", "");
+    }
+
+    function closeGameDialog() {
+      if (typeof gameDialog.close === "function") gameDialog.close();
+      else {
+        gameDialog.removeAttribute("open");
+        if (gameDialogTrigger) gameDialogTrigger.focus();
+        gameDialogTrigger = null;
+      }
+    }
+
     function makeGameCard(game) {
       const card = document.createElement("article");
       card.className = "game-card";
+      card.setAttribute("role", "button");
+      card.setAttribute("tabindex", "0");
+      card.setAttribute("aria-label", "Open details for " + String(game.name || "Untitled world"));
+      const open = () => openGameDialog(game, card);
+      card.addEventListener("click", open);
+      card.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          open();
+        }
+      });
       const top = document.createElement("div");
       top.className = "game-card-top";
       const icon = addText(top, "div", "game-icon", String(game.name || "K").trim().charAt(0).toUpperCase() || "K");
@@ -363,6 +482,15 @@
       window.clearTimeout(searchTimer);
       searchTimer = window.setTimeout(() => loadGames(search.value.trim()), 250);
     });
+    gameDialog.addEventListener("click", (event) => {
+      if (event.target === gameDialog) closeGameDialog();
+    });
+    gameDialog.addEventListener("close", () => {
+      if (gameDialogTrigger) gameDialogTrigger.focus();
+      gameDialogTrigger = null;
+    });
+    document.getElementById("game-dialog-close").addEventListener("click", closeGameDialog);
+    document.getElementById("game-dialog-done").addEventListener("click", closeGameDialog);
     document.getElementById("refresh-games").addEventListener("click", () => loadGames(search.value.trim()));
     loadGames("");
   </script>
