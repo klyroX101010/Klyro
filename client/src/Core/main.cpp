@@ -48,6 +48,7 @@
 #include "Core/UpdateChecker.h"
 #include "Core/DebugGuard.h"
 #include "Core/DebugServer.h"
+#include "Core/CrashLog.h"
 #include "Core/UltimateAntiCheatRuntime.h"
 #ifdef KLYRO_HAS_ULTIMATE_ANTICHEAT
 #include "../../ThirdParty/UltimateAntiCheat/Process/Process.hpp"
@@ -1330,9 +1331,15 @@ static int RunApp()
             const std::wstring debuggerReason = klyro::DebugGuard::CheckNow();
             if (!debuggerReason.empty())
             {
-                const std::wstring message =
+                klyro::CrashLog::WriteError(L"Debug lock", debuggerReason);
+                std::wstring message =
                     L"Klyro stopped because another debugger was found.\n\n"
                     + debuggerReason + L"\n\nOnly the Klyro Debugger app can debug Klyro.";
+                const std::wstring logPath = klyro::CrashLog::FilePath();
+                if (!logPath.empty())
+                {
+                    message += L"\n\nA report was saved to:\n" + logPath;
+                }
                 MessageBoxW(nullptr, message.c_str(), L"Klyro", MB_OK | MB_ICONERROR);
                 window.Close();
                 break;
@@ -6507,15 +6514,36 @@ static int RunApp()
 }
 
 #ifdef _WIN32
+static int ReportFatalError(const char* detail)
+{
+    klyro::CrashLog::WriteError(L"Client", detail);
+    std::wstring message = L"Klyro stopped because of an unexpected error.";
+    const std::wstring logPath = klyro::CrashLog::FilePath();
+    if (!logPath.empty())
+    {
+        message += L"\r\n\r\nA crash log was saved to:\r\n" + logPath
+            + L"\r\n\r\nSend this file to Klyro support so they can find the cause.";
+    }
+    MessageBoxW(nullptr, message.c_str(), L"Klyro", MB_OK | MB_ICONERROR);
+    return 1;
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
 {
+    klyro::CrashLog::InstallHandler();
     {
         const std::wstring debuggerReason = klyro::DebugGuard::CheckNow();
         if (!debuggerReason.empty())
         {
-            const std::wstring message =
+            klyro::CrashLog::WriteError(L"Debug lock", debuggerReason);
+            std::wstring message =
                 L"Klyro cannot start because another debugger was found.\n\n"
                 + debuggerReason + L"\n\nOnly the Klyro Debugger app can debug Klyro.";
+            const std::wstring logPath = klyro::CrashLog::FilePath();
+            if (!logPath.empty())
+            {
+                message += L"\n\nA report was saved to:\n" + logPath;
+            }
             MessageBoxW(nullptr, message.c_str(), L"Klyro", MB_OK | MB_ICONERROR);
             return 1;
         }
@@ -6524,9 +6552,20 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     Process::SetLaunchParentName(
         Process::GetProcessName(Process::GetParentProcessId()));
 #endif
-    if (CheckForUpdatesAndLaunch())
-        return 0;
-    return RunApp();
+    try
+    {
+        if (CheckForUpdatesAndLaunch())
+            return 0;
+        return RunApp();
+    }
+    catch (const std::exception& failure)
+    {
+        return ReportFatalError(failure.what());
+    }
+    catch (...)
+    {
+        return ReportFatalError("Unknown fatal error");
+    }
 }
 #else
 int main()

@@ -1,4 +1,5 @@
 #include "UpdateChecker.h"
+#include "CrashLog.h"
 
 #ifdef _WIN32
 
@@ -542,10 +543,18 @@ void DrawOwnerButton(const DRAWITEMSTRUCT& item, HFONT font, bool primary)
     SelectObject(item.hDC, font);
     RECT textRect = item.rcItem;
     DrawTextW(item.hDC, text, -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (!disabled && (item.itemState & ODS_FOCUS) != 0)
+    {
+        RECT focus = item.rcItem;
+        InflateRect(&focus, -4, -4);
+        DrawFocusRect(item.hDC, &focus);
+    }
 }
 
 void ShowFailure(UpdateState& state, const wchar_t* message)
 {
+    klyro::CrashLog::WriteError(L"Update",
+        message != nullptr ? std::wstring(message) : L"Unknown update error");
     SetWindowTextW(state.heading, L"Couldn't complete the update");
     SetWindowTextW(state.detail, L"Klyro can still start with the installed version.");
     SetWindowTextW(state.status, message);
@@ -555,6 +564,10 @@ void ShowFailure(UpdateState& state, const wchar_t* message)
     KillTimer(state.window, kMarqueeTimer);
     InvalidateRect(state.progress, nullptr, FALSE);
     InvalidateRect(state.cancelButton, nullptr, FALSE);
+    if (state.window != nullptr && IsWindow(state.window))
+    {
+        SetFocus(state.cancelButton);
+    }
     SetTimer(state.window, kAutoCloseTimer, 7000, nullptr);
 }
 
@@ -587,7 +600,8 @@ LRESULT CALLBACK UpdateWindowProcedure(HWND window, UINT message, WPARAM wParam,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(kProgressControl)),
             GetModuleHandleW(nullptr), nullptr);
         state->cancelButton = CreateWindowW(L"BUTTON", L"Cancel",
-            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP, 394, 252, 98, 32,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | BS_DEFPUSHBUTTON | WS_TABSTOP,
+            394, 252, 98, 32,
             window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kCancelButton)),
             GetModuleHandleW(nullptr), nullptr);
         SetControlFont(state->cancelButton, g_bodyFont);
@@ -608,8 +622,18 @@ LRESULT CALLBACK UpdateWindowProcedure(HWND window, UINT message, WPARAM wParam,
     }
 
     case WM_COMMAND:
-        if (LOWORD(wParam) == kCancelButton)
+        if (LOWORD(wParam) == IDCANCEL)
         {
+            PostMessageW(window, WM_CLOSE, 0, 0);
+            return 0;
+        }
+        if (LOWORD(wParam) == IDOK
+            || (LOWORD(wParam) == kCancelButton && HIWORD(wParam) == BN_CLICKED))
+        {
+            if (LOWORD(wParam) == IDOK && !IsWindowEnabled(state->cancelButton))
+            {
+                return 0;
+            }
             if (state->workerFinished.load())
             {
                 DestroyWindow(window);
@@ -791,7 +815,7 @@ bool CheckForUpdatesAndLaunch()
     AdjustWindowRect(&bounds, style, FALSE);
     const int width = bounds.right - bounds.left;
     const int height = bounds.bottom - bounds.top;
-    state.window = CreateWindowExW(WS_EX_APPWINDOW, kWindowClassName,
+    state.window = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_CONTROLPARENT, kWindowClassName,
         L"Klyro Update", style,
         (GetSystemMetrics(SM_CXSCREEN) - width) / 2,
         (GetSystemMetrics(SM_CYSCREEN) - height) / 2,
@@ -816,6 +840,7 @@ bool CheckForUpdatesAndLaunch()
     ApplyDarkTitleBar(state.window);
 
     ShowWindow(state.window, SW_SHOWNORMAL);
+    SetFocus(state.cancelButton);
     UpdateWindow(state.window);
     std::thread worker(CheckForUpdates, std::ref(state));
 
@@ -882,6 +907,10 @@ bool CheckForUpdatesAndLaunch()
                 DestroyWindow(state.window);
                 finished = true;
             }
+            continue;
+        }
+        if (IsDialogMessageW(state.window, &message))
+        {
             continue;
         }
         TranslateMessage(&message);

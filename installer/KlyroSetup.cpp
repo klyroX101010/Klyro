@@ -68,6 +68,7 @@ HBRUSH g_sidebarBrush = nullptr;
 HBRUSH g_fieldBrush = nullptr;
 HBRUSH g_borderBrush = nullptr;
 bool g_updateMode = false;
+bool g_busy = false;
 bool g_desktopShortcut = true;
 bool g_launchClient = true;
 bool g_pathFocused = false;
@@ -813,6 +814,12 @@ void DrawOwnerButton(const DRAWITEMSTRUCT& item, HFONT font, bool primary)
     SelectObject(item.hDC, font);
     RECT textRect = item.rcItem;
     DrawTextW(item.hDC, text, -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (!disabled && (item.itemState & ODS_FOCUS) != 0)
+    {
+        RECT focus = item.rcItem;
+        InflateRect(&focus, -4, -4);
+        DrawFocusRect(item.hDC, &focus);
+    }
 }
 
 void DrawCheckbox(const DRAWITEMSTRUCT& item, HFONT font, const wchar_t* text,
@@ -849,6 +856,13 @@ void DrawCheckbox(const DRAWITEMSTRUCT& item, HFONT font, const wchar_t* text,
     RECT label = item.rcItem;
     label.left += 28;
     DrawTextW(item.hDC, text, -1, &label, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if (!disabled && (item.itemState & ODS_FOCUS) != 0)
+    {
+        RECT focus = item.rcItem;
+        focus.left += 26;
+        InflateRect(&focus, -2, -4);
+        DrawFocusRect(item.hDC, &focus);
+    }
 }
 
 LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
@@ -875,11 +889,13 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
                 WS_CHILD | WS_VISIBLE | SS_OWNERDRAW, 284, 152, 232, 10, window,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(kProgressBar)),
                 GetModuleHandleW(nullptr), nullptr);
+            g_busy = true;
             HWND launch = CreateWindowW(L"BUTTON", L"Start Klyro",
-                WS_CHILD | BS_OWNERDRAW | WS_TABSTOP, 388, 216, 128, 36,
+                WS_CHILD | BS_OWNERDRAW | BS_DEFPUSHBUTTON | WS_TABSTOP, 388, 216, 128, 36,
                 window, reinterpret_cast<HMENU>(kUpdateLaunchButton),
                 GetModuleHandleW(nullptr), nullptr);
             SetControlFont(launch, g_bodyFont);
+            EnableWindow(launch, FALSE);
             ShowWindow(launch, SW_HIDE);
             return 0;
         }
@@ -895,13 +911,14 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         g_pathLabel = CreateText(window, L"Install location", 292, 126, 320, 18,
             0, g_smallFont);
         g_pathInput = CreateWindowExW(0, L"EDIT", L"",
-            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 293, 151, 234, 32, window,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 293, 151, 234, 32, window,
             reinterpret_cast<HMENU>(kInstallPath), GetModuleHandleW(nullptr), nullptr);
         SetControlFont(g_pathInput, g_bodyFont);
         SetWindowRgn(g_pathInput, CreateRoundRectRgn(0, 0, 235, 33, 14, 14), TRUE);
         SendMessageW(g_pathInput, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
             MAKELONG(8, 8));
-        HWND browse = CreateWindowW(L"BUTTON", L"Browse", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        HWND browse = CreateWindowW(L"BUTTON", L"Browse",
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
             536, 150, 76, 34, window, reinterpret_cast<HMENU>(kBrowseButton),
             GetModuleHandleW(nullptr), nullptr);
         SetControlFont(browse, g_bodyFont);
@@ -960,7 +977,11 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         {
             SetStatus(L"The update could not be completed.", 0);
             ShowError(window, error);
-            ShowWindow(GetDlgItem(window, kUpdateLaunchButton), SW_SHOW);
+            g_busy = false;
+            HWND launch = GetDlgItem(window, kUpdateLaunchButton);
+            ShowWindow(launch, SW_SHOW);
+            EnableWindow(launch, TRUE);
+            SetFocus(launch);
             return 0;
         }
 
@@ -972,7 +993,11 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         {
             SetStatus(L"The update installed, but the game did not start.", 100);
             ShowError(window, L"Klyro was updated, but Windows could not restart the game.");
-            ShowWindow(GetDlgItem(window, kUpdateLaunchButton), SW_SHOW);
+            g_busy = false;
+            HWND launch = GetDlgItem(window, kUpdateLaunchButton);
+            ShowWindow(launch, SW_SHOW);
+            EnableWindow(launch, TRUE);
+            SetFocus(launch);
             return 0;
         }
 
@@ -981,6 +1006,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     }
 
     case WM_COMMAND:
+    {
         if (HIWORD(wParam) == EN_SETFOCUS || HIWORD(wParam) == EN_KILLFOCUS)
         {
             if (LOWORD(wParam) == kInstallPath)
@@ -994,7 +1020,25 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             }
             return 0;
         }
-        if (LOWORD(wParam) == kDesktopShortcut || LOWORD(wParam) == kLaunchClient)
+        if (LOWORD(wParam) == IDCANCEL)
+        {
+            PostMessageW(window, WM_CLOSE, 0, 0);
+            return 0;
+        }
+        if (LOWORD(wParam) == IDOK)
+        {
+            HWND target = g_updateMode ? GetDlgItem(window, kUpdateLaunchButton)
+                : GetDlgItem(window, kInstallButton);
+            if (target != nullptr && IsWindowVisible(target) && IsWindowEnabled(target))
+            {
+                PostMessageW(window, WM_COMMAND,
+                    MAKEWPARAM(GetDlgCtrlID(target), BN_CLICKED),
+                    reinterpret_cast<LPARAM>(target));
+            }
+            return 0;
+        }
+        const bool clicked = HIWORD(wParam) == BN_CLICKED;
+        if (clicked && (LOWORD(wParam) == kDesktopShortcut || LOWORD(wParam) == kLaunchClient))
         {
             bool& checked = LOWORD(wParam) == kDesktopShortcut
                 ? g_desktopShortcut : g_launchClient;
@@ -1002,7 +1046,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             InvalidateRect(reinterpret_cast<HWND>(lParam), nullptr, TRUE);
             return 0;
         }
-        if (g_updateMode && LOWORD(wParam) == kUpdateLaunchButton)
+        if (clicked && g_updateMode && LOWORD(wParam) == kUpdateLaunchButton)
         {
             const fs::path client = g_updateInstallPath / L"klyro-client.exe";
             const HINSTANCE launchResult = ShellExecuteW(window, L"open", client.c_str(),
@@ -1015,7 +1059,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             DestroyWindow(window);
             return 0;
         }
-        if (LOWORD(wParam) == kBrowseButton)
+        if (clicked && LOWORD(wParam) == kBrowseButton)
         {
             BROWSEINFOW browseInfo{};
             browseInfo.hwndOwner = window;
@@ -1033,9 +1077,11 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             }
             return 0;
         }
-        if (LOWORD(wParam) == kInstallButton)
+        if (clicked && LOWORD(wParam) == kInstallButton)
         {
-            EnableWindow(reinterpret_cast<HWND>(lParam), FALSE);
+            g_busy = true;
+            HWND installButton = GetDlgItem(window, kInstallButton);
+            EnableWindow(installButton, FALSE);
             EnableWindow(g_pathInput, FALSE);
             EnableWindow(GetDlgItem(window, kBrowseButton), FALSE);
             EnableMenuItem(GetSystemMenu(window, FALSE), SC_CLOSE, MF_BYCOMMAND | MF_GRAYED);
@@ -1046,7 +1092,8 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             if (pathText.empty())
             {
                 ShowError(window, L"Choose an installation folder to continue.");
-                EnableWindow(reinterpret_cast<HWND>(lParam), TRUE);
+                g_busy = false;
+                EnableWindow(installButton, TRUE);
                 EnableWindow(g_pathInput, TRUE);
                 EnableWindow(GetDlgItem(window, kBrowseButton), TRUE);
                 EnableMenuItem(GetSystemMenu(window, FALSE), SC_CLOSE, MF_BYCOMMAND | MF_ENABLED);
@@ -1061,7 +1108,8 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             {
                 SetStatus(L"Setup could not complete.", 0);
                 ShowError(window, error);
-                EnableWindow(reinterpret_cast<HWND>(lParam), TRUE);
+                g_busy = false;
+                EnableWindow(installButton, TRUE);
                 EnableWindow(g_pathInput, TRUE);
                 EnableWindow(GetDlgItem(window, kBrowseButton), TRUE);
                 EnableMenuItem(GetSystemMenu(window, FALSE), SC_CLOSE, MF_BYCOMMAND | MF_ENABLED);
@@ -1081,6 +1129,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             return 0;
         }
         return 0;
+    }
 
     case WM_DRAWITEM:
     {
@@ -1197,6 +1246,12 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         return 0;
     }
 
+    case WM_CLOSE:
+        if (g_busy)
+            return 0;
+        DestroyWindow(window);
+        return 0;
+
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
@@ -1239,7 +1294,7 @@ int RunInstaller(HINSTANCE instance, int showCommand)
 
     RECT bounds{0, 0, g_updateMode ? 560 : 660, g_updateMode ? 300 : 420};
     AdjustWindowRect(&bounds, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
-    g_window = CreateWindowExW(0, windowClass.lpszClassName,
+    g_window = CreateWindowExW(WS_EX_CONTROLPARENT, windowClass.lpszClassName,
         g_updateMode ? L"Klyro Update" : L"Klyro Setup",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, bounds.right - bounds.left, bounds.bottom - bounds.top,
@@ -1257,9 +1312,17 @@ int RunInstaller(HINSTANCE instance, int showCommand)
         PostMessageW(g_window, kInstallUpdateMessage, 0, 0);
     }
 
+    if (!g_updateMode && g_pathInput != nullptr)
+    {
+        SetFocus(g_pathInput);
+    }
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0)
     {
+        if (IsDialogMessageW(g_window, &message))
+        {
+            continue;
+        }
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
