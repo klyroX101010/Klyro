@@ -142,7 +142,7 @@ if(KLYRO_ULTIMATE_ANTICHEAT_ENABLED)
     target_link_libraries(klyro-client PRIVATE klyro-ultimate-anticheat)
 endif()
 if(WIN32)
-    target_link_libraries(klyro-client PRIVATE Crypt32 Comctl32 Dwmapi Ole32)
+    target_link_libraries(klyro-client PRIVATE Bcrypt Crypt32 Comctl32 Dwmapi Ole32)
 endif()
 
 add_custom_command(TARGET klyro-client POST_BUILD
@@ -173,6 +173,20 @@ if(WIN32)
         "${CMAKE_CURRENT_BINARY_DIR}/installer")
     add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../debugger"
         "${CMAKE_CURRENT_BINARY_DIR}/debugger")
+    set(KLYRO_DEBUGGER_HASH_HEADER "${CMAKE_BINARY_DIR}/generated/KlyroDebuggerHash.h")
+    add_custom_command(
+        OUTPUT "${KLYRO_DEBUGGER_HASH_HEADER}"
+        COMMAND ${CMAKE_COMMAND}
+            "-DINPUT=$<TARGET_FILE:klyro-debugger>"
+            "-DOUTPUT=${KLYRO_DEBUGGER_HASH_HEADER}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/../debugger/WriteDebuggerHash.cmake"
+        DEPENDS klyro-debugger
+        COMMENT "Hashing the Klyro Debugger"
+        VERBATIM
+    )
+    add_custom_target(klyro-debugger-hash DEPENDS "${KLYRO_DEBUGGER_HASH_HEADER}")
+    add_dependencies(klyro-client klyro-debugger-hash)
+    target_include_directories(klyro-client PRIVATE "${CMAKE_BINARY_DIR}/generated")
 endif()
 
 enable_testing()

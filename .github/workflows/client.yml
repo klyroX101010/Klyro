@@ -92,6 +92,8 @@ jobs:
           }
           New-Item -ItemType Directory -Force build/client/release-assets | Out-Null
           Copy-Item $installer.FullName build/client/release-assets/Klyro-Setup.exe
+          $installerHash = (Get-FileHash -Path $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path build/client/release-assets/Klyro-Setup.exe.sha256 -Value "$installerHash  Klyro-Setup.exe" -Encoding ascii
           Copy-Item $debugger.FullName build/client/release-assets/KlyroDebugger.exe
           Compress-Archive -Path build/client/package/klyro-client.exe, build/client/package/assets `
             -DestinationPath build/client/release-assets/Klyro-windows-x64.zip -CompressionLevel Optimal

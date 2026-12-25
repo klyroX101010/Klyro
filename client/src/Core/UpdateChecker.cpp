@@ -9,6 +9,7 @@
 #include <httplib.h>
 
 #include <windows.h>
+#include <bcrypt.h>
 #include <shellapi.h>
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -200,8 +201,164 @@ bool ExtractReleaseTag(const std::string& html, std::string& tag)
     return false;
 }
 
-bool DownloadInstaller(const std::string& url, std::filesystem::path& installerPath,
-    UpdateState& state, std::wstring& error)
+bool ParseSha256Hex(const std::string& text, std::string& hash)
+{
+    std::size_t start = 0;
+    if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF
+        && static_cast<unsigned char>(text[1]) == 0xBB
+        && static_cast<unsigned char>(text[2]) == 0xBF)
+    {
+        start = 3;
+    }
+    while (start < text.size() && (text[start] == ' ' || text[start] == '\t'
+        || text[start] == '\r' || text[start] == '\n'))
+    {
+        ++start;
+    }
+    if (text.size() - start < 64)
+    {
+        return false;
+    }
+    hash.clear();
+    hash.reserve(64);
+    for (std::size_t index = 0; index < 64; ++index)
+    {
+        const char character = text[start + index];
+        if ((character >= '0' && character <= '9') || (character >= 'a' && character <= 'f'))
+        {
+            hash.push_back(character);
+        }
+        else if (character >= 'A' && character <= 'F')
+        {
+            hash.push_back(static_cast<char>(character - 'A' + 'a'));
+        }
+        else
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ComputeSha256Hex(const std::string& data, std::string& hash)
+{
+    BCRYPT_ALG_HANDLE algorithm = nullptr;
+    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0)
+    {
+        return false;
+    }
+    BCRYPT_HASH_HANDLE hashHandle = nullptr;
+    NTSTATUS status = BCryptCreateHash(algorithm, &hashHandle, nullptr, 0, nullptr, 0, 0);
+    if (status < 0)
+    {
+        BCryptCloseAlgorithmProvider(algorithm, 0);
+        return false;
+    }
+    bool ok = BCryptHashData(hashHandle,
+        reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())),
+        static_cast<ULONG>(data.size()), 0) >= 0;
+    unsigned char digest[32]{};
+    if (ok)
+    {
+        ok = BCryptFinishHash(hashHandle, digest, static_cast<ULONG>(sizeof(digest)), 0) >= 0;
+    }
+    BCryptDestroyHash(hashHandle);
+    BCryptCloseAlgorithmProvider(algorithm, 0);
+    if (!ok)
+    {
+        return false;
+    }
+    static constexpr char kHexDigits[] = "0123456789abcdef";
+    hash.clear();
+    hash.reserve(64);
+    for (const unsigned char byte : digest)
+    {
+        hash.push_back(kHexDigits[byte >> 4]);
+        hash.push_back(kHexDigits[byte & 0x0fu]);
+    }
+    return true;
+}
+
+bool DownloadExpectedHash(const std::string& releaseTag, UpdateState& state,
+    std::string& expectedHash, std::wstring& error)
+{
+    const std::string url =
+        "https://github.com/klyrox101010/klyro/releases/download/" +
+        releaseTag + "/Klyro-Setup.exe.sha256";
+    std::string host;
+    std::string path;
+    if (!ParseHttpsUrl(url, host, path))
+    {
+        error = L"GitHub returned an unsupported update checksum URL.";
+        return false;
+    }
+    std::string checksumText;
+    for (int redirect = 0; redirect <= 3; ++redirect)
+    {
+        if (state.cancelRequested.load())
+        {
+            error = L"The update was canceled.";
+            return false;
+        }
+        httplib::SSLClient http(host);
+        http.set_connection_timeout(5, 0);
+        http.set_read_timeout(15, 0);
+        http.set_payload_max_length(4096);
+        const httplib::Headers headers{
+            {"Accept", "text/plain"},
+            {"User-Agent", "Klyro-Updater"}
+        };
+        const auto response = http.Get(path, headers);
+        if (!response)
+        {
+            error = L"Could not download the update checksum from GitHub. Check your connection and try again.";
+            return false;
+        }
+        if (response->status == 301 || response->status == 302 ||
+            response->status == 303 || response->status == 307 ||
+            response->status == 308)
+        {
+            if (redirect == 3)
+            {
+                error = L"GitHub redirected the update checksum too many times.";
+                return false;
+            }
+            const std::string location = response->get_header_value("Location");
+            std::string redirectedUrl = location;
+            if (!location.empty() && location.front() == '/')
+                redirectedUrl = "https://" + host + location;
+            if (!ParseHttpsUrl(redirectedUrl, host, path))
+            {
+                error = L"GitHub redirected the update checksum to an unsupported host.";
+                return false;
+            }
+            continue;
+        }
+        if (response->status == 404)
+        {
+            error = L"The latest release does not include an update checksum.";
+            return false;
+        }
+        if (response->status != 200)
+        {
+            error = L"GitHub rejected the update checksum download (HTTP " +
+                std::to_wstring(response->status) + L").";
+            return false;
+        }
+        checksumText = response->body;
+        break;
+    }
+    if (checksumText.empty() || checksumText.size() > 4096
+        || !ParseSha256Hex(checksumText, expectedHash))
+    {
+        error = L"The update checksum file is not valid.";
+        return false;
+    }
+    return true;
+}
+
+bool DownloadInstaller(const std::string& url, const std::string& expectedHash,
+    std::filesystem::path& installerPath, UpdateState& state, std::wstring& error)
 {
     std::string host;
     std::string path;
@@ -273,6 +430,13 @@ bool DownloadInstaller(const std::string& url, std::filesystem::path& installerP
     if (installerData.empty() || installerData[0] != 'M' || installerData[1] != 'Z')
     {
         error = L"The downloaded update is not a valid Windows installer.";
+        return false;
+    }
+
+    std::string actualHash;
+    if (!ComputeSha256Hex(installerData, actualHash) || actualHash != expectedHash)
+    {
+        error = L"The downloaded installer does not match the release checksum.";
         return false;
     }
 
@@ -422,9 +586,18 @@ void CheckForUpdates(UpdateState& state)
     }
     PostMessageW(state.window, kUpdateFoundMessage, 0, 0);
 
-    std::filesystem::path installerPath;
+    std::string expectedHash;
     std::wstring downloadError;
-    if (!DownloadInstaller(downloadUrl, installerPath, state, downloadError))
+    if (!DownloadExpectedHash(releaseTag, state, expectedHash, downloadError))
+    {
+        if (!state.cancelRequested.load())
+            SetFailureMessage(state, std::move(downloadError));
+        FinishWorker(state, state.cancelRequested.load()
+            ? UpdateOutcome::Cancelled : UpdateOutcome::Failed);
+        return;
+    }
+    std::filesystem::path installerPath;
+    if (!DownloadInstaller(downloadUrl, expectedHash, installerPath, state, downloadError))
     {
         if (!state.cancelRequested.load())
             SetFailureMessage(state, std::move(downloadError));

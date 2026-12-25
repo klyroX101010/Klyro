@@ -1,6 +1,15 @@
 #include "DebugServer.h"
 #include "../../../debugger/KlyroDebugProtocol.h"
 
+#if defined(__has_include)
+#if __has_include("KlyroDebuggerHash.h")
+#include "KlyroDebuggerHash.h"
+#endif
+#endif
+#ifndef KLYRO_DEBUGGER_SHA256
+#define KLYRO_DEBUGGER_SHA256 ""
+#endif
+
 #include <algorithm>
 #include <utility>
 
@@ -142,6 +151,43 @@ private:
     std::string m_buffer;
 };
 
+bool Sha256File(const wchar_t* path, std::string& hash)
+{
+    if (path == nullptr || path[0] == L'\0')
+        return false;
+    const HANDLE file = CreateFileW(path, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return false;
+    LARGE_INTEGER size{};
+    const bool valid = GetFileSizeEx(file, &size) != FALSE
+        && size.QuadPart > 0 && size.QuadPart <= 128LL * 1024 * 1024;
+    if (!valid)
+    {
+        CloseHandle(file);
+        return false;
+    }
+    std::string data(static_cast<std::size_t>(size.QuadPart), '\0');
+    std::size_t offset = 0;
+    while (offset < data.size())
+    {
+        DWORD read = 0;
+        const DWORD request = static_cast<DWORD>(
+            std::min<std::size_t>(data.size() - offset, 1u << 20));
+        if (ReadFile(file, data.data() + offset, request, &read, nullptr) == FALSE
+            || read == 0)
+        {
+            CloseHandle(file);
+            return false;
+        }
+        offset += read;
+    }
+    CloseHandle(file);
+    hash = klyro::debug::Sha256Hex(data);
+    return true;
+}
+
 bool IsAuthorizedDebuggerProcess(HANDLE pipe)
 {
     ULONG clientProcessId = 0;
@@ -158,7 +204,16 @@ bool IsAuthorizedDebuggerProcess(HANDLE pipe)
         return false;
     const wchar_t* fileName = wcsrchr(imagePath, L'\\');
     fileName = fileName != nullptr ? fileName + 1 : imagePath;
-    return _wcsicmp(fileName, klyro::debug::kDebuggerProcessName) == 0;
+    if (_wcsicmp(fileName, klyro::debug::kDebuggerProcessName) != 0)
+        return false;
+    // The client embeds the hash of the KlyroDebugger.exe built with it.
+    // A copied or changed program with the same name is rejected.
+    if (sizeof(KLYRO_DEBUGGER_SHA256) - 1 != 64)
+        return false;
+    std::string fileHash;
+    if (!Sha256File(imagePath, fileHash))
+        return false;
+    return fileHash == KLYRO_DEBUGGER_SHA256;
 }
 }
 #endif
@@ -402,7 +457,7 @@ void DebugServer::Serve(void* pipeHandle)
     if (!IsAuthorizedDebuggerProcess(pipe))
     {
         WriteLine(pipe, nlohmann::json{{"type", "error"},
-            {"message", "This debug link accepts only the Klyro Debugger app."}}.dump(), 1500);
+            {"message", "This debug link accepts only the Klyro Debugger app built with this client."}}.dump(), 1500);
         releasePipe();
         return;
     }
