@@ -44,7 +44,7 @@ jobs:
           breaking-changes: "true"
           generate-changelog: "true"
           create-release: "true"
-          required-assets: Klyro-Setup.exe,Klyro-windows-x64.zip
+          required-assets: Klyro-Setup.exe,Klyro-windows-x64.zip,KlyroDebugger.exe
 
   build:
     needs: prepare
@@ -87,14 +87,14 @@ jobs:
           tag-prefix: v
           generate-changelog: "true"
           create-release: "true"
-          required-assets: Klyro-Setup.exe,Klyro-windows-x64.zip
+          required-assets: Klyro-Setup.exe,Klyro-windows-x64.zip,KlyroDebugger.exe
 
       - name: Upload Windows release assets
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: v${{ needs.prepare.outputs.next-version }}
         run: |
-          for asset in release-assets/Klyro-Setup.exe release-assets/Klyro-windows-x64.zip; do
+          for asset in release-assets/Klyro-Setup.exe release-assets/Klyro-windows-x64.zip release-assets/KlyroDebugger.exe; do
             asset_name="${asset##*/}"
             if gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -Fxq "$asset_name"; then
               echo "Release asset $asset_name already exists; leaving it unchanged."
