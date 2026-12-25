@@ -4061,10 +4061,11 @@ static int RunApp()
             {
                 const std::string hint = "E: Break block    Q: Place block";
                 const float hintW = hud.TextWidth(hint, 13.0f * uiScale) + 28.0f * uiScale;
-                hud.Rect(20.0f * uiScale, screenHeight - 46.0f * uiScale,
+                const float hintX = static_cast<float>(screenWidth) * 0.5f - hintW * 0.5f;
+                hud.Rect(hintX, screenHeight - 46.0f * uiScale,
                          hintW, 30.0f * uiScale, glm::vec3(0.025f, 0.032f, 0.045f),
                          0.62f, 15.0f * uiScale);
-                hud.DrawText(hint, 34.0f * uiScale, screenHeight - 38.0f * uiScale,
+                hud.DrawText(hint, hintX + 14.0f * uiScale, screenHeight - 38.0f * uiScale,
                              13.0f * uiScale, ui::textSoft);
             }
 
@@ -4091,10 +4092,10 @@ static int RunApp()
                 hud.Rect(healthX, healthY, std::max(6.0f * uiScale, healthW * healthRatio),
                          healthH, healthColor, 1.0f, 6.0f * uiScale);
 
-            // Minimap glass card, top-right.
+            // Minimap glass card, top-right, under the window chrome.
             const float mapSize = 150.0f * uiScale;
             const float mapX = static_cast<float>(screenWidth) - mapSize - 24.0f * uiScale;
-            const float mapY = 24.0f * uiScale;
+            const float mapY = chromeHeight + 12.0f * uiScale;
             const float mapCenterX = mapX + mapSize * 0.5f;
             const float mapCenterY = mapY + mapSize * 0.5f;
             hud.Rect(mapX, mapY, mapSize, mapSize, ui::borderSoft, 0.85f,
@@ -4105,34 +4106,70 @@ static int RunApp()
             hud.Rect(mapX + 8.0f * uiScale, mapY + 8.0f * uiScale,
                      mapSize - 16.0f * uiScale, mapSize - 16.0f * uiScale,
                      ui::field, 0.80f, 9.0f * uiScale);
-            hud.DrawText("Map", mapX + 13.0f * uiScale,
-                         mapY + 11.0f * uiScale, 11.0f * uiScale, ui::muted);
 
-            const float minimapScale = 2.0f * uiScale;
-            const float mapLimit = mapSize * 0.5f - 14.0f * uiScale;
+            const float minimapScale = 4.0f * uiScale;
+            const float mapInset = 11.0f * uiScale;
+            const float mapLeft = mapX + mapInset;
+            const float mapTop = mapY + mapInset;
+            const float mapRight = mapX + mapSize - mapInset;
+            const float mapBottom = mapY + mapSize - mapInset;
+            const float mapLimit = mapSize * 0.5f - mapInset - 2.0f * uiScale;
+            for (const WorldBlock& block : gameBlocks)
+            {
+                float left = mapCenterX +
+                    (block.position.x - block.size.x * 0.5f - player.position.x) * minimapScale;
+                float right = mapCenterX +
+                    (block.position.x + block.size.x * 0.5f - player.position.x) * minimapScale;
+                float top = mapCenterY +
+                    (block.position.z - block.size.z * 0.5f - player.position.z) * minimapScale;
+                float bottom = mapCenterY +
+                    (block.position.z + block.size.z * 0.5f - player.position.z) * minimapScale;
+                if (right < mapLeft || left > mapRight || bottom < mapTop ||
+                    top > mapBottom)
+                    continue;
+                left = std::max(left, mapLeft);
+                right = std::min(right, mapRight);
+                top = std::max(top, mapTop);
+                bottom = std::min(bottom, mapBottom);
+                if (right - left < uiScale || bottom - top < uiScale)
+                    continue;
+                hud.Rect(left, top, right - left, bottom - top, block.color, 0.95f);
+            }
             for (const auto& entry : remoteAvatars)
             {
                 glm::vec2 offset(
-                    entry.second.position.x - player.position.x,
-                    entry.second.position.z - player.position.z);
-                if (glm::length(offset) > mapLimit / minimapScale)
-                    offset = glm::normalize(offset) * (mapLimit / minimapScale);
-                hud.Rect(mapCenterX + offset.x * minimapScale - 3.0f * uiScale,
-                         mapCenterY + offset.y * minimapScale - 3.0f * uiScale,
+                    (entry.second.position.x - player.position.x) * minimapScale,
+                    (entry.second.position.z - player.position.z) * minimapScale);
+                const float distance = glm::length(offset);
+                if (distance > mapLimit)
+                    offset *= mapLimit / distance;
+                hud.Rect(mapCenterX + offset.x - 3.0f * uiScale,
+                         mapCenterY + offset.y - 3.0f * uiScale,
                          6.0f * uiScale, 6.0f * uiScale, ui::danger, 1.0f,
                          3.0f * uiScale);
             }
-            const float arrowSize = 8.0f * uiScale;
-            hud.DrawLine(glm::vec2(mapCenterX, mapCenterY - arrowSize),
-                         glm::vec2(mapCenterX - arrowSize * 0.5f,
-                                   mapCenterY + arrowSize * 0.5f),
-                         std::max(2.0f, 2.0f * uiScale), ui::accent);
-            hud.DrawLine(glm::vec2(mapCenterX, mapCenterY - arrowSize),
-                         glm::vec2(mapCenterX + arrowSize * 0.5f,
-                                   mapCenterY + arrowSize * 0.5f),
-                         std::max(2.0f, 2.0f * uiScale), ui::accent);
             const glm::vec3 forward = player.camera.Forward();
+            glm::vec2 heading(forward.x, forward.z);
+            if (glm::length(heading) < 0.0001f)
+                heading = glm::vec2(0.0f, -1.0f);
+            else
+                heading = glm::normalize(heading);
+            const glm::vec2 side(-heading.y, heading.x);
+            const glm::vec2 arrowCenter(mapCenterX, mapCenterY);
+            const float arrowSize = 9.0f * uiScale;
+            const float arrowThickness = std::max(2.0f, 2.2f * uiScale);
+            const glm::vec2 arrowTip = arrowCenter + heading * arrowSize;
+            const glm::vec2 arrowLeft =
+                arrowCenter - heading * arrowSize * 0.55f + side * arrowSize * 0.7f;
+            const glm::vec2 arrowRight =
+                arrowCenter - heading * arrowSize * 0.55f - side * arrowSize * 0.7f;
+            hud.DrawLine(arrowTip, arrowLeft, arrowThickness, ui::accent);
+            hud.DrawLine(arrowTip, arrowRight, arrowThickness, ui::accent);
+            hud.DrawText("Map", mapX + 13.0f * uiScale,
+                         mapY + 11.0f * uiScale, 11.0f * uiScale, ui::muted);
             const glm::vec3 right = glm::normalize(glm::cross(forward, glm::vec3(0.0f, 1.0f, 0.0f)));
+            const float markerMinX = 70.0f * uiScale;
+            const float markerMaxX = std::max(markerMinX, mapX - 40.0f * uiScale);
             for (const auto& entry : remoteAvatars)
             {
                 const glm::vec3 delta = entry.second.position - player.position;
@@ -4142,8 +4179,7 @@ static int RunApp()
                 const float horizontal = glm::dot(delta, right);
                 const float markerX = std::clamp(
                     static_cast<float>(screenWidth) * 0.5f + horizontal * 8.0f * uiScale,
-                    70.0f * uiScale,
-                    static_cast<float>(screenWidth) - 70.0f * uiScale);
+                    markerMinX, markerMaxX);
                 const float markerY = 68.0f * uiScale;
                 const std::string distanceText =
                     std::to_string(static_cast<int>(depth)) + " m";

@@ -765,6 +765,7 @@ void ApplyDarkTitleBar(HWND window)
 void DrawProgressTrack(HDC deviceContext, const RECT& track, int value)
 {
     const int trackHeight = static_cast<int>(track.bottom - track.top);
+    FillRect(deviceContext, &track, g_panelBrush);
     FillRoundedRect(deviceContext, track, std::max(1, trackHeight / 2), kFieldColor,
         kBorderColor);
     const RECT inner{track.left + 1, track.top + 1, track.right - 1, track.bottom - 1};
@@ -806,6 +807,7 @@ void DrawOwnerButton(const DRAWITEMSTRUCT& item, HFONT font, bool primary)
         border = kBorderSoftColor;
         glyph = kFaintColor;
     }
+    FillRect(item.hDC, &item.rcItem, g_panelBrush);
     FillRoundedRect(item.hDC, item.rcItem, 9, fill, border);
     wchar_t text[128]{};
     GetWindowTextW(item.hwndItem, text, 128);
@@ -825,6 +827,7 @@ void DrawOwnerButton(const DRAWITEMSTRUCT& item, HFONT font, bool primary)
 void DrawCheckbox(const DRAWITEMSTRUCT& item, HFONT font, const wchar_t* text,
     bool checked, bool disabled)
 {
+    FillRect(item.hDC, &item.rcItem, g_panelBrush);
     const int height = static_cast<int>(item.rcItem.bottom - item.rcItem.top);
     const RECT box{item.rcItem.left, item.rcItem.top + (height - 18) / 2,
         item.rcItem.left + 18, item.rcItem.top + (height - 18) / 2 + 18};
@@ -1218,6 +1221,10 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         HDC deviceContext = BeginPaint(window, &paint);
         RECT client{};
         GetClientRect(window, &client);
+        FillRect(deviceContext, &client, g_windowBrush);
+        RECT panel = client;
+        panel.right = kSidebarWidth;
+        FillRect(deviceContext, &panel, g_sidebarBrush);
         RECT divider{kSidebarWidth, 0, kSidebarWidth + 1, client.bottom};
         FillRect(deviceContext, &divider, g_borderBrush);
         RECT tile{28, 28, 70, 70};

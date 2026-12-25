@@ -662,6 +662,7 @@ void DrawProgressTrack(const DRAWITEMSTRUCT& item, int offset, bool active)
 {
     const RECT track = item.rcItem;
     const int trackHeight = static_cast<int>(track.bottom - track.top);
+    FillRect(item.hDC, &track, g_surfaceBrush);
     FillRoundedRect(item.hDC, track, std::max(1, trackHeight / 2), kFieldColor,
         kBorderColor);
     if (!active)
@@ -708,6 +709,7 @@ void DrawOwnerButton(const DRAWITEMSTRUCT& item, HFONT font, bool primary)
         border = kBorderSoftColor;
         glyph = kFaintTextColor;
     }
+    FillRect(item.hDC, &item.rcItem, g_backgroundBrush);
     FillRoundedRect(item.hDC, item.rcItem, 9, fill, border);
     wchar_t text[128]{};
     GetWindowTextW(item.hwndItem, text, 128);
@@ -886,6 +888,9 @@ LRESULT CALLBACK UpdateWindowProcedure(HWND window, UINT message, WPARAM wParam,
     {
         PAINTSTRUCT paint{};
         HDC deviceContext = BeginPaint(window, &paint);
+        RECT client{};
+        GetClientRect(window, &client);
+        FillRect(deviceContext, &client, g_backgroundBrush);
         RECT tile{28, 22, 70, 64};
         FillRoundedRect(deviceContext, tile, 10, kAccentColor, kAccentColor);
         SetBkMode(deviceContext, TRANSPARENT);

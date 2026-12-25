@@ -411,6 +411,11 @@ void DrawOwnerButton(const DRAWITEMSTRUCT& item, ButtonTone tone, HFONT font)
         border = kBorderSoftColor;
         glyph = kFaintColor;
     }
+    const COLORREF backdrop = item.rcItem.left < Px(kSidebarWidth)
+        ? kSidebarColor : kWindowColor;
+    HBRUSH backdropBrush = CreateSolidBrush(backdrop);
+    FillRect(item.hDC, &item.rcItem, backdropBrush);
+    DeleteObject(backdropBrush);
     FillRoundedRectPixels(item.hDC, item.rcItem, std::max(1, Px(9)), fill, border);
     wchar_t text[128]{};
     GetWindowTextW(item.hwndItem, text, 128);
@@ -1270,6 +1275,14 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     {
         PAINTSTRUCT paint{};
         HDC deviceContext = BeginPaint(window, &paint);
+        RECT client{};
+        GetClientRect(window, &client);
+        FillRect(deviceContext, &client, g_windowBrush);
+        RECT sidebar{0, 0, Px(kSidebarWidth), client.bottom};
+        FillRect(deviceContext, &sidebar, g_sidebarBrush);
+        RECT divider{Px(kSidebarWidth), 0, Px(kSidebarWidth) + std::max(1, Px(1)),
+            client.bottom};
+        FillRect(deviceContext, &divider, g_borderBrush);
         PaintSidebar(deviceContext);
         PaintWindow(deviceContext);
         EndPaint(window, &paint);
