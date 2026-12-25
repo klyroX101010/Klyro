@@ -46,6 +46,8 @@
 #include "Core/AuthSessionStore.h"
 #include "Core/ClientSettings.h"
 #include "Core/UpdateChecker.h"
+#include "Core/DebugGuard.h"
+#include "Core/DebugServer.h"
 #include "Core/UltimateAntiCheatRuntime.h"
 #ifdef KLYRO_HAS_ULTIMATE_ANTICHEAT
 #include "../../ThirdParty/UltimateAntiCheat/Process/Process.hpp"
@@ -53,6 +55,28 @@
 #include "Studio/StudioProject.h"
 #include "Studio/KlyroScript.h"
 #include "Studio/StudioEditor.h"
+
+#ifndef KLYRO_CLIENT_VERSION
+#define KLYRO_CLIENT_VERSION "0.0.0"
+#endif
+
+static std::string PageNameForDebug(int activePage, bool marketplaceSelected)
+{
+    switch (activePage)
+    {
+    case 0: return "Overview";
+    case 1: return "Profile";
+    case 2: return "Messages";
+    case 3: return "Friends";
+    case 4: return "Avatar";
+    case 5: return marketplaceSelected ? "Marketplace" : "Inventory";
+    case 6: return "Groups";
+    case 8: return "Marketplace";
+    case 9: return "Create";
+    case 10: return "Studio";
+    default: return "Page";
+    }
+}
 
 struct WorldBlock
 {
@@ -389,6 +413,8 @@ static int RunApp()
     ApiClient api(apiUrl, apiUrl.rfind("https://", 0) == 0 ? 443 : 8080,
                   apiConfigurationError);
     klyro::UltimateAntiCheatRuntime antiCheat(api);
+    klyro::DebugServer debugServer;
+    debugServer.Start();
     ApiResult startupResult = apiConfigurationError.empty()
         ? api.FetchGames()
         : ApiResult{false, 0, apiConfigurationError, nlohmann::json::object()};
@@ -1291,9 +1317,28 @@ static int RunApp()
     const glm::vec3 sunDirection = glm::normalize(glm::vec3(-0.45f, 0.36f, -0.82f));
 
     double lastTime = glfwGetTime();
+#ifdef _WIN32
+    std::chrono::steady_clock::time_point lastDebuggerCheck = std::chrono::steady_clock::now();
+#endif
 
     while (!window.ShouldClose())
     {
+#ifdef _WIN32
+        if (std::chrono::steady_clock::now() - lastDebuggerCheck >= std::chrono::milliseconds(700))
+        {
+            lastDebuggerCheck = std::chrono::steady_clock::now();
+            const std::wstring debuggerReason = klyro::DebugGuard::CheckNow();
+            if (!debuggerReason.empty())
+            {
+                const std::wstring message =
+                    L"Klyro stopped because another debugger was found.\n\n"
+                    + debuggerReason + L"\n\nOnly the Klyro Debugger app can debug Klyro.";
+                MessageBoxW(nullptr, message.c_str(), L"Klyro", MB_OK | MB_ICONERROR);
+                window.Close();
+                break;
+            }
+        }
+#endif
         bool launchComplete = false;
         bool launchSucceeded = false;
         std::string launchError;
@@ -6305,11 +6350,129 @@ static int RunApp()
 
         hud.End();
 
+#ifdef _WIN32
+        for (klyro::DebugCommand& command : debugServer.TakeCommands())
+        {
+            if (command.name == "state")
+            {
+                debugServer.Reply(command.id, true, debugServer.CurrentState());
+            }
+            else if (command.name == "ping")
+            {
+                debugServer.Reply(command.id, true,
+                    nlohmann::json{{"pong", true}, {"uptimeMs", debugServer.UptimeMs()}});
+            }
+            else if (command.name == "notify")
+            {
+                std::string message;
+                if (command.args.is_object() && command.args.contains("message")
+                    && command.args["message"].is_string())
+                {
+                    message = command.args["message"].get<std::string>();
+                }
+                if (message.empty())
+                {
+                    debugServer.Reply(command.id, false, nlohmann::json::object(),
+                        "notify needs a message");
+                }
+                else
+                {
+                    pageStatus = message;
+                    pageStatusIsError = false;
+                    debugServer.Reply(command.id, true, nlohmann::json{{"shown", message}});
+                }
+            }
+            else if (command.name == "open_page")
+            {
+                std::string wanted;
+                if (command.args.is_object() && command.args.contains("page")
+                    && command.args["page"].is_string())
+                {
+                    wanted = command.args["page"].get<std::string>();
+                }
+                for (char& character : wanted)
+                {
+                    if (character >= 'A' && character <= 'Z')
+                        character = static_cast<char>(character - 'A' + 'a');
+                }
+                int targetPage = -1;
+                if (wanted == "overview" || wanted == "dashboard")
+                    targetPage = 0;
+                else if (wanted == "profile")
+                    targetPage = 1;
+                else if (wanted == "messages")
+                    targetPage = 2;
+                else if (wanted == "friends")
+                    targetPage = 3;
+                else if (wanted == "avatar")
+                    targetPage = 4;
+                else if (wanted == "marketplace" || wanted == "inventory")
+                    targetPage = 5;
+                else if (wanted == "groups")
+                    targetPage = 6;
+                else if (wanted == "create" || wanted == "create game")
+                    targetPage = 9;
+                else if (wanted == "studio")
+                    targetPage = 10;
+                if (targetPage < 0)
+                {
+                    debugServer.Reply(command.id, false, nlohmann::json::object(),
+                        "unknown page; use Overview, Marketplace, Create game, Studio, "
+                        "Profile, Messages, Friends, Avatar, or Groups");
+                }
+                else if (!homeScreen)
+                {
+                    debugServer.Reply(command.id, false, nlohmann::json::object(),
+                        "the client is in a game");
+                }
+                else
+                {
+                    activePage = targetPage;
+                    pageTextField = -1;
+                    if (targetPage == 5)
+                        marketplaceSelected = true;
+                    if (targetPage == 0 || targetPage == 10)
+                        pageStatus.clear();
+                    requestPageRefresh();
+                    debugServer.Reply(command.id, true, nlohmann::json{{"page", targetPage}});
+                }
+            }
+            else if (command.name == "quit")
+            {
+                debugServer.Reply(command.id, true, nlohmann::json{{"closing", true}});
+                window.Close();
+            }
+            else
+            {
+                debugServer.Reply(command.id, false, nlohmann::json::object(),
+                    "unknown command");
+            }
+        }
+        {
+            nlohmann::json debugState = nlohmann::json::object();
+            debugState["pid"] = static_cast<unsigned long>(GetCurrentProcessId());
+            debugState["version"] = KLYRO_CLIENT_VERSION;
+            debugState["pageId"] = activePage;
+            debugState["page"] = PageNameForDebug(activePage, marketplaceSelected);
+            debugState["home"] = homeScreen;
+            debugState["signedIn"] = api.IsLoggedIn();
+            debugState["user"] = api.IsLoggedIn() ? api.CurrentUser().username : std::string();
+            debugState["status"] = pageStatus;
+            debugState["statusError"] = pageStatusIsError;
+            debugState["gameId"] = activeGameId;
+            debugState["genre"] = activeGameGenre;
+            debugState["antiCheat"] = antiCheat.IsRunning();
+            debugState["uptimeSeconds"] = debugServer.UptimeMs() / 1000;
+            debugServer.UpdateState(debugState);
+        }
+#endif
+
         window.SwapBuffers();
     }
 
     // ---- Clean shutdown: the X button, Alt+F4 and the menu's quit all end up here ----
     window.SetCursorCaptured(false);
+    debugServer.Stop();
 
     // 1. Let a game start that is still in flight finish.
     if (gameLaunchThread.joinable())
@@ -6346,6 +6509,17 @@ static int RunApp()
 #ifdef _WIN32
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
 {
+    {
+        const std::wstring debuggerReason = klyro::DebugGuard::CheckNow();
+        if (!debuggerReason.empty())
+        {
+            const std::wstring message =
+                L"Klyro cannot start because another debugger was found.\n\n"
+                + debuggerReason + L"\n\nOnly the Klyro Debugger app can debug Klyro.";
+            MessageBoxW(nullptr, message.c_str(), L"Klyro", MB_OK | MB_ICONERROR);
+            return 1;
+        }
+    }
 #ifdef KLYRO_HAS_ULTIMATE_ANTICHEAT
     Process::SetLaunchParentName(
         Process::GetProcessName(Process::GetParentProcessId()));
