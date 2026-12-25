@@ -9,6 +9,7 @@
 #include <string>
 
 #include "StudioHistory.h"
+#include "../UI/UiKit.h"
 
 struct StudioEditor
 {
@@ -257,10 +258,13 @@ struct StudioEditor
 
         // ---- Panels ----
         Action action = Action::None;
-        const glm::vec3 panel(0.137f, 0.145f, 0.153f);   // Roblox-style charcoal
-        hud.Rect(0, 0, w, top, panel);
-        hud.Rect(0, top, left, h - top, panel);
-        hud.Rect(w - right, top, right, h - top, panel);
+        // Deep navy panels with soft 1 px edges, matching the rest of the client.
+        hud.Rect(0, 0, w, top, ui::topbar);
+        hud.Rect(0, top, left, h - top, ui::sidebar);
+        hud.Rect(w - right, top, right, h - top, ui::sidebar);
+        hud.Rect(0, top - 1 * ui, w, 1 * ui, ui::borderSoft);
+        hud.Rect(left - 1 * ui, top, 1 * ui, h - top, ui::borderSoft);
+        hud.Rect(w - right, top, 1 * ui, h - top, ui::borderSoft);
         const float toolbarY = chromeHeight + 9 * ui;
         auto bar = [&](int i, const char* label)
         { return !popup && Button(hud, 8 * ui + i * 112 * ui, toolbarY, 106 * ui, 32 * ui, label); };
@@ -290,43 +294,50 @@ struct StudioEditor
             snapEnabled = !snapEnabled;
         if (!popup && Button(hud, w - 90 * ui, toolbarY, 82 * ui, 32 * ui, "Exit")) popup = 2;
 
-        hud.DrawText("Toolbox", 12 * ui, top + 12 * ui, 18 * ui, glm::vec3(1));
-        hud.DrawText("Objects", 12 * ui, top + 176 * ui, 15 * ui,
-                     glm::vec3(.72f, .82f, 1.0f));
-        if (!popup && Button(hud, 10 * ui, top + 198 * ui, 150 * ui, 30 * ui,
-                             "Add spawn point"))
-            addObject("Spawn");
-        if (!popup && Button(hud, 10 * ui, top + 232 * ui, 150 * ui, 30 * ui,
-                             "Add hazard"))
-            addObject("Hazard");
+        hud.DrawText("Toolbox", 14 * ui, top + 14 * ui, 16 * ui, ui::text);
+        ui::Divider(hud, 12 * ui, top + 44 * ui, left - 24 * ui);
+        hud.DrawText("Modes", 14 * ui, top + 60 * ui, 11 * ui, ui::muted);
         const char* modes[3] = {"Look around (1)", "Move (2)", "Rotate (3)"};
         for (int i = 0; i < 3; ++i)
-            if (!popup && Button(hud, 10 * ui, top + (42 + i * 40) * ui, 150 * ui, 34 * ui,
-                                 modes[i], mode == i)) mode = i;
-        hud.DrawText("Right mouse: look", 12 * ui, h - 70 * ui, 13 * ui, glm::vec3(.7f));
-        hud.DrawText("WASD fly, Q/E down/up", 12 * ui, h - 50 * ui, 13 * ui, glm::vec3(.7f));
+            if (!popup && Button(hud, 12 * ui, top + (78 + i * 38) * ui, left - 24 * ui,
+                                 32 * ui, modes[i], mode == i)) mode = i;
+        hud.DrawText("Objects", 14 * ui, top + 208 * ui, 11 * ui, ui::muted);
+        if (!popup && Button(hud, 12 * ui, top + 228 * ui, left - 24 * ui, 30 * ui,
+                             "Add spawn point"))
+            addObject("Spawn");
+        if (!popup && Button(hud, 12 * ui, top + 262 * ui, left - 24 * ui, 30 * ui,
+                             "Add hazard"))
+            addObject("Hazard");
+        hud.DrawText("Right mouse: look", 12 * ui, h - 70 * ui, 11 * ui, ui::faint);
+        hud.DrawText("WASD fly, Q/E down/up", 12 * ui, h - 50 * ui, 11 * ui, ui::faint);
         hud.DrawText("Ctrl+Z/Y undo/redo, Ctrl+C/V copy/paste",
-                     12 * ui, h - 92 * ui, 13 * ui, glm::vec3(.7f));
-        hud.DrawText(status.substr(0, 90), left + 10 * ui, h - 24 * ui, 14 * ui, glm::vec3(1));
+                     12 * ui, h - 92 * ui, 11 * ui, ui::faint);
+        if (!status.empty())
+            hud.DrawText(status.substr(0, 90), left + 12 * ui, h - 24 * ui, 12 * ui,
+                         ui::textSoft);
 
-        const float x = w - right + 10 * ui;
-        hud.DrawText("Explorer", x, top + 10 * ui, 18 * ui, glm::vec3(1));
+        const float x = w - right + 12 * ui;
+        hud.DrawText("Explorer", x, top + 14 * ui, 16 * ui, ui::text);
+        ui::Divider(hud, x, top + 44 * ui, right - 24 * ui);
         if (mouse.x > w - right && mouse.y < top + 196 * ui && scroll != 0)
             first += scroll > 0 ? -1 : 1;
         first = std::clamp(first, 0, std::max(0, count() - 7));
         for (int i = first; i < count() && i < first + 7; ++i)
-            if (Button(hud, x, top + (36 + (i - first) * 22) * ui, right - 20 * ui, 20 * ui,
-                       project.parts[i].name.substr(0, 30), i == selected) && !popup)
+            if (RowButton(hud, x, top + (50 + (i - first) * 22) * ui, right - 24 * ui, 20 * ui,
+                          project.parts[i].name.substr(0, 30), i == selected) && !popup)
                 selected = i;
+        if (count() == 0)
+            hud.DrawText("No parts yet", x, top + 54 * ui, 12 * ui, ui::faint);
 
-        float y = top + 204 * ui;
-        hud.DrawText("Properties", x, y, 18 * ui, glm::vec3(1));
-        y += 26 * ui;
+        float y = top + 214 * ui;
+        hud.DrawText("Properties", x, y, 16 * ui, ui::text);
+        ui::Divider(hud, x, y + 26 * ui, right - 24 * ui);
+        y += 38 * ui;
         if (selected >= 0)
         {
             StudioPart& p = project.parts[selected];
-            hud.DrawText(p.kind, x + 150 * ui, y, 14 * ui,
-                         glm::vec3(.75f, .84f, 1.0f));
+            hud.DrawText(p.kind, x, y, 11 * ui, ui::accent);
+            y += 20 * ui;
             struct Group { const char* title; glm::vec3* v; float step, lo, hi; };
             const Group groups[] = {{"Position", &p.position, .5f, -10000, 10000},
                                     {"Size", &p.size, .5f, .05f, 1000},
@@ -334,13 +345,13 @@ struct StudioEditor
                                     {"Color", &p.color, .1f, 0, 1}};
             for (const Group& g : groups)
             {
-                hud.DrawText(g.title, x, y, 14 * ui, glm::vec3(0.62f, 0.63f, 0.65f));
-                y += 17 * ui;
+                hud.DrawText(g.title, x, y, 11 * ui, ui::muted);
+                y += 18 * ui;
                 for (int a = 0; a < 3; ++a, y += 21 * ui)
                 {
                     char text[32];
                     std::snprintf(text, sizeof(text), "%c  %.2f", "XYZ"[a], (*g.v)[a]);
-                    hud.DrawText(text, x, y + 3 * ui, 14 * ui, glm::vec3(.9f));
+                    hud.DrawText(text, x, y + 3 * ui, 12.5f * ui, ui::textSoft);
                     float change = 0;
                     if (Button(hud, x + 150 * ui, y, 46 * ui, 19 * ui, "-")) change = -g.step;
                     if (Button(hud, x + 200 * ui, y, 46 * ui, 19 * ui, "+")) change = g.step;
@@ -354,7 +365,7 @@ struct StudioEditor
             if (p.kind == "Hazard")
             {
                 hud.DrawText("Hazard damage: " + std::to_string(p.damage),
-                             x, y + 3 * ui, 14 * ui, glm::vec3(.9f));
+                             x, y + 3 * ui, 12.5f * ui, ui::textSoft);
                 float change = 0.0f;
                 if (Button(hud, x + 150 * ui, y, 46 * ui, 19 * ui, "-"))
                     change = -1.0f;
@@ -379,46 +390,53 @@ struct StudioEditor
             const float cardH = 190.0f * ui;
             const float cardX = cx - cardW * 0.5f;
             const float cardY = cy - cardH * 0.5f;
-            const glm::vec3 blue(0.20f, 0.48f, 0.92f);
+            hud.Rect(0, 0, w, h, ui::bg, 0.94f);
+            hud.Rect(cx - 80.0f * ui, cy - 190.0f * ui, cardW + 160.0f * ui,
+                     cardH + 230.0f * ui, ui::accent, 0.05f,
+                     (cardW + 160.0f * ui) * 0.5f);
+            ui::Card(hud, cardX, cardY, cardW, cardH, ui::surface, 18.0f * ui);
+            hud.Rect(cardX + 28.0f * ui, cardY + 24.0f * ui, 34.0f * ui,
+                     34.0f * ui, ui::accent, 1.0f, 10.0f * ui);
+            hud.DrawTextCentered("K", cardX + 45.0f * ui, cardY + 30.0f * ui,
+                                 20.0f * ui, glm::vec3(1));
+            hud.DrawText("Klyro Studio", cardX + 72.0f * ui, cardY + 31.0f * ui,
+                         15.0f * ui, ui::textSoft);
+            ui::DrawIcon(hud, ui::Icon::Play, cardX + cardW - 44.0f * ui,
+                         cardY + 41.0f * ui, 22.0f * ui, ui::accent, ui::surface);
+            hud.DrawText("Loading play test", cardX + 30.0f * ui,
+                         cardY + 78.0f * ui, 23.0f * ui, ui::text);
+            hud.DrawText("Preparing your local world...", cardX + 30.0f * ui,
+                         cardY + 112.0f * ui, 13.0f * ui, ui::muted);
 
-            hud.Rect(0, 0, w, h, glm::vec3(0.055f, 0.065f, 0.085f), 0.96f);
-            hud.Rect(cardX, cardY, cardW, cardH,
-                     glm::vec3(0.11f, 0.13f, 0.17f), 18.0f * ui);
-            hud.Rect(cardX, cardY, 7.0f * ui, cardH, blue, 1.0f, 18.0f * ui);
-            hud.DrawTextCentered("KLYRO",
-                                 cx, cardY + 24.0f * ui, 30.0f * ui,
-                                 glm::vec3(1));
-            hud.DrawTextCentered("Loading Play Test",
-                                 cx, cardY + 70.0f * ui, 21.0f * ui,
-                                 glm::vec3(0.78f, 0.84f, 0.92f));
-            hud.DrawTextCentered("Preparing your local world...",
-                                 cx, cardY + 108.0f * ui, 16.0f * ui,
-                                 glm::vec3(0.92f));
-
-            const float barW = cardW - 64.0f * ui;
-            const float barX = cardX + 32.0f * ui;
+            const float barW = cardW - 60.0f * ui;
+            const float barX = cardX + 30.0f * ui;
             const float barY = cardY + cardH - 42.0f * ui;
-            hud.Rect(barX, barY, barW, 9.0f * ui,
-                     glm::vec3(0.055f, 0.070f, 0.095f), 1.0f, 4.0f * ui);
-            hud.Rect(barX, barY, barW * (1.0f - loading),
-                     9.0f * ui, blue, 1.0f, 4.0f * ui);
+            hud.Rect(barX, barY, barW, 8.0f * ui, ui::surfaceRaised,
+                     1.0f, 4.0f * ui);
+            hud.Rect(barX, barY, std::max(8.0f * ui, barW * (1.0f - loading)),
+                     8.0f * ui, ui::accent, 1.0f, 4.0f * ui);
             loading -= std::min(dt, 0.05f);
             if (loading <= 0) { popup = 0; action = Action::PlayTest; }
         }
         else if (popup && popupShown)
         {
             const float bx = w / 2 - 260 * ui, by = h / 2 - 70 * ui;
-            hud.Rect(0, 0, w, h, glm::vec3(0), 0.6f);
-            hud.Rect(bx, by, 520 * ui, 140 * ui, panel, 1.0f, 14 * ui);
-            hud.DrawText(popup == 1 ? "Are you sure you want to publish?" :
+            hud.Rect(0, 0, w, h, glm::vec3(0), 0.62f);
+            ui::Card(hud, bx, by, 520 * ui, 140 * ui, ui::surface, 16 * ui);
+            hud.DrawText(popup == 1 ? "Publish this game?" :
                          popup == 4 ? "Choose a Studio template" :
                          "Save changes before leaving?",
-                         bx + 20 * ui, by + 24 * ui, 22 * ui, glm::vec3(1));
-            auto choice = [&](int i, const char* label)
-            { return Button(hud, bx + (20 + i * 165) * ui, by + 82 * ui, 150 * ui, 38 * ui, label); };
+                         bx + 24 * ui, by + 24 * ui, 19 * ui, ui::text);
+            hud.DrawText(popup == 1 ? "Your project will be saved to Klyro." :
+                         popup == 4 ? "Pick a starting point for your new project." :
+                         "You have unsaved changes in this project.",
+                         bx + 24 * ui, by + 54 * ui, 12 * ui, ui::muted);
+            auto choice = [&](int i, const char* label,
+                              ui::Tone tone = ui::Tone::Normal)
+            { return Button(hud, bx + (20 + i * 165) * ui, by + 82 * ui, 150 * ui, 38 * ui, label, false, tone); };
             if (popup == 1)
             {
-                if (choice(0, "Publish")) { action = Action::Publish; popup = 0; }
+                if (choice(0, "Publish", ui::Tone::Primary)) { action = Action::Publish; popup = 0; }
                 if (choice(1, "Cancel")) popup = 0;
             }
             else if (popup == 4)
@@ -429,8 +447,8 @@ struct StudioEditor
             }
             else
             {
-                if (choice(0, "Save changes")) { action = Action::SaveAndExit; popup = 0; }
-                if (choice(1, "Leave, don't save")) { project = saved; action = Action::Exit; popup = 0; }
+                if (choice(0, "Save changes", ui::Tone::Primary)) { action = Action::SaveAndExit; popup = 0; }
+                if (choice(1, "Leave, don't save", ui::Tone::Danger)) { project = saved; action = Action::Exit; popup = 0; }
                 if (choice(2, "Cancel")) popup = 0;
             }
         }
@@ -453,13 +471,26 @@ private:
     glm::vec2 mouse{0}, startMouse{0}, screenAxis{0}, screen{1};
     glm::mat4 vp{1.0f};
 
-    bool Button(Hud& hud, float x, float y, float w, float h, const std::string& label, bool on = false)
+    bool Button(Hud& hud, float x, float y, float w, float h, const std::string& label,
+                bool on = false, ui::Tone tone = ui::Tone::Normal)
     {
         const bool over = mouse.x >= x && mouse.x <= x + w && mouse.y >= y && mouse.y <= y + h;
-        hud.Rect(x, y, w, h, on ? glm::vec3(0.20f, 0.37f, 1.0f)
-                             : over ? glm::vec3(0.29f, 0.30f, 0.31f) : glm::vec3(0.224f, 0.231f, 0.239f),
-                 1.0f, std::min(8.0f * ui, h * 0.5f));
-        hud.DrawText(label, x + 8 * ui, y + h / 2 - 8 * ui, 15 * ui, glm::vec3(1));
+        ui::Button(hud, x, y, w, h, label, over, tone, on, 13.0f * ui,
+                   std::min(9.0f * ui, h * 0.5f));
+        return over && click;
+    }
+
+    // Left-aligned row used by the Explorer list (keeps long part names readable).
+    bool RowButton(Hud& hud, float x, float y, float w, float h, const std::string& label, bool on)
+    {
+        const bool over = mouse.x >= x && mouse.x <= x + w && mouse.y >= y && mouse.y <= y + h;
+        ui::Button(hud, x, y, w, h, "", over, ui::Tone::Normal, on, 12.0f * ui,
+                   7.0f * ui);
+        std::string shown = label;
+        while (shown.size() > 1 && hud.TextWidth(shown, 12.5f * ui) > w - 14.0f * ui)
+            shown.pop_back();
+        hud.DrawText(shown, x + 8.0f * ui, y + (h - 12.5f * ui) * 0.5f, 12.5f * ui,
+                     on ? ui::text : (over ? ui::text : ui::textSoft));
         return over && click;
     }
 
