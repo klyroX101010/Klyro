@@ -47,14 +47,14 @@ constexpr int kRowBoxHeight = 36;
 constexpr int kMaxVisibleClients = 8;
 constexpr int kLogLeft = 292;
 constexpr int kLogRight = 918;
-constexpr int kLogTop = 230;
+constexpr int kLogTop = 266;
 constexpr int kLogLineHeight = 18;
-constexpr int kLogVisibleLines = 14;
+constexpr int kLogVisibleLines = 12;
 constexpr int kStateCardLeft = 274;
 constexpr int kStateCardRight = 936;
 constexpr int kStateCardTop = 50;
-constexpr int kStateCardBottom = 186;
-constexpr int kLogCardTop = 196;
+constexpr int kStateCardBottom = 222;
+constexpr int kLogCardTop = 232;
 constexpr int kLogCardBottom = 496;
 constexpr int kCommandFieldLeft = 274;
 constexpr int kCommandFieldRight = 804;
@@ -411,6 +411,11 @@ void DrawOwnerButton(const DRAWITEMSTRUCT& item, ButtonTone tone, HFONT font)
         border = kBorderSoftColor;
         glyph = kFaintColor;
     }
+    const COLORREF backdrop = item.rcItem.left < Px(kSidebarWidth)
+        ? kSidebarColor : kWindowColor;
+    HBRUSH backdropBrush = CreateSolidBrush(backdrop);
+    FillRect(item.hDC, &item.rcItem, backdropBrush);
+    DeleteObject(backdropBrush);
     FillRoundedRectPixels(item.hDC, item.rcItem, std::max(1, Px(9)), fill, border);
     wchar_t text[128]{};
     GetWindowTextW(item.hwndItem, text, 128);
@@ -1014,24 +1019,48 @@ void DrawStateCard(HDC deviceContext)
 
     for (int column = 0; column < 4; ++column)
     {
-        DrawWide(deviceContext, columns[column], 64, columnWidth, rowOneLabels[column],
+        DrawWide(deviceContext, columns[column], 60, columnWidth, rowOneLabels[column],
             g_smallFont, kMutedColor);
-        DrawWide(deviceContext, columns[column], 80, columnWidth, Widen(valuesOne[column]),
+        DrawWide(deviceContext, columns[column], 75, columnWidth, Widen(valuesOne[column]),
             g_bodyFont, kTextColor);
-        DrawWide(deviceContext, columns[column], 103, columnWidth, rowTwoLabels[column],
+        DrawWide(deviceContext, columns[column], 97, columnWidth, rowTwoLabels[column],
             g_smallFont, kMutedColor);
-        DrawWide(deviceContext, columns[column], 119, columnWidth, Widen(valuesTwo[column]),
+        DrawWide(deviceContext, columns[column], 112, columnWidth, Widen(valuesTwo[column]),
             g_bodyFont, kTextColor);
     }
 
-    DrawWide(deviceContext, 292, 142, 626, L"Status", g_smallFont, kMutedColor);
+    std::string position = "-";
+    if (g_state.is_object() && g_state.contains("position") &&
+        g_state["position"].is_object())
+    {
+        const nlohmann::json& point = g_state["position"];
+        char buffer[96]{};
+        snprintf(buffer, sizeof(buffer), "%.1f, %.1f, %.1f",
+            point.value("x", 0.0), point.value("y", 0.0), point.value("z", 0.0));
+        position = buffer;
+    }
+    const std::string gameIdText = gameId > 0 ? "#" + std::to_string(gameId) : "-";
+    std::string blockCount = "-";
+    if (g_state.is_object() && g_state.contains("blockCount") &&
+        g_state["blockCount"].is_number_integer())
+        blockCount = std::to_string(g_state["blockCount"].get<long long>());
+    DrawWide(deviceContext, 292, 135, 300, L"Position", g_smallFont, kMutedColor);
+    DrawWide(deviceContext, 292, 150, 300, Widen(position), g_bodyFont, kTextColor);
+    DrawWide(deviceContext, 604, 135, columnWidth, L"Game ID", g_smallFont, kMutedColor);
+    DrawWide(deviceContext, 604, 150, columnWidth, Widen(gameIdText), g_bodyFont,
+        kTextColor);
+    DrawWide(deviceContext, 760, 135, columnWidth, L"Blocks", g_smallFont, kMutedColor);
+    DrawWide(deviceContext, 760, 150, columnWidth, Widen(blockCount), g_bodyFont,
+        kTextColor);
+
+    DrawWide(deviceContext, 292, 177, 626, L"Status", g_smallFont, kMutedColor);
     std::string status = StateValue("status");
     if (g_state.is_object() && !g_state.empty() && status.empty())
         status = "No message";
     if (!g_state.is_object() || g_state.empty())
         status = "-";
     const bool statusError = g_state.is_object() && g_state.value("statusError", false);
-    DrawWide(deviceContext, 292, 158, 626, Widen(status), g_bodyFont,
+    DrawWide(deviceContext, 292, 192, 626, Widen(status), g_bodyFont,
         statusError ? kDangerColor : kSoftTextColor);
 }
 
@@ -1270,6 +1299,14 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     {
         PAINTSTRUCT paint{};
         HDC deviceContext = BeginPaint(window, &paint);
+        RECT client{};
+        GetClientRect(window, &client);
+        FillRect(deviceContext, &client, g_windowBrush);
+        RECT sidebar{0, 0, Px(kSidebarWidth), client.bottom};
+        FillRect(deviceContext, &sidebar, g_sidebarBrush);
+        RECT divider{Px(kSidebarWidth), 0, Px(kSidebarWidth) + std::max(1, Px(1)),
+            client.bottom};
+        FillRect(deviceContext, &divider, g_borderBrush);
         PaintSidebar(deviceContext);
         PaintWindow(deviceContext);
         EndPaint(window, &paint);

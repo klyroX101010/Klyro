@@ -195,7 +195,7 @@ namespace ui
     // ---- Icons -------------------------------------------------------------
     enum class Icon { Home, Store, Plus, Sliders, User, Chat, Friends, Shirt, Bag,
                       Group, Search, Bell, Menu, Close, Check, Download, LogOut,
-                      Play, Shield, Info, ChevronRight, TrendUp };
+                      Play, Shield, Info, ChevronRight, TrendUp, Coin };
 
     // Draws a simple line icon in the square centered at (cx, cy). `clear`
     // must match the surface behind the icon and is used for cut-outs.
@@ -339,6 +339,14 @@ namespace ui
             L(0.10f, 0.74f, 0.38f, 0.48f); L(0.38f, 0.48f, 0.58f, 0.64f);
             L(0.58f, 0.64f, 0.88f, 0.26f);
             L(0.68f, 0.26f, 0.90f, 0.26f); L(0.90f, 0.26f, 0.90f, 0.48f);
+            break;
+        case Icon::Coin:
+            hud.Rect(left + 0.08f * size, top + 0.08f * size,
+                     0.84f * size, 0.84f * size, color, 1.0f, 0.42f * size);
+            hud.Rect(left + 0.19f * size, top + 0.19f * size,
+                     0.62f * size, 0.62f * size, clear, 1.0f, 0.31f * size);
+            hud.Rect(left + 0.36f * size, top + 0.36f * size,
+                     0.28f * size, 0.28f * size, color, 1.0f, 0.14f * size);
             break;
         }
     }

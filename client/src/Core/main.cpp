@@ -65,7 +65,7 @@ static std::string PageNameForDebug(int activePage, bool marketplaceSelected)
 {
     switch (activePage)
     {
-    case 0: return "Overview";
+    case 0: return "Home";
     case 1: return "Profile";
     case 2: return "Messages";
     case 3: return "Friends";
@@ -1055,6 +1055,11 @@ static int RunApp()
     std::future<PageRefreshResult> pageRefreshFuture;
     PageRefreshRequest queuedPageRefresh;
     bool hasQueuedPageRefresh = false;
+    std::future<ApiResult> playRewardFuture;
+    float playRewardTimer = 0.0f;
+    float playRewardDelay = 15.0f;
+    float coinRewardFlashTimer = 0.0f;
+    long long coinRewardFlashAmount = 0;
 
     auto refreshPage = [&]()
     {
@@ -1479,6 +1484,53 @@ static int RunApp()
         double now = glfwGetTime();
         float deltaTime = static_cast<float>(now - lastTime);
         lastTime = now;
+
+        if (!homeScreen && !gameLaunchPending)
+        {
+            playRewardTimer += deltaTime;
+            if (playRewardTimer >= playRewardDelay && !playRewardFuture.valid())
+            {
+                playRewardTimer = 0.0f;
+                playRewardDelay = 60.0f;
+                try
+                {
+                    playRewardFuture = std::async(std::launch::async,
+                        [rewardApi = api]() mutable
+                        {
+                            return rewardApi.ClaimPlayReward();
+                        });
+                }
+                catch (...)
+                {
+                }
+            }
+        }
+        else
+        {
+            playRewardTimer = 0.0f;
+            playRewardDelay = 15.0f;
+        }
+        if (playRewardFuture.valid() &&
+            playRewardFuture.wait_for(std::chrono::seconds(0)) ==
+                std::future_status::ready)
+        {
+            const ApiResult rewardResult = playRewardFuture.get();
+            if (rewardResult.ok)
+            {
+                if (rewardResult.data.is_object() &&
+                    rewardResult.data.contains("balance") &&
+                    rewardResult.data["balance"].is_number_integer())
+                    api.SetBalance(rewardResult.data["balance"].get<long long>());
+                const long long earned = rewardResult.data.value("earned", 0LL);
+                if (earned > 0)
+                {
+                    coinRewardFlashAmount = earned;
+                    coinRewardFlashTimer = 3.0f;
+                }
+            }
+        }
+        if (coinRewardFlashTimer > 0.0f)
+            coinRewardFlashTimer = std::max(0.0f, coinRewardFlashTimer - deltaTime);
 
         window.PollEvents();
         pollPageRefresh();
@@ -2633,7 +2685,7 @@ static int RunApp()
                                             static_cast<float>(screenWidth) - sidebarWidth - contentMargin * 2.0f);
         const float cardStartX = sidebarWidth + contentMargin;
         const char* sidebarLabels[] = {
-            "Overview", "Marketplace", "Create game", "Studio", "Profile",
+            "Home", "Marketplace", "Create", "Studio", "Profile",
             "Messages", "Friends", "Avatar", "Inventory", "Groups",
         };
         const int sidebarPages[] = {0, 5, 9, 10, 1, 2, 3, 4, 5, 6};
@@ -2645,51 +2697,6 @@ static int RunApp()
         {
             return sidebarNavStartY + static_cast<float>(index) * sidebarRowStep;
         };
-        const float dashboardStatsY = topbarHeight + 24.0f * ui;
-        const int dashboardMetricColumns = contentWidth < 760.0f * ui ? 2 : 4;
-        const float dashboardMetricGap = 14.0f * ui;
-        const float dashboardMetricWidth =
-            (contentWidth - dashboardMetricGap * (dashboardMetricColumns - 1)) /
-            dashboardMetricColumns;
-        const float dashboardMetricHeight = 110.0f * ui;
-        const int dashboardMetricRows =
-            (4 + dashboardMetricColumns - 1) / dashboardMetricColumns;
-        const float dashboardChartY = dashboardStatsY +
-            dashboardMetricRows * dashboardMetricHeight +
-            (dashboardMetricRows - 1) * dashboardMetricGap + 18.0f * ui;
-        const float dashboardLowerHeight = 156.0f * ui;
-        const float dashboardChartHeight = std::max(
-            184.0f * ui,
-            std::min(300.0f * ui,
-                     static_cast<float>(screenHeight) - dashboardChartY -
-                         dashboardLowerHeight - 3.0f * cardGap));
-        const float dashboardLowerY = dashboardChartY + dashboardChartHeight + cardGap;
-        const float dashboardActualLowerHeight = std::max(
-            120.0f * ui, static_cast<float>(screenHeight) - dashboardLowerY -
-                             contentMargin);
-        const float dashboardMainWidth = (contentWidth - cardGap) * 0.66f;
-        const float dashboardSideX = cardStartX + dashboardMainWidth + cardGap;
-        const float dashboardSideWidth = contentWidth - dashboardMainWidth - cardGap;
-        const float dashboardRecentWidth = (contentWidth - cardGap) * 0.58f;
-        const float dashboardGenreX = cardStartX + dashboardRecentWidth + cardGap;
-        const float dashboardGenreWidth = contentWidth - dashboardRecentWidth - cardGap;
-        const float dashboardRowY = dashboardLowerY + 46.0f * ui;
-        const float dashboardRowHeight = 30.0f * ui;
-        const int dashboardVisibleGames = std::max(
-            1, static_cast<int>((dashboardActualLowerHeight - 62.0f * ui) /
-                                dashboardRowHeight));
-        const bool dashboardShowGameActions = dashboardRecentWidth >= 300.0f * ui;
-        const bool dashboardShowGameSummary = dashboardRecentWidth >= 430.0f * ui;
-        const float dashboardActionHeight = 20.0f * ui;
-        const float dashboardActionOffsetY = 3.0f * ui;
-        const float dashboardRateSlotW = 18.0f * ui;
-        const float dashboardRateBoxW = 16.0f * ui;
-        const float dashboardFavW = 48.0f * ui;
-        const float dashboardReportW = 58.0f * ui;
-        const float dashboardActionRight = cardStartX + dashboardRecentWidth - 10.0f * ui;
-        const float dashboardReportX = dashboardActionRight - dashboardReportW;
-        const float dashboardFavX = dashboardReportX - 6.0f * ui - dashboardFavW;
-        const float dashboardRateX = dashboardFavX - 8.0f * ui - dashboardRateSlotW * 5.0f;
         const float reportPanelWidth = std::min(
             540.0f * ui, static_cast<float>(screenWidth) - 48.0f * ui);
         const float reportPanelHeight = 276.0f * ui;
@@ -2710,6 +2717,35 @@ static int RunApp()
             reportPanelX + reportPanelWidth - 24.0f * ui - reportButtonW;
         const float avatarButtonX = static_cast<float>(screenWidth) - 54.0f * ui;
         const float notificationButtonX = avatarButtonX - 54.0f * ui;
+        const std::string coinText =
+            std::to_string(std::max(0LL, api.CurrentUser().balance));
+        const float coinButtonWidth = hud.TextWidth(coinText, 14.0f * ui) + 62.0f * ui;
+        const float coinButtonX = notificationButtonX - 10.0f * ui - coinButtonWidth;
+        const float discoverTitleY = topbarHeight + 20.0f * ui;
+        const float discoverHeroY = discoverTitleY + 50.0f * ui;
+        const float discoverHeroHeight = 170.0f * ui;
+        const float discoverHeroArtSize = discoverHeroHeight - 24.0f * ui;
+        const float discoverHeroArtX =
+            cardStartX + contentWidth - discoverHeroArtSize - 16.0f * ui;
+        const float discoverHeroPlayX = cardStartX + 24.0f * ui;
+        const float discoverHeroPlayY =
+            discoverHeroY + discoverHeroHeight - 50.0f * ui;
+        const float discoverHeroPlayW = 148.0f * ui;
+        const float discoverHeroPlayH = 40.0f * ui;
+        const float discoverGridY =
+            discoverHeroY + discoverHeroHeight + 50.0f * ui;
+        const int discoverColumns =
+            contentWidth < 640.0f * ui ? 2 : (contentWidth < 980.0f * ui ? 3 : 4);
+        const float discoverGap = 16.0f * ui;
+        const float discoverCardWidth =
+            (contentWidth - discoverGap * static_cast<float>(discoverColumns - 1)) /
+            static_cast<float>(discoverColumns);
+        const float discoverThumbHeight = discoverCardWidth * 0.44f + 6.0f * ui;
+        const float discoverCardHeight = discoverThumbHeight + 40.0f * ui;
+        const int discoverVisibleRows = std::max(1, static_cast<int>(
+            (static_cast<float>(screenHeight) - discoverGridY - contentMargin) /
+            (discoverCardHeight + discoverGap)));
+        const int discoverCapacity = discoverColumns * discoverVisibleRows;
         const float studioToolbarX = cardStartX + 16.0f;
         const float studioToolbarY = 145.0f;
         const float studioToolbarGap = 8.0f;
@@ -2765,28 +2801,11 @@ static int RunApp()
             glm::vec3(0.36f, 0.78f, 0.58f),
         };
         std::vector<const KlyroGame*> dashboardGames;
-        std::vector<long long> dashboardCreatorIds;
-        std::vector<std::pair<std::string, int>> dashboardGenres;
-        long long dashboardTotalVisits = 0;
         long long dashboardTotalPlayers = 0;
         for (const auto& game : api.Games())
         {
             dashboardGames.push_back(&game);
-            dashboardTotalVisits += std::max(0LL, game.visits);
             dashboardTotalPlayers += std::max(0LL, game.playing);
-            if (game.ownerId > 0 &&
-                std::find(dashboardCreatorIds.begin(), dashboardCreatorIds.end(),
-                          game.ownerId) == dashboardCreatorIds.end())
-                dashboardCreatorIds.push_back(game.ownerId);
-
-            const std::string genre = game.genre.empty() ? "Other" : game.genre;
-            auto genreEntry = std::find_if(
-                dashboardGenres.begin(), dashboardGenres.end(),
-                [&](const auto& entry) { return entry.first == genre; });
-            if (genreEntry == dashboardGenres.end())
-                dashboardGenres.emplace_back(genre, 1);
-            else
-                ++genreEntry->second;
         }
         std::stable_sort(
             dashboardGames.begin(), dashboardGames.end(),
@@ -2795,23 +2814,6 @@ static int RunApp()
                 if (lhs->visits != rhs->visits)
                     return lhs->visits > rhs->visits;
                 return lhs->name < rhs->name;
-            });
-        std::vector<const KlyroGame*> dashboardLiveGames = dashboardGames;
-        std::stable_sort(
-            dashboardLiveGames.begin(), dashboardLiveGames.end(),
-            [](const KlyroGame* lhs, const KlyroGame* rhs)
-            {
-                if (lhs->playing != rhs->playing)
-                    return lhs->playing > rhs->playing;
-                return lhs->name < rhs->name;
-            });
-        std::stable_sort(
-            dashboardGenres.begin(), dashboardGenres.end(),
-            [](const auto& lhs, const auto& rhs)
-            {
-                if (lhs.second != rhs.second)
-                    return lhs.second > rhs.second;
-                return lhs.first < rhs.first;
             });
 
 #ifdef KLYRO_HAS_ULTIMATE_ANTICHEAT
@@ -2894,6 +2896,14 @@ static int RunApp()
                          mousePosition.x <= notificationButtonX + 34.0f * ui)
                 {
                     activePage = 2;
+                    pageTextField = -1;
+                    requestPageRefresh();
+                }
+                else if (mousePosition.x >= coinButtonX &&
+                         mousePosition.x <= coinButtonX + coinButtonWidth)
+                {
+                    activePage = 5;
+                    marketplaceSelected = true;
                     pageTextField = -1;
                     requestPageRefresh();
                 }
@@ -3164,6 +3174,7 @@ static int RunApp()
                             ApiResult result = api.PurchaseAsset(pageAssets[i].value("id", 0LL));
                             if (result.ok)
                             {
+                                api.FetchMe();
                                 refreshPage();
                                 if (!pageStatusIsError)
                                 {
@@ -3783,109 +3794,53 @@ static int RunApp()
 
             if (activePage == 0)
             {
-                const size_t visibleGameCount = std::min(
-                    static_cast<size_t>(dashboardVisibleGames), dashboardGames.size());
-                for (size_t i = 0; i < visibleGameCount; ++i)
+                long long clickedGameId = 0;
+                if (!dashboardGames.empty() &&
+                    mousePosition.x >= discoverHeroPlayX &&
+                    mousePosition.x <= discoverHeroPlayX + discoverHeroPlayW &&
+                    mousePosition.y >= discoverHeroPlayY &&
+                    mousePosition.y <= discoverHeroPlayY + discoverHeroPlayH)
                 {
-                    const float rowY = dashboardRowY + static_cast<float>(i) *
-                        dashboardRowHeight;
-                    if (mousePosition.x < cardStartX + 12.0f * ui ||
-                        mousePosition.x > cardStartX + dashboardRecentWidth ||
-                        mousePosition.y < rowY ||
-                        mousePosition.y > rowY + dashboardRowHeight - 4.0f * ui)
-                        continue;
-
-                    const KlyroGame selectedGame = *dashboardGames[i];
-                    if (dashboardShowGameActions &&
-                        mousePosition.y >= rowY + dashboardActionOffsetY &&
-                        mousePosition.y <= rowY + dashboardActionOffsetY + dashboardActionHeight)
+                    clickedGameId = dashboardGames.front()->id;
+                }
+                else
+                {
+                    const size_t visibleCount = std::min(
+                        static_cast<size_t>(discoverCapacity), dashboardGames.size());
+                    for (size_t i = 0; i < visibleCount; ++i)
                     {
-                        if (mousePosition.x >= dashboardReportX &&
-                            mousePosition.x <= dashboardReportX + dashboardReportW)
+                        const int column = static_cast<int>(i) % discoverColumns;
+                        const int row = static_cast<int>(i) / discoverColumns;
+                        const float x = cardStartX +
+                            static_cast<float>(column) * (discoverCardWidth + discoverGap);
+                        const float y = discoverGridY +
+                            static_cast<float>(row) * (discoverCardHeight + discoverGap);
+                        if (mousePosition.x >= x &&
+                            mousePosition.x <= x + discoverCardWidth &&
+                            mousePosition.y >= y &&
+                            mousePosition.y <= y + discoverCardHeight)
                         {
-                            reportOpen = true;
-                            reportTargetType = "game";
-                            reportTargetId = selectedGame.id;
-                            reportTargetLabel = selectedGame.name;
-                            reportReason.clear();
-                            reportFeedback.clear();
-                            reportFeedbackIsError = false;
-                            pageTextField = 8;
-                            mousePressed = false;
-                            break;
-                        }
-                        if (mousePosition.x >= dashboardFavX &&
-                            mousePosition.x <= dashboardFavX + dashboardFavW)
-                        {
-                            const ApiResult favoriteResult =
-                                api.ToggleGameFavorite(selectedGame.id);
-                            if (favoriteResult.ok)
-                            {
-                                const ApiResult gamesResult = api.FetchGames();
-                                gameCatalogError = gamesResult.ok ? "" : gamesResult.message;
-                                pageStatus = std::string(
-                                    favoriteResult.data.value("isFavorite", false)
-                                        ? "Added to favorites: "
-                                        : "Removed from favorites: ") + selectedGame.name;
-                                pageStatusIsError = !gamesResult.ok;
-                            }
-                            else
-                            {
-                                pageStatus = favoriteResult.message;
-                                pageStatusIsError = true;
-                            }
-                            mousePressed = false;
-                            break;
-                        }
-                        if (mousePosition.x >= dashboardRateX &&
-                            mousePosition.x <= dashboardRateX + dashboardRateSlotW * 5.0f)
-                        {
-                            const int rating = std::clamp(
-                                static_cast<int>((mousePosition.x - dashboardRateX) /
-                                                 dashboardRateSlotW) + 1, 1, 5);
-                            const ApiResult ratingResult = api.RateGame(selectedGame.id, rating);
-                            if (ratingResult.ok)
-                            {
-                                myGameRatings[selectedGame.id] = rating;
-                                const ApiResult gamesResult = api.FetchGames();
-                                gameCatalogError = gamesResult.ok ? "" : gamesResult.message;
-                                const int tenths = static_cast<int>(
-                                    ratingResult.data.value("averageRating", 0.0) * 10.0 + 0.5);
-                                pageStatus = "You rated " + selectedGame.name + " " +
-                                    std::to_string(rating) + "/5. Average: " +
-                                    std::to_string(tenths / 10) + "." +
-                                    std::to_string(tenths % 10);
-                                pageStatusIsError = !gamesResult.ok;
-                            }
-                            else
-                            {
-                                pageStatus = ratingResult.message;
-                                pageStatusIsError = true;
-                            }
-                            mousePressed = false;
+                            clickedGameId = dashboardGames[i]->id;
                             break;
                         }
                     }
-
-                    const long long launchedGameId = selectedGame.id;
+                }
+                if (clickedGameId > 0)
+                {
 #ifdef KLYRO_HAS_ULTIMATE_ANTICHEAT
                     if (!deviceConsentDecided)
                     {
-                        pendingGameId = launchedGameId;
+                        pendingGameId = clickedGameId;
                         showDeviceConsent = true;
-                        mousePressed = false;
-                        break;
                     }
-#endif
-                    launchGame(launchedGameId,
-#ifdef KLYRO_HAS_ULTIMATE_ANTICHEAT
-                               reportDeviceIdentifier
+                    else
+                    {
+                        launchGame(clickedGameId, reportDeviceIdentifier);
+                    }
 #else
-                               false
+                    launchGame(clickedGameId, false);
 #endif
-                    );
                     mousePressed = false;
-                    break;
                 }
             }
         }
@@ -4061,10 +4016,11 @@ static int RunApp()
             {
                 const std::string hint = "E: Break block    Q: Place block";
                 const float hintW = hud.TextWidth(hint, 13.0f * uiScale) + 28.0f * uiScale;
-                hud.Rect(20.0f * uiScale, screenHeight - 46.0f * uiScale,
+                const float hintX = static_cast<float>(screenWidth) * 0.5f - hintW * 0.5f;
+                hud.Rect(hintX, screenHeight - 46.0f * uiScale,
                          hintW, 30.0f * uiScale, glm::vec3(0.025f, 0.032f, 0.045f),
                          0.62f, 15.0f * uiScale);
-                hud.DrawText(hint, 34.0f * uiScale, screenHeight - 38.0f * uiScale,
+                hud.DrawText(hint, hintX + 14.0f * uiScale, screenHeight - 38.0f * uiScale,
                              13.0f * uiScale, ui::textSoft);
             }
 
@@ -4091,10 +4047,10 @@ static int RunApp()
                 hud.Rect(healthX, healthY, std::max(6.0f * uiScale, healthW * healthRatio),
                          healthH, healthColor, 1.0f, 6.0f * uiScale);
 
-            // Minimap glass card, top-right.
+            // Minimap glass card, top-right, under the window chrome.
             const float mapSize = 150.0f * uiScale;
             const float mapX = static_cast<float>(screenWidth) - mapSize - 24.0f * uiScale;
-            const float mapY = 24.0f * uiScale;
+            const float mapY = chromeHeight + 12.0f * uiScale;
             const float mapCenterX = mapX + mapSize * 0.5f;
             const float mapCenterY = mapY + mapSize * 0.5f;
             hud.Rect(mapX, mapY, mapSize, mapSize, ui::borderSoft, 0.85f,
@@ -4105,34 +4061,70 @@ static int RunApp()
             hud.Rect(mapX + 8.0f * uiScale, mapY + 8.0f * uiScale,
                      mapSize - 16.0f * uiScale, mapSize - 16.0f * uiScale,
                      ui::field, 0.80f, 9.0f * uiScale);
-            hud.DrawText("Map", mapX + 13.0f * uiScale,
-                         mapY + 11.0f * uiScale, 11.0f * uiScale, ui::muted);
 
-            const float minimapScale = 2.0f * uiScale;
-            const float mapLimit = mapSize * 0.5f - 14.0f * uiScale;
+            const float minimapScale = 4.0f * uiScale;
+            const float mapInset = 11.0f * uiScale;
+            const float mapLeft = mapX + mapInset;
+            const float mapTop = mapY + mapInset;
+            const float mapRight = mapX + mapSize - mapInset;
+            const float mapBottom = mapY + mapSize - mapInset;
+            const float mapLimit = mapSize * 0.5f - mapInset - 2.0f * uiScale;
+            for (const WorldBlock& block : gameBlocks)
+            {
+                float left = mapCenterX +
+                    (block.position.x - block.size.x * 0.5f - player.position.x) * minimapScale;
+                float right = mapCenterX +
+                    (block.position.x + block.size.x * 0.5f - player.position.x) * minimapScale;
+                float top = mapCenterY +
+                    (block.position.z - block.size.z * 0.5f - player.position.z) * minimapScale;
+                float bottom = mapCenterY +
+                    (block.position.z + block.size.z * 0.5f - player.position.z) * minimapScale;
+                if (right < mapLeft || left > mapRight || bottom < mapTop ||
+                    top > mapBottom)
+                    continue;
+                left = std::max(left, mapLeft);
+                right = std::min(right, mapRight);
+                top = std::max(top, mapTop);
+                bottom = std::min(bottom, mapBottom);
+                if (right - left < uiScale || bottom - top < uiScale)
+                    continue;
+                hud.Rect(left, top, right - left, bottom - top, block.color, 0.95f);
+            }
             for (const auto& entry : remoteAvatars)
             {
                 glm::vec2 offset(
-                    entry.second.position.x - player.position.x,
-                    entry.second.position.z - player.position.z);
-                if (glm::length(offset) > mapLimit / minimapScale)
-                    offset = glm::normalize(offset) * (mapLimit / minimapScale);
-                hud.Rect(mapCenterX + offset.x * minimapScale - 3.0f * uiScale,
-                         mapCenterY + offset.y * minimapScale - 3.0f * uiScale,
+                    (entry.second.position.x - player.position.x) * minimapScale,
+                    (entry.second.position.z - player.position.z) * minimapScale);
+                const float distance = glm::length(offset);
+                if (distance > mapLimit)
+                    offset *= mapLimit / distance;
+                hud.Rect(mapCenterX + offset.x - 3.0f * uiScale,
+                         mapCenterY + offset.y - 3.0f * uiScale,
                          6.0f * uiScale, 6.0f * uiScale, ui::danger, 1.0f,
                          3.0f * uiScale);
             }
-            const float arrowSize = 8.0f * uiScale;
-            hud.DrawLine(glm::vec2(mapCenterX, mapCenterY - arrowSize),
-                         glm::vec2(mapCenterX - arrowSize * 0.5f,
-                                   mapCenterY + arrowSize * 0.5f),
-                         std::max(2.0f, 2.0f * uiScale), ui::accent);
-            hud.DrawLine(glm::vec2(mapCenterX, mapCenterY - arrowSize),
-                         glm::vec2(mapCenterX + arrowSize * 0.5f,
-                                   mapCenterY + arrowSize * 0.5f),
-                         std::max(2.0f, 2.0f * uiScale), ui::accent);
             const glm::vec3 forward = player.camera.Forward();
+            glm::vec2 heading(forward.x, forward.z);
+            if (glm::length(heading) < 0.0001f)
+                heading = glm::vec2(0.0f, -1.0f);
+            else
+                heading = glm::normalize(heading);
+            const glm::vec2 side(-heading.y, heading.x);
+            const glm::vec2 arrowCenter(mapCenterX, mapCenterY);
+            const float arrowSize = 9.0f * uiScale;
+            const float arrowThickness = std::max(2.0f, 2.2f * uiScale);
+            const glm::vec2 arrowTip = arrowCenter + heading * arrowSize;
+            const glm::vec2 arrowLeft =
+                arrowCenter - heading * arrowSize * 0.55f + side * arrowSize * 0.7f;
+            const glm::vec2 arrowRight =
+                arrowCenter - heading * arrowSize * 0.55f - side * arrowSize * 0.7f;
+            hud.DrawLine(arrowTip, arrowLeft, arrowThickness, ui::accent);
+            hud.DrawLine(arrowTip, arrowRight, arrowThickness, ui::accent);
+            hud.DrawText("Map", mapX + 13.0f * uiScale,
+                         mapY + 11.0f * uiScale, 11.0f * uiScale, ui::muted);
             const glm::vec3 right = glm::normalize(glm::cross(forward, glm::vec3(0.0f, 1.0f, 0.0f)));
+            const float markerMinX = 70.0f * uiScale;
+            const float markerMaxX = std::max(markerMinX, mapX - 40.0f * uiScale);
             for (const auto& entry : remoteAvatars)
             {
                 const glm::vec3 delta = entry.second.position - player.position;
@@ -4142,8 +4134,7 @@ static int RunApp()
                 const float horizontal = glm::dot(delta, right);
                 const float markerX = std::clamp(
                     static_cast<float>(screenWidth) * 0.5f + horizontal * 8.0f * uiScale,
-                    70.0f * uiScale,
-                    static_cast<float>(screenWidth) - 70.0f * uiScale);
+                    markerMinX, markerMaxX);
                 const float markerY = 68.0f * uiScale;
                 const std::string distanceText =
                     std::to_string(static_cast<int>(depth)) + " m";
@@ -4664,6 +4655,31 @@ static int RunApp()
                 };
                 drawHudButton(menuBtnX, menuHover, false, ui::Icon::Menu);
                 drawHudButton(chatBtnX, chatHover, chatOpen, ui::Icon::Chat);
+
+                // Coins pill, next to the menu buttons.
+                const float coinPillX = chatBtnX + btnSize + btnGap;
+                const float coinPillWidth =
+                    hud.TextWidth(coinText, 14.0f * ui) + 58.0f * ui;
+                hud.Rect(coinPillX, btnY, coinPillWidth, btnSize, ui::borderSoft,
+                         0.92f, 12.0f * ui);
+                hud.Rect(coinPillX + 1.0f * ui, btnY + 1.0f * ui,
+                         coinPillWidth - 2.0f * ui, btnSize - 2.0f * ui,
+                         glm::vec3(0.025f, 0.032f, 0.045f), 0.86f, 11.0f * ui);
+                ui::DrawIcon(hud, ui::Icon::Coin, coinPillX + 20.0f * ui,
+                             btnY + btnSize * 0.5f, 16.0f * ui, ui::gold,
+                             glm::vec3(0.025f, 0.032f, 0.045f));
+                hud.DrawText(coinText, coinPillX + 34.0f * ui,
+                             btnY + (btnSize - 14.0f * ui) * 0.5f,
+                             14.0f * ui, ui::text);
+                if (coinRewardFlashTimer > 0.0f)
+                {
+                    const std::string flash =
+                        "+" + std::to_string(coinRewardFlashAmount) + " Coins";
+                    const float fade = std::min(1.0f, coinRewardFlashTimer);
+                    hud.DrawText(flash, coinPillX + 4.0f * ui,
+                                 btnY + btnSize + 6.0f * ui, 12.0f * ui,
+                                 ui::gold, fade);
+                }
             }
 
             // ---- Chat window: full while typing, or briefly after a message arrives ----
@@ -4822,7 +4838,7 @@ static int RunApp()
                 150.0f * ui,
                 std::min(460.0f * ui,
                          static_cast<float>(screenWidth) - searchX -
-                             154.0f * ui));
+                             (154.0f * ui + coinButtonWidth + 10.0f * ui)));
             const bool searchHovered = ui::Hot(mousePosition, searchX, 13.0f * ui,
                                                searchWidth, 38.0f * ui);
             hud.Rect(searchX, 13.0f * ui, searchWidth, 38.0f * ui,
@@ -4833,6 +4849,17 @@ static int RunApp()
                          15.0f * ui, ui::muted, ui::field);
             hud.DrawText("Search games, creators, and more", searchX + 38.0f * ui,
                          25.0f * ui, 13.0f * ui, ui::muted);
+
+            const bool coinHovered = ui::Hot(mousePosition, coinButtonX,
+                                             13.0f * ui, coinButtonWidth, 38.0f * ui);
+            hud.Rect(coinButtonX, 13.0f * ui, coinButtonWidth, 38.0f * ui,
+                     coinHovered ? ui::border : ui::borderSoft, 1.0f, 19.0f * ui);
+            hud.Rect(coinButtonX + 1.0f, 14.0f * ui, coinButtonWidth - 2.0f,
+                     36.0f * ui, ui::field, 1.0f, 18.0f * ui);
+            ui::DrawIcon(hud, ui::Icon::Coin, coinButtonX + 22.0f * ui,
+                         32.0f * ui, 16.0f * ui, ui::gold, ui::field);
+            hud.DrawText(coinText, coinButtonX + 36.0f * ui, 25.0f * ui,
+                         14.0f * ui, ui::text);
 
             const bool bellHovered = ui::Hot(mousePosition, notificationButtonX,
                                              13.0f * ui, 36.0f * ui, 38.0f * ui);
@@ -4857,7 +4884,7 @@ static int RunApp()
                      static_cast<float>(screenHeight) - topbarHeight, ui::sidebar);
             hud.Rect(sidebarWidth - 1.0f, topbarHeight, 1.0f,
                      static_cast<float>(screenHeight) - topbarHeight, ui::borderSoft);
-            hud.DrawText("Workspace", 20.0f * ui, sidebarNavStartY - 15.0f * ui,
+            hud.DrawText("Explore", 20.0f * ui, sidebarNavStartY - 15.0f * ui,
                          10.0f * ui, ui::faint);
             const ui::Icon sidebarIcons[] = {
                 ui::Icon::Home, ui::Icon::Store, ui::Icon::Plus, ui::Icon::Sliders,
@@ -4919,13 +4946,22 @@ static int RunApp()
 
             if (activePage == 0)
             {
-                auto formatMetric = [](long long value)
+                auto formatCount = [](long long value)
                 {
-                    std::string text = std::to_string(value);
+                    std::string text = std::to_string(std::max(0LL, value));
                     for (int position = static_cast<int>(text.size()) - 3;
                          position > 0; position -= 3)
                         text.insert(static_cast<size_t>(position), ",");
                     return text;
+                };
+                auto fitText = [&](std::string text, float height, float maxWidth)
+                {
+                    if (hud.TextWidth(text, height) <= maxWidth)
+                        return text;
+                    while (text.size() > 1 &&
+                           hud.TextWidth(text + "...", height) > maxWidth)
+                        text.pop_back();
+                    return text + "...";
                 };
                 auto drawRightText = [&](const std::string& text, float rightX,
                                          float y, float height,
@@ -4934,355 +4970,192 @@ static int RunApp()
                     hud.DrawText(text, rightX - hud.TextWidth(text, height),
                                  y, height, color);
                 };
-                auto drawMetricCard = [&](int index, const std::string& title,
-                                          const std::string& value,
-                                          const std::string& detail,
-                                          const glm::vec3& tint, ui::Icon icon)
+                auto initialFor = [](const std::string& name)
                 {
-                    const int column = index % dashboardMetricColumns;
-                    const int row = index / dashboardMetricColumns;
-                    const float x = cardStartX +
-                        column * (dashboardMetricWidth + dashboardMetricGap);
-                    const float y = dashboardStatsY +
-                        row * (dashboardMetricHeight + dashboardMetricGap);
-                    ui::Card(hud, x, y, dashboardMetricWidth, dashboardMetricHeight,
-                             ui::surface, 14.0f * ui);
-
-                    // Soft tinted icon tile in the top-right corner.
-                    const float tile = 30.0f * ui;
-                    const float tileX = x + dashboardMetricWidth - 14.0f * ui - tile;
-                    const float tileY = y + 14.0f * ui;
-                    const glm::vec3 tileFill(tint.r * 0.20f + 0.055f,
-                                             tint.g * 0.20f + 0.065f,
-                                             tint.b * 0.22f + 0.080f);
-                    hud.Rect(tileX, tileY, tile, tile, tileFill, 1.0f, 9.0f * ui);
-                    ui::DrawIcon(hud, icon, tileX + tile * 0.5f, tileY + tile * 0.5f,
-                                 17.0f * ui, tint, tileFill);
-
-                    hud.DrawText(title, x + 16.0f * ui, y + 17.0f * ui,
-                                 11.0f * ui, ui::muted);
-                    hud.DrawText(value, x + 16.0f * ui, y + 40.0f * ui,
-                                 28.0f * ui, ui::text);
-                    hud.DrawText(detail, x + 16.0f * ui, y + 83.0f * ui,
-                                 11.0f * ui, tint);
+                    for (char c : name)
+                    {
+                        if (c > ' ')
+                        {
+                            return std::string(1, static_cast<char>(
+                                c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c));
+                        }
+                    }
+                    return std::string("?");
                 };
-                const int creatorCount = static_cast<int>(dashboardCreatorIds.size());
-                drawMetricCard(0, "Published games",
-                               formatMetric(static_cast<long long>(api.Games().size())),
-                               "In the Klyro catalog",
-                               glm::vec3(0.48f, 0.66f, 1.0f), ui::Icon::Play);
-                drawMetricCard(1, "Total visits", formatMetric(dashboardTotalVisits),
-                               "Across published games",
-                               glm::vec3(0.43f, 0.83f, 0.68f), ui::Icon::TrendUp);
-                drawMetricCard(2, "Playing now", formatMetric(dashboardTotalPlayers),
-                               "Current players",
-                               glm::vec3(0.93f, 0.70f, 0.38f), ui::Icon::User);
-                drawMetricCard(3, "Creators",
-                               formatMetric(static_cast<long long>(creatorCount)),
-                               "Represented in catalog",
-                               glm::vec3(0.73f, 0.59f, 0.94f), ui::Icon::Group);
 
-                // ---- Catalog performance chart ----
-                ui::Card(hud, cardStartX, dashboardChartY, dashboardMainWidth,
-                         dashboardChartHeight, ui::surface, 14.0f * ui);
-                hud.DrawText("Catalog performance",
-                             cardStartX + 18.0f * ui,
-                             dashboardChartY + 16.0f * ui, 15.0f * ui,
-                             ui::text);
-                hud.DrawText("Visits by experience",
-                             cardStartX + 18.0f * ui,
-                             dashboardChartY + 38.0f * ui, 11.0f * ui,
-                             ui::muted);
+                // ---- Discover header ----
+                hud.DrawText("Discover", cardStartX, discoverTitleY,
+                             22.0f * ui, ui::text);
+                const std::string onlineText =
+                    formatCount(dashboardTotalPlayers) + " players in games right now";
+                hud.DrawText(onlineText,
+                             cardStartX + 126.0f * ui, discoverTitleY + 8.0f * ui,
+                             12.0f * ui, ui::muted);
 
+                // ---- Featured game hero ----
                 if (!dashboardGames.empty())
                 {
-                    const float plotLeft = cardStartX + 24.0f * ui;
-                    const float plotTop = dashboardChartY + 73.0f * ui;
-                    const float plotWidth = dashboardMainWidth - 48.0f * ui;
-                    const float plotHeight = dashboardChartHeight - 113.0f * ui;
-                    const size_t chartCount = std::min<size_t>(6, dashboardGames.size());
-                    const float slotWidth = plotWidth / static_cast<float>(chartCount);
-                    const long long maxVisits =
-                        std::max(1LL, dashboardGames.front()->visits);
-                    for (int grid = 0; grid < 3; ++grid)
-                    {
-                        const float gridY = plotTop +
-                            plotHeight * static_cast<float>(grid) / 2.0f;
-                        hud.DrawLine(glm::vec2(plotLeft, gridY),
-                                     glm::vec2(plotLeft + plotWidth, gridY),
-                                     1.0f * ui, ui::borderSoft, 0.8f);
-                    }
-                    for (size_t i = 0; i < chartCount; ++i)
-                    {
-                        const KlyroGame& game = *dashboardGames[i];
-                        const float valueRatio = static_cast<float>(
-                            std::max(0LL, game.visits)) / static_cast<float>(maxVisits);
-                        const float barWidth = std::min(26.0f * ui, slotWidth * 0.42f);
-                        const float barHeight = std::max(4.0f * ui, plotHeight * valueRatio);
-                        const float barCenter = plotLeft + slotWidth * (i + 0.5f);
-                        const float barX = barCenter - barWidth * 0.5f;
-                        const float barY = plotTop + plotHeight - barHeight;
-                        const glm::vec3 color =
-                            gameColors[i % (sizeof(gameColors) / sizeof(gameColors[0]))];
-                        hud.Rect(barCenter - barWidth * 0.5f, plotTop,
-                                 barWidth, plotHeight, ui::surfaceRaised, 0.45f,
-                                 4.0f * ui);
-                        hud.Rect(barX, barY, barWidth, barHeight, color, 1.0f, 4.0f * ui);
-                        hud.DrawTextCentered(formatMetric(std::max(0LL, game.visits)),
-                                             barCenter,
-                                             plotTop + plotHeight + 8.0f * ui,
-                                             10.0f * ui, ui::textSoft);
-                        std::string label = game.name;
-                        const size_t maxLabelLength = dashboardMainWidth < 420.0f * ui ? 8 : 12;
-                        if (label.size() > maxLabelLength)
-                            label = label.substr(0, maxLabelLength - 1) + "~";
-                        hud.DrawTextCentered(label.c_str(), barCenter,
-                                             plotTop + plotHeight + 23.0f * ui,
-                                             10.0f * ui, ui::muted);
-                    }
-                }
-                else if (!gameCatalogError.empty())
-                {
-                    std::string message = "Unable to load catalog: " + gameCatalogError;
-                    if (message.size() > 72)
-                        message = message.substr(0, 69) + "...";
-                    hud.DrawText(message.c_str(), cardStartX + 22.0f * ui,
-                                 dashboardChartY + 104.0f * ui, 12.0f * ui,
-                                 ui::danger);
+                    const KlyroGame& hero = *dashboardGames.front();
+                    const glm::vec3 heroTint = gameColors[0];
+                    ui::Card(hud, cardStartX, discoverHeroY, contentWidth,
+                             discoverHeroHeight, ui::surface, 16.0f * ui);
+                    hud.Rect(cardStartX + contentWidth * 0.45f, discoverHeroY + 1.0f,
+                             contentWidth * 0.55f - 17.0f * ui,
+                             discoverHeroHeight - 2.0f * ui, heroTint, 0.09f,
+                             15.0f * ui);
+                    hud.Rect(discoverHeroArtX, discoverHeroY + 12.0f * ui,
+                             discoverHeroArtSize, discoverHeroArtSize, heroTint,
+                             1.0f, 13.0f * ui);
+                    hud.Rect(discoverHeroArtX + discoverHeroArtSize * 0.44f,
+                             discoverHeroY + 12.0f * ui + discoverHeroArtSize * 0.44f,
+                             discoverHeroArtSize * 0.56f - 2.0f * ui,
+                             discoverHeroArtSize * 0.56f - 2.0f * ui,
+                             glm::vec3(heroTint.r * 0.52f, heroTint.g * 0.52f,
+                                       heroTint.b * 0.56f),
+                             0.55f, 12.0f * ui);
+                    hud.DrawTextCentered(initialFor(hero.name),
+                        discoverHeroArtX + discoverHeroArtSize * 0.5f,
+                        discoverHeroY + 12.0f * ui +
+                            discoverHeroArtSize * 0.5f - 36.0f * ui,
+                        52.0f * ui, glm::vec3(1.0f), 0.92f);
+
+                    const float heroTextWidth = std::max(160.0f * ui,
+                        discoverHeroArtX - cardStartX - 48.0f * ui);
+                    ui::Badge(hud, "Featured", cardStartX + 24.0f * ui,
+                              discoverHeroY + 16.0f * ui, ui::gold, ui::ink,
+                              10.0f * ui, 20.0f * ui, 9.0f * ui);
+                    hud.DrawText(fitText(hero.name, 22.0f * ui, heroTextWidth),
+                                 cardStartX + 24.0f * ui,
+                                 discoverHeroY + 42.0f * ui, 22.0f * ui, ui::text);
+                    const std::string heroCreator = "By " +
+                        (hero.creatorName.empty() ? std::string("Klyro creator")
+                                                  : hero.creatorName) +
+                        "  -  " + hero.genre;
+                    hud.DrawText(fitText(heroCreator, 12.0f * ui, heroTextWidth),
+                                 cardStartX + 24.0f * ui,
+                                 discoverHeroY + 72.0f * ui, 12.0f * ui, ui::textSoft);
+                    const int heroTenths = static_cast<int>(
+                        hero.averageRating * 10.0 + 0.5);
+                    const std::string heroStats =
+                        "Rating " + std::to_string(heroTenths / 10) + "." +
+                        std::to_string(heroTenths % 10) + "  -  " +
+                        formatCount(hero.visits) + " visits  -  " +
+                        formatCount(hero.playing) + " playing";
+                    hud.DrawText(fitText(heroStats, 11.0f * ui, heroTextWidth),
+                                 cardStartX + 24.0f * ui,
+                                 discoverHeroY + 90.0f * ui, 11.0f * ui, ui::muted);
+                    const std::string heroDescription = hero.description.empty()
+                        ? std::string("Jump into a Klyro game.") : hero.description;
+                    hud.DrawText(fitText(heroDescription, 11.0f * ui, heroTextWidth),
+                                 cardStartX + 24.0f * ui,
+                                 discoverHeroY + 106.0f * ui, 11.0f * ui, ui::faint);
+
+                    const bool heroPlayHovered = ui::Hot(mousePosition,
+                        discoverHeroPlayX, discoverHeroPlayY,
+                        discoverHeroPlayW, discoverHeroPlayH);
+                    const glm::vec3 playFill =
+                        heroPlayHovered ? ui::accentHover : ui::accent;
+                    ui::Button(hud, discoverHeroPlayX, discoverHeroPlayY,
+                               discoverHeroPlayW, discoverHeroPlayH, "Play",
+                               heroPlayHovered, ui::Tone::Primary, false,
+                               15.0f * ui, 10.0f * ui);
+                    ui::DrawIcon(hud, ui::Icon::Play,
+                                 discoverHeroPlayX + 34.0f * ui,
+                                 discoverHeroPlayY + discoverHeroPlayH * 0.5f,
+                                 12.0f * ui, glm::vec3(1.0f), playFill);
                 }
                 else
-                    hud.DrawText("Published games will appear here.",
-                                 cardStartX + 22.0f * ui,
-                                 dashboardChartY + 104.0f * ui, 12.0f * ui,
-                                 ui::muted);
-
-                // ---- Live players ----
-                ui::Card(hud, dashboardSideX, dashboardChartY, dashboardSideWidth,
-                         dashboardChartHeight, ui::surface, 14.0f * ui);
-                hud.DrawText("Live players", dashboardSideX + 16.0f * ui,
-                             dashboardChartY + 16.0f * ui, 15.0f * ui, ui::text);
-                hud.DrawText("Now playing by game", dashboardSideX + 16.0f * ui,
-                             dashboardChartY + 38.0f * ui, 11.0f * ui, ui::muted);
-                const size_t liveCount = std::min<size_t>(
-                    5, dashboardLiveGames.size());
-                if (liveCount == 0)
-                    hud.DrawText("No live player data yet.",
-                                 dashboardSideX + 16.0f * ui,
-                                 dashboardChartY + 84.0f * ui, 11.0f * ui,
-                                 ui::muted);
-                else
                 {
-                    const float liveTop = dashboardChartY + 70.0f * ui;
-                    const float liveRowHeight = std::min(
-                        41.0f * ui,
-                        (dashboardChartHeight - 82.0f * ui) /
-                            static_cast<float>(liveCount));
-                    const long long maxPlayers =
-                        std::max(1LL, dashboardLiveGames.front()->playing);
-                    for (size_t i = 0; i < liveCount; ++i)
-                    {
-                        const KlyroGame& game = *dashboardLiveGames[i];
-                        const float rowY = liveTop + i * liveRowHeight;
-                        std::string label = game.name;
-                        const size_t maxLabelLength = dashboardSideWidth < 210.0f * ui ? 12 : 18;
-                        if (label.size() > maxLabelLength)
-                            label = label.substr(0, maxLabelLength - 1) + "~";
-                        hud.DrawText(label.c_str(), dashboardSideX + 16.0f * ui,
-                                     rowY, 11.0f * ui, ui::textSoft);
-                        drawRightText(
-                            formatMetric(std::max(0LL, game.playing)),
-                            dashboardSideX + dashboardSideWidth - 16.0f * ui,
-                            rowY, 11.0f * ui, ui::text);
-                        const float trackX = dashboardSideX + 16.0f * ui;
-                        const float trackY = rowY + 18.0f * ui;
-                        const float trackWidth = dashboardSideWidth - 32.0f * ui;
-                        hud.Rect(trackX, trackY, trackWidth, 5.0f * ui,
-                                 ui::surfaceRaised, 1.0f, 2.5f * ui);
-                        const float fillWidth = trackWidth *
-                            static_cast<float>(std::max(0LL, game.playing)) /
-                            static_cast<float>(maxPlayers);
-                        if (fillWidth > 0.0f)
-                            hud.Rect(trackX, trackY, fillWidth, 5.0f * ui,
-                                     ui::accent, 1.0f, 2.5f * ui);
-                    }
+                    ui::Card(hud, cardStartX, discoverHeroY, contentWidth,
+                             discoverHeroHeight, ui::surface, 16.0f * ui);
+                    const std::string emptyText = gameCatalogError.empty()
+                        ? std::string("No games are published yet.")
+                        : "Catalog could not be loaded: " +
+                              fitText(gameCatalogError, 14.0f * ui,
+                                      contentWidth - 48.0f * ui);
+                    hud.DrawText(emptyText, cardStartX + 24.0f * ui,
+                                 discoverHeroY + 84.0f * ui, 14.0f * ui,
+                                 gameCatalogError.empty() ? ui::muted : ui::danger);
                 }
 
-                // ---- Most visited experiences ----
-                ui::Card(hud, cardStartX, dashboardLowerY, dashboardRecentWidth,
-                         dashboardActualLowerHeight, ui::surface, 14.0f * ui);
-                hud.DrawText("Most visited experiences",
-                             cardStartX + 16.0f * ui,
-                             dashboardLowerY + 15.0f * ui, 14.0f * ui, ui::text);
-                const size_t recentCount = std::min(
-                    static_cast<size_t>(dashboardVisibleGames), dashboardGames.size());
-                for (size_t i = 0; i < recentCount; ++i)
+                // ---- Game grid ----
+                hud.DrawText("Recommended for you", cardStartX,
+                             discoverGridY - 30.0f * ui, 16.0f * ui, ui::text);
+                if (dashboardGames.size() > static_cast<size_t>(discoverCapacity))
+                {
+                    drawRightText(
+                        "+" + std::to_string(dashboardGames.size() -
+                               static_cast<size_t>(discoverCapacity)) + " more games",
+                        cardStartX + contentWidth, discoverGridY - 26.0f * ui,
+                        11.0f * ui, ui::muted);
+                }
+                const size_t discoverCount = std::min(
+                    static_cast<size_t>(discoverCapacity), dashboardGames.size());
+                for (size_t i = 0; i < discoverCount; ++i)
                 {
                     const KlyroGame& game = *dashboardGames[i];
-                    const float rowY = dashboardRowY + i * dashboardRowHeight;
-                    const bool rowHovered =
-                        mousePosition.x >= cardStartX + 12.0f * ui &&
-                        mousePosition.x <= cardStartX + dashboardRecentWidth &&
-                        mousePosition.y >= rowY &&
-                        mousePosition.y <= rowY + dashboardRowHeight - 4.0f * ui;
-                    hud.Rect(cardStartX + 9.0f * ui, rowY,
-                             dashboardRecentWidth - 18.0f * ui,
-                             dashboardRowHeight - 4.0f * ui,
-                             rowHovered ? glm::vec3(0.112f, 0.136f, 0.180f)
-                                        : glm::vec3(0.088f, 0.107f, 0.142f),
-                             1.0f, 8.0f * ui);
-                    const glm::vec3 tileColor =
+                    const int column = static_cast<int>(i) % discoverColumns;
+                    const int row = static_cast<int>(i) / discoverColumns;
+                    const float x = cardStartX +
+                        static_cast<float>(column) * (discoverCardWidth + discoverGap);
+                    const float y = discoverGridY +
+                        static_cast<float>(row) * (discoverCardHeight + discoverGap);
+                    const bool hovered = ui::Hot(mousePosition, x, y,
+                                                 discoverCardWidth, discoverCardHeight);
+                    const glm::vec3 tint =
                         gameColors[i % (sizeof(gameColors) / sizeof(gameColors[0]))];
-                    ui::Monogram(hud, cardStartX + 14.0f * ui, rowY + 4.0f * ui,
-                                 18.0f * ui, tileColor, game.name, glm::vec3(1.0f),
-                                 6.0f * ui);
-                    if (dashboardShowGameActions)
-                    {
-                        const float textY = rowY + 8.0f * ui;
-                        const float actionY = rowY + dashboardActionOffsetY;
-                        const int tenths = static_cast<int>(game.averageRating * 10.0 + 0.5);
-                        const std::string summaryText =
-                            std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) +
-                            " (" + std::to_string(game.ratingCount) + ")  " +
-                            formatMetric(std::max(0LL, game.visits));
-                        float nameRight = dashboardRateX - 8.0f * ui;
-                        if (dashboardShowGameSummary)
-                        {
-                            const float summaryWidth = hud.TextWidth(summaryText, 10.0f * ui);
-                            drawRightText(summaryText, dashboardRateX - 10.0f * ui,
-                                          textY + 0.5f * ui, 10.0f * ui, ui::muted);
-                            nameRight = dashboardRateX - 18.0f * ui - summaryWidth;
-                        }
-                        std::string label = game.name;
-                        while (label.size() > 1 &&
-                               hud.TextWidth(label, 11.0f * ui) >
-                                   nameRight - (cardStartX + 38.0f * ui))
-                            label = label.substr(0, label.size() - 2) + "~";
-                        hud.DrawText(label.c_str(), cardStartX + 38.0f * ui, textY,
-                                     11.0f * ui,
-                                     rowHovered ? ui::text : ui::textSoft);
-
-                        const auto ratingIt = myGameRatings.find(game.id);
-                        const int myRating =
-                            ratingIt == myGameRatings.end() ? 0 : ratingIt->second;
-                        for (int rating = 1; rating <= 5; ++rating)
-                        {
-                            const float x = dashboardRateX +
-                                static_cast<float>(rating - 1) * dashboardRateSlotW;
-                            const bool chosen = myRating == rating;
-                            const bool hovered = mousePosition.x >= x &&
-                                mousePosition.x <= x + dashboardRateBoxW &&
-                                mousePosition.y >= actionY &&
-                                mousePosition.y <= actionY + dashboardActionHeight;
-                            hud.Rect(x, actionY, dashboardRateBoxW,
-                                     dashboardActionHeight,
-                                     chosen ? ui::gold
-                                            : (hovered ? ui::accent : ui::borderSoft),
-                                     1.0f, 6.0f * ui);
-                            hud.Rect(x + 1.0f, actionY + 1.0f,
-                                     dashboardRateBoxW - 2.0f * ui,
-                                     dashboardActionHeight - 2.0f * ui,
-                                     chosen ? ui::gold
-                                            : (hovered ? ui::accentSoft : ui::surfaceRaised),
-                                     1.0f, 5.0f * ui);
-                            hud.DrawTextCentered(std::to_string(rating),
-                                x + dashboardRateBoxW * 0.5f, actionY + 5.0f * ui,
-                                10.0f * ui,
-                                chosen ? ui::ink
-                                       : (hovered ? ui::text : ui::textSoft));
-                        }
-
-                        const bool favHovered = mousePosition.x >= dashboardFavX &&
-                            mousePosition.x <= dashboardFavX + dashboardFavW &&
-                            mousePosition.y >= actionY &&
-                            mousePosition.y <= actionY + dashboardActionHeight;
-                        const float chipRadius = dashboardActionHeight * 0.42f;
-                        const glm::vec3 favFill = game.isFavorite
-                            ? (favHovered ? glm::vec3(1.0f, 0.83f, 0.44f) : ui::gold)
-                            : (favHovered ? ui::surfaceHover : ui::surfaceRaised);
-                        hud.Rect(dashboardFavX, actionY, dashboardFavW,
-                                 dashboardActionHeight,
-                                 game.isFavorite ? ui::gold
-                                                 : (favHovered ? ui::accent : ui::borderSoft),
-                                 1.0f, chipRadius);
-                        hud.Rect(dashboardFavX + 1.0f, actionY + 1.0f,
-                                 dashboardFavW - 2.0f * ui,
-                                 dashboardActionHeight - 2.0f * ui, favFill, 1.0f,
-                                 std::max(0.0f, chipRadius - 1.0f * ui));
-                        hud.DrawTextCentered(game.isFavorite ? "Unfav" : "Fav",
-                            dashboardFavX + dashboardFavW * 0.5f, actionY + 5.0f * ui,
-                            10.0f * ui,
-                            game.isFavorite ? ui::ink : ui::textSoft);
-
-                        const bool reportHovered = mousePosition.x >= dashboardReportX &&
-                            mousePosition.x <= dashboardReportX + dashboardReportW &&
-                            mousePosition.y >= actionY &&
-                            mousePosition.y <= actionY + dashboardActionHeight;
-                        hud.Rect(dashboardReportX, actionY, dashboardReportW,
-                                 dashboardActionHeight,
-                                 reportHovered ? ui::danger : ui::dangerEdge,
-                                 1.0f, chipRadius);
-                        hud.Rect(dashboardReportX + 1.0f, actionY + 1.0f,
-                                 dashboardReportW - 2.0f * ui,
-                                 dashboardActionHeight - 2.0f * ui,
-                                 reportHovered ? ui::dangerHover : ui::dangerSoft,
-                                 1.0f, std::max(0.0f, chipRadius - 1.0f * ui));
-                        hud.DrawTextCentered("Report",
-                            dashboardReportX + dashboardReportW * 0.5f,
-                            actionY + 5.0f * ui, 10.0f * ui,
-                            glm::vec3(1.0f, 0.80f, 0.80f));
-                        continue;
-                    }
-
-                    std::string label = game.name;
-                    const size_t maxLabelLength = dashboardRecentWidth < 360.0f * ui ? 16 : 30;
-                    if (label.size() > maxLabelLength)
-                        label = label.substr(0, maxLabelLength - 1) + "~";
-                    hud.DrawText(label.c_str(), cardStartX + 38.0f * ui,
-                                 rowY + 8.0f * ui, 11.0f * ui, ui::textSoft);
-                    drawRightText(
-                        std::string(game.isFavorite ? "Fav  " : "") +
-                            std::to_string(static_cast<int>(game.averageRating * 10.0 + 0.5) / 10) +
-                            "." + std::to_string(static_cast<int>(game.averageRating * 10.0 + 0.5) % 10) +
-                            "  " + formatMetric(std::max(0LL, game.visits)),
-                        cardStartX + dashboardRecentWidth - 16.0f * ui,
-                        rowY + 8.5f * ui, 10.0f * ui, ui::muted);
+                    ui::Card(hud, x, y, discoverCardWidth, discoverCardHeight,
+                             hovered ? ui::surfaceRaised : ui::surface,
+                             12.0f * ui, hovered ? ui::accent : ui::border);
+                    const float thumbX = x + 8.0f * ui;
+                    const float thumbY = y + 8.0f * ui;
+                    const float thumbW = discoverCardWidth - 16.0f * ui;
+                    const float thumbH = discoverThumbHeight - 6.0f * ui;
+                    hud.Rect(thumbX, thumbY, thumbW, thumbH, tint, 1.0f, 9.0f * ui);
+                    hud.Rect(thumbX, thumbY + thumbH * 0.52f, thumbW,
+                             thumbH * 0.48f,
+                             glm::vec3(tint.r * 0.50f, tint.g * 0.50f,
+                                       tint.b * 0.56f),
+                             0.55f, 9.0f * ui);
+                    hud.DrawTextCentered(initialFor(game.name),
+                                         thumbX + thumbW * 0.5f,
+                                         thumbY + thumbH * 0.5f - 22.0f * ui,
+                                         40.0f * ui, glm::vec3(1.0f), 0.88f);
+                    ui::Badge(hud, game.genre, thumbX + 8.0f * ui,
+                              thumbY + 8.0f * ui, glm::vec3(0.03f, 0.04f, 0.06f),
+                              ui::text, 9.5f * ui, 17.0f * ui, 7.0f * ui);
+                    const std::string playingText =
+                        formatCount(game.playing) + " playing";
+                    const float playingWidth =
+                        hud.TextWidth(playingText, 9.5f * ui) + 14.0f * ui;
+                    hud.Rect(thumbX + thumbW - playingWidth - 8.0f * ui,
+                             thumbY + thumbH - 25.0f * ui, playingWidth,
+                             17.0f * ui, glm::vec3(0.03f, 0.04f, 0.06f),
+                             0.72f, 8.5f * ui);
+                    hud.DrawText(playingText,
+                                 thumbX + thumbW - playingWidth - 1.0f * ui,
+                                 thumbY + thumbH - 21.0f * ui, 9.5f * ui,
+                                 ui::text);
+                    const float textY = y + discoverThumbHeight + 2.0f * ui;
+                    hud.DrawText(fitText(game.name, 13.0f * ui,
+                                         discoverCardWidth - 24.0f * ui),
+                                 x + 12.0f * ui, textY, 13.0f * ui, ui::text);
+                    const std::string creatorLine = "By " +
+                        (game.creatorName.empty() ? std::string("Klyro creator")
+                                                  : game.creatorName);
+                    hud.DrawText(fitText(creatorLine, 10.5f * ui,
+                                         discoverCardWidth * 0.46f),
+                                 x + 12.0f * ui, textY + 18.0f * ui,
+                                 10.5f * ui, ui::muted);
+                    const int tenths = static_cast<int>(
+                        game.averageRating * 10.0 + 0.5);
+                    const std::string ratingText =
+                        std::to_string(tenths / 10) + "." +
+                        std::to_string(tenths % 10) + "  " +
+                        formatCount(game.visits);
+                    drawRightText(ratingText, x + discoverCardWidth - 12.0f * ui,
+                                  textY + 18.5f * ui, 10.0f * ui, ui::faint);
                 }
-                if (dashboardGames.empty())
-                    hud.DrawText(gameCatalogError.empty() ? "No experiences published yet." :
-                                 "Catalog could not be loaded.",
-                                 cardStartX + 16.0f * ui,
-                                 dashboardLowerY + 53.0f * ui, 11.0f * ui,
-                                 gameCatalogError.empty() ? ui::muted : ui::danger);
-
-                // ---- Genre mix ----
-                ui::Card(hud, dashboardGenreX, dashboardLowerY, dashboardGenreWidth,
-                         dashboardActualLowerHeight, ui::surface, 14.0f * ui);
-                hud.DrawText("Genre mix", dashboardGenreX + 16.0f * ui,
-                             dashboardLowerY + 15.0f * ui, 14.0f * ui, ui::text);
-                const size_t genreCount = std::min<size_t>(
-                    3, dashboardGenres.size());
-                for (size_t i = 0; i < genreCount; ++i)
-                {
-                    const float rowY = dashboardLowerY +
-                        49.0f * ui + i * 30.0f * ui;
-                    hud.Rect(dashboardGenreX + 16.0f * ui, rowY + 2.0f * ui,
-                             8.0f * ui, 8.0f * ui,
-                             gameColors[i % (sizeof(gameColors) / sizeof(gameColors[0]))],
-                             1.0f, 4.0f * ui);
-                    hud.DrawText(dashboardGenres[i].first.c_str(),
-                                 dashboardGenreX + 32.0f * ui,
-                                 rowY, 11.0f * ui, ui::textSoft);
-                    drawRightText(
-                        std::to_string(dashboardGenres[i].second),
-                        dashboardGenreX + dashboardGenreWidth - 16.0f * ui,
-                        rowY, 11.0f * ui, ui::muted);
-                }
-                if (dashboardGenres.empty())
-                    hud.DrawText("Genre insights appear with games.",
-                                 dashboardGenreX + 16.0f * ui,
-                                 dashboardLowerY + 53.0f * ui,
-                                 11.0f * ui, ui::muted);
-
                 if (!pageStatus.empty())
                     hud.DrawText(pageStatus, cardStartX, topbarHeight + 5.0f * ui,
                                  11.0f * ui,
@@ -6403,7 +6276,7 @@ static int RunApp()
                         character = static_cast<char>(character - 'A' + 'a');
                 }
                 int targetPage = -1;
-                if (wanted == "overview" || wanted == "dashboard")
+                if (wanted == "overview" || wanted == "dashboard" || wanted == "home")
                     targetPage = 0;
                 else if (wanted == "profile")
                     targetPage = 1;
@@ -6470,6 +6343,11 @@ static int RunApp()
             debugState["genre"] = activeGameGenre;
             debugState["antiCheat"] = antiCheat.IsRunning();
             debugState["uptimeSeconds"] = debugServer.UptimeMs() / 1000;
+            debugState["position"] = {
+                {"x", player.position.x},
+                {"y", player.position.y},
+                {"z", player.position.z}};
+            debugState["blockCount"] = gameBlocks.size();
             debugServer.UpdateState(debugState);
         }
 #endif
