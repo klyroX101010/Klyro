@@ -392,6 +392,44 @@ static int RunApp()
 
     Player player;
     Character character;
+    const float baseWalkSpeed = player.walkSpeed;
+    const float baseSprintSpeed = player.sprintSpeed;
+    const float baseJumpSpeed = player.jumpSpeed;
+    nlohmann::json gamePasses = nlohmann::json::array();
+    std::string gamePassesError;
+    bool gamePassSpeed = false;
+    bool gamePassJump = false;
+    auto clearGamePasses = [&]()
+    {
+        gamePasses = nlohmann::json::array();
+        gamePassesError.clear();
+        gamePassSpeed = false;
+        gamePassJump = false;
+        player.walkSpeed = baseWalkSpeed;
+        player.sprintSpeed = baseSprintSpeed;
+        player.jumpSpeed = baseJumpSpeed;
+    };
+    auto applyGamePassPerks = [&]()
+    {
+        gamePassSpeed = false;
+        gamePassJump = false;
+        if (gamePasses.is_array())
+        {
+            for (const auto& pass : gamePasses)
+            {
+                if (!pass.is_object() || !pass.value("owned", false))
+                    continue;
+                const std::string perk = pass.value("perk", std::string(""));
+                if (perk == "speed" || perk == "all")
+                    gamePassSpeed = true;
+                if (perk == "jump" || perk == "all")
+                    gamePassJump = true;
+            }
+        }
+        player.walkSpeed = baseWalkSpeed * (gamePassSpeed ? 1.30f : 1.0f);
+        player.sprintSpeed = baseSprintSpeed * (gamePassSpeed ? 1.30f : 1.0f);
+        player.jumpSpeed = baseJumpSpeed * (gamePassJump ? 1.35f : 1.0f);
+    };
     player.position = glm::vec3(0.0f, 0.0f, 9.0f);
     player.camera.pitch = 0.0f;   // start looking straight ahead so the sun is in view
     window.SetCursorCaptured(false);
@@ -629,6 +667,7 @@ static int RunApp()
         colliders.clear();
         blockSandboxMode = false;
         activeGameGenre.clear();
+        clearGamePasses();
         remoteAvatars.clear();
         proximityMessageIds.clear();
         proximityMessages = nlohmann::json::array();
@@ -744,6 +783,7 @@ static int RunApp()
         homeScreen = false;
         menuOpen = false;
         chatOpen = false;
+        clearGamePasses();
     };
 
     auto runStudioCallback = [&](const std::string& functionName)
@@ -1442,6 +1482,17 @@ static int RunApp()
                     enterGame(spawn);
                     character.SetShirtColor(AvatarColor(api.CurrentUser().avatarColor));
                     {
+                        const ApiResult passesResult =
+                            api.FetchGamePasses(activeGameId);
+                        if (passesResult.ok && passesResult.data.is_object() &&
+                            passesResult.data.contains("passes") &&
+                            passesResult.data["passes"].is_array())
+                            gamePasses = passesResult.data["passes"];
+                        else
+                            gamePassesError = passesResult.message;
+                        applyGamePassPerks();
+                    }
+                    {
                         std::lock_guard<std::mutex> lock(multiplayerMutex);
                         multiplayerPosition = player.position;
                         multiplayerYaw = 0.0f;
@@ -1700,6 +1751,14 @@ static int RunApp()
         const float menuReportSubmitY = screenHeight - menuMargin - menuReportSubmitH;
         const float menuReportInputY =
             menuReportSubmitY - 12.0f * ui - menuReportInputH;
+        const float menuPassTitleY = menuNavHeight + 16.0f * ui;
+        const float menuPassSubtitleY = menuNavHeight + 42.0f * ui;
+        const float menuPassRowsY = menuNavHeight + 84.0f * ui;
+        const float menuPassRowHeight = 66.0f * ui;
+        const float menuPassRowGap = 8.0f * ui;
+        const float menuPassButtonW = 176.0f * ui;
+        const float menuPassButtonH = 38.0f * ui;
+        const size_t menuPassVisible = 6;
 
         const float chatX = 12.0f * ui;
         const float chatY = btnY + btnSize + 10.0f * ui;
@@ -1856,12 +1915,12 @@ static int RunApp()
             if (menuOpen)
             {
                 const float menuTabWidth =
-                    static_cast<float>(screenWidth) / 6.0f;
+                    static_cast<float>(screenWidth) / 7.0f;
                 if (mousePosition.y >= chromeHeight &&
                     mousePosition.y <= menuNavHeight)
                 {
                     const int nextTab = std::clamp(
-                        static_cast<int>(mousePosition.x / menuTabWidth), 0, 5);
+                        static_cast<int>(mousePosition.x / menuTabWidth), 0, 6);
                     if (nextTab != menuTab)
                     {
                         pageTextField = -1;
@@ -2077,6 +2136,75 @@ static int RunApp()
                         if (inside(menuReportSubmitX, menuReportSubmitY,
                                    menuReportSubmitW, menuReportSubmitH))
                             submitReport();
+                    }
+                }
+                else if (menuTab == 6)
+                {
+                    const float passButtonX =
+                        screenWidth - menuMargin - menuPassButtonW - 14.0f * ui;
+                    size_t shownPasses = 0;
+                    for (size_t i = 0; i < gamePasses.size() &&
+                                        shownPasses < menuPassVisible; ++i)
+                    {
+                        if (!gamePasses[i].is_object())
+                            continue;
+                        const float rowY = menuPassRowsY +
+                            static_cast<float>(shownPasses) *
+                                (menuPassRowHeight + menuPassRowGap);
+                        ++shownPasses;
+                        const float passButtonY =
+                            rowY + (menuPassRowHeight - menuPassButtonH) * 0.5f;
+                        if (!inside(passButtonX, passButtonY,
+                                    menuPassButtonW, menuPassButtonH))
+                            continue;
+                        if (gamePasses[i].value("owned", false))
+                        {
+                            pageStatus = "You already own this pass";
+                            pageStatusIsError = false;
+                            break;
+                        }
+                        const long long passId = gamePasses[i].value("id", 0LL);
+                        const long long price =
+                            std::max(0LL, gamePasses[i].value("price", 0LL));
+                        const std::string passName =
+                            gamePasses[i].value("name", std::string("Game pass"));
+                        const long long balance =
+                            std::max(0LL, api.CurrentUser().balance);
+                        if (balance < price)
+                        {
+                            pageStatus = "Not enough coins. This pass costs " +
+                                std::to_string(price) + " coins and you have " +
+                                std::to_string(balance) + ".";
+                            pageStatusIsError = true;
+                            break;
+                        }
+                        const ApiResult result = api.PurchaseGamePass(passId);
+                        if (result.ok)
+                        {
+                            const ApiResult passesResult =
+                                api.FetchGamePasses(activeGameId);
+                            if (passesResult.ok && passesResult.data.is_object() &&
+                                passesResult.data.contains("passes") &&
+                                passesResult.data["passes"].is_array())
+                            {
+                                gamePasses = passesResult.data["passes"];
+                                gamePassesError.clear();
+                            }
+                            if (result.data.is_object() &&
+                                result.data.contains("balance") &&
+                                result.data["balance"].is_number_integer())
+                                api.SetBalance(
+                                    result.data["balance"].get<long long>());
+                            applyGamePassPerks();
+                            pageStatus = "Pass unlocked: " + passName;
+                            pageStatusIsError = false;
+                        }
+                        else
+                        {
+                            pageStatus = result.message;
+                            pageStatusIsError = true;
+                        }
+                        break;
                     }
                 }
                 mousePressed = false;
@@ -3154,11 +3282,12 @@ static int RunApp()
                 }
                 if (marketplaceSelected)
                 {
-                    const float buyX = cardStartX + contentWidth - 104.0f;
+                    const float buyX = cardStartX + contentWidth - 164.0f;
                     for (size_t i = 0; i < pageAssets.size() && i < 7; ++i)
                     {
                         const float rowY = 206.0f + static_cast<float>(i) * 52.0f;
-                        if (mousePosition.x >= buyX && mousePosition.x <= buyX + 84.0f &&
+                        if (mousePosition.x >= buyX &&
+                            mousePosition.x <= buyX + 144.0f &&
                             mousePosition.y >= rowY && mousePosition.y <= rowY + 36.0f)
                         {
                             bool owned = false;
@@ -3171,16 +3300,25 @@ static int RunApp()
                                 pageStatusIsError = false;
                                 break;
                             }
+                            const long long price =
+                                std::max(0LL, pageAssets[i].value("price", 0LL));
+                            const long long balance =
+                                std::max(0LL, api.CurrentUser().balance);
+                            if (balance < price)
+                            {
+                                pageStatus = "Not enough coins. This item costs " +
+                                    std::to_string(price) + " coins and you have " +
+                                    std::to_string(balance) + ".";
+                                pageStatusIsError = true;
+                                break;
+                            }
                             ApiResult result = api.PurchaseAsset(pageAssets[i].value("id", 0LL));
                             if (result.ok)
                             {
                                 api.FetchMe();
                                 refreshPage();
-                                if (!pageStatusIsError)
-                                {
-                                    pageStatus = "Item purchased";
-                                    pageStatusIsError = false;
-                                }
+                                pageStatus = "Item purchased";
+                                pageStatusIsError = false;
                             }
                             else
                             {
@@ -4189,10 +4327,11 @@ static int RunApp()
 
                 const char* menuTabs[] = {
                     "Home", "People", "Settings", "Report", "Help", "Record",
+                    "Passes",
                 };
                 const float menuTabWidth =
-                    static_cast<float>(screenWidth) / 6.0f;
-                for (int i = 0; i < 6; ++i)
+                    static_cast<float>(screenWidth) / 7.0f;
+                for (int i = 0; i < 7; ++i)
                 {
                     const float tabX = menuTabWidth * static_cast<float>(i);
                     const bool selected = i == menuTab;
@@ -4606,7 +4745,7 @@ static int RunApp()
                                              rowY, 11.0f * ui, ui::text);
                     }
                 }
-                else
+                else if (menuTab == 5)
                 {
                     const float cardX = menuMargin;
                     const float cardY = menuNavHeight + 24.0f * ui;
@@ -4625,8 +4764,89 @@ static int RunApp()
                                          cardY + 122.0f * ui, 12.0f * ui,
                                          ui::muted);
                 }
+                else if (menuTab == 6)
+                {
+                    hud.DrawText("Game passes", menuMargin, menuPassTitleY,
+                                 18.0f * ui, ui::text);
+                    hud.DrawText("Unlock perks in this game with coins.",
+                                 menuMargin, menuPassSubtitleY + 4.0f * ui,
+                                 12.0f * ui, ui::muted);
+                    const std::string passBalanceText =
+                        "Balance: " +
+                        std::to_string(std::max(0LL, api.CurrentUser().balance)) +
+                        " coins";
+                    const float passBalanceWidth =
+                        hud.TextWidth(passBalanceText, 13.0f * ui) + 48.0f * ui;
+                    const float passBalanceX =
+                        screenWidth - menuMargin - passBalanceWidth;
+                    hud.Rect(passBalanceX, menuPassTitleY - 4.0f * ui,
+                             passBalanceWidth, 32.0f * ui, ui::borderSoft,
+                             1.0f, 10.0f * ui);
+                    hud.Rect(passBalanceX + 1.0f * ui, menuPassTitleY - 3.0f * ui,
+                             passBalanceWidth - 2.0f * ui, 30.0f * ui,
+                             ui::surface, 1.0f, 9.0f * ui);
+                    ui::DrawIcon(hud, ui::Icon::Coin, passBalanceX + 18.0f * ui,
+                                 menuPassTitleY + 12.0f * ui, 16.0f * ui,
+                                 ui::gold, ui::surface);
+                    hud.DrawText(passBalanceText, passBalanceX + 32.0f * ui,
+                                 menuPassTitleY + 5.0f * ui, 13.0f * ui, ui::text);
 
-                if (!pageStatus.empty() && menuTab == 1)
+                    size_t shownPasses = 0;
+                    for (size_t i = 0; i < gamePasses.size() &&
+                                        shownPasses < menuPassVisible; ++i)
+                    {
+                        if (!gamePasses[i].is_object())
+                            continue;
+                        const auto& pass = gamePasses[i];
+                        const float rowY = menuPassRowsY +
+                            static_cast<float>(shownPasses) *
+                                (menuPassRowHeight + menuPassRowGap);
+                        ++shownPasses;
+                        const bool owned = pass.value("owned", false);
+                        const long long price =
+                            std::max(0LL, pass.value("price", 0LL));
+                        ui::Card(hud, menuMargin, rowY,
+                                 screenWidth - 2.0f * menuMargin,
+                                 menuPassRowHeight, ui::surface,
+                                 12.0f * ui, ui::borderSoft);
+                        std::string passName =
+                            pass.value("name", std::string("Game pass"));
+                        if (passName.size() > 44)
+                            passName = passName.substr(0, 41) + "...";
+                        std::string passDescription =
+                            pass.value("description", std::string(""));
+                        if (passDescription.size() > 84)
+                            passDescription =
+                                passDescription.substr(0, 81) + "...";
+                        hud.DrawText(passName, menuMargin + 18.0f * ui,
+                                     rowY + 12.0f * ui, 15.0f * ui, ui::text);
+                        hud.DrawText(passDescription, menuMargin + 18.0f * ui,
+                                     rowY + 36.0f * ui, 11.5f * ui, ui::muted);
+                        const float passButtonX =
+                            screenWidth - menuMargin - menuPassButtonW - 14.0f * ui;
+                        const float passButtonY =
+                            rowY + (menuPassRowHeight - menuPassButtonH) * 0.5f;
+                        const std::string passButtonLabel = owned
+                            ? std::string("Owned")
+                            : "Buy - " + std::to_string(price) + " coins";
+                        ui::Button(hud, mousePosition, passButtonX, passButtonY,
+                                   menuPassButtonW, menuPassButtonH,
+                                   passButtonLabel,
+                                   owned ? ui::Tone::Normal : ui::Tone::Primary,
+                                   owned, 12.5f * ui, 9.0f * ui);
+                    }
+                    if (shownPasses == 0)
+                    {
+                        hud.DrawText(
+                            gamePassesError.empty()
+                                ? "No game passes are available for this game."
+                                : "Game passes are not available: " + gamePassesError,
+                            menuMargin, menuPassRowsY + 10.0f * ui,
+                            13.0f * ui, ui::muted);
+                    }
+                }
+
+                if (!pageStatus.empty() && (menuTab == 1 || menuTab == 6))
                 {
                     hud.DrawText(pageStatus.substr(0, 80),
                                  menuMargin, screenHeight - 22.0f * ui,
@@ -5554,10 +5774,23 @@ static int RunApp()
                                    !marketplaceSelected);
                         drawButton("Marketplace", cardStartX + 154.0f, 150.0f, 132.0f,
                                    36.0f, marketplaceSelected);
+                        const std::string marketBalanceText = "Balance: " +
+                            std::to_string(std::max(0LL, api.CurrentUser().balance)) +
+                            " coins";
+                        const float marketBalanceWidth =
+                            hud.TextWidth(marketBalanceText, 13.0f) + 48.0f;
+                        const float marketBalanceX =
+                            cardStartX + contentWidth - 24.0f - marketBalanceWidth;
+                        hud.Rect(marketBalanceX, 154.0f, marketBalanceWidth, 30.0f,
+                                 ui::field, 1.0f, 10.0f);
+                        ui::DrawIcon(hud, ui::Icon::Coin, marketBalanceX + 17.0f,
+                                     169.0f, 15.0f, ui::gold, ui::field);
+                        hud.DrawText(marketBalanceText, marketBalanceX + 31.0f,
+                                     161.0f, 13.0f, ui::text);
                         if (marketplaceSelected)
                         {
                             hud.DrawText("Item", cardStartX + 24.0f, 196.0f, 11.0f, ui::muted);
-                            hud.DrawText("Price", cardStartX + contentWidth - 220.0f,
+                            hud.DrawText("Price (coins)", cardStartX + contentWidth - 232.0f,
                                          196.0f, 11.0f, ui::muted);
                             for (size_t i = 0; i < pageAssets.size() && i < 7; ++i)
                             {
@@ -5573,16 +5806,23 @@ static int RunApp()
                                              glm::vec3(1.0f), 8.0f);
                                 hud.DrawText(name, cardStartX + 64.0f, rowY + 14.0f,
                                              13.5f, ui::text);
-                                hud.DrawText(std::to_string(asset.value("price", 0LL)),
-                                             cardStartX + contentWidth - 220.0f, rowY + 14.0f,
+                                const long long price =
+                                    std::max(0LL, asset.value("price", 0LL));
+                                hud.DrawText(std::to_string(price),
+                                             cardStartX + contentWidth - 232.0f, rowY + 14.0f,
                                              13.5f, ui::textSoft);
                                 bool owned = false;
                                 for (const auto& item : pageInventory)
                                     owned = owned || item.value("id", 0LL) == asset.value("id", 0LL);
+                                const std::string buyLabel = owned
+                                    ? std::string("Owned")
+                                    : (price > 0
+                                           ? "Buy - " + std::to_string(price) + " coins"
+                                           : std::string("Get"));
                                 ui::Button(hud, mousePosition,
-                                           cardStartX + contentWidth - 104.0f,
-                                           rowY, 84.0f, 36.0f,
-                                           owned ? "Owned" : "Buy",
+                                           cardStartX + contentWidth - 164.0f,
+                                           rowY, 144.0f, 36.0f,
+                                           buyLabel,
                                            owned ? ui::Tone::Normal : ui::Tone::Primary,
                                            owned, 12.5f, 8.0f);
                             }
