@@ -297,6 +297,24 @@ Json GamePlayers(Database& db, std::int64_t gameId, const std::string& since)
         gameId, since);
 }
 
+void EnsureDefaultGamePasses(Database& db, std::int64_t gameId)
+{
+    const Json existing = db.One(
+        "SELECT COUNT(*) AS count FROM game_passes WHERE game_id = ?", gameId);
+    if (existing.value("count", 0LL) > 0)
+        return;
+    const std::string now = Now();
+    db.Execute("INSERT INTO game_passes(game_id, name, description, price, perk, created_at) "
+               "VALUES(?, ?, ?, ?, ?, ?)", gameId, std::string("Speed Boost"),
+               std::string("Run 30% faster in this game."), 30, std::string("speed"), now);
+    db.Execute("INSERT INTO game_passes(game_id, name, description, price, perk, created_at) "
+               "VALUES(?, ?, ?, ?, ?, ?)", gameId, std::string("High Jump"),
+               std::string("Jump higher in this game."), 30, std::string("jump"), now);
+    db.Execute("INSERT INTO game_passes(game_id, name, description, price, perk, created_at) "
+               "VALUES(?, ?, ?, ?, ?, ?)", gameId, std::string("Super Pack"),
+               std::string("Speed Boost and High Jump together."), 50, std::string("all"), now);
+}
+
 bool IsRestricted(Database& db, std::int64_t userId, const std::string& action)
 {
     return !db.One(
@@ -453,7 +471,11 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
             {"friends", "/api/v1/friends"},
             {"groups", "/api/v1/groups"},
             {"messages", "/api/v1/messages"},
-            {"economy", "/api/v1/economy"},
+            {"economy", {{"summary", "/api/v1/economy"},
+                         {"earn", "/api/v1/economy/earn"}}},
+            {"gamePasses", {{"list", "/api/v1/games/:id/passes"},
+                            {"create", "/api/v1/games/:id/passes"},
+                            {"purchase", "/api/v1/game-passes/:id/purchase"}}},
             {"moderation", "/api/v1/reports"},
             {"antiCheat", "/api/v1/anticheat/events"},
             {"antiCheatDevice", "/api/v1/anticheat/device-id"},
@@ -685,7 +707,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         Json users = Json::array();
         for (const Json& row : db.Rows(
                  "SELECT id, username, display_name, bio, created_at FROM users "
-                 "WHERE username LIKE ? OR display_name LIKE ? LIMIT ?",
+                 "WHERE (username LIKE ? OR display_name LIKE ?) AND role != 'shop' LIMIT ?",
                  "%" + search + "%", "%" + search + "%", limit))
             users.push_back(PublicUser(row));
         Success(response, {{"users", users}});
@@ -869,11 +891,151 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                    auth.id, body["name"].get<std::string>(), description, genre, isPrivate,
                    maxPlayers, iconUrl.get<std::string>(), placeUrl.get<std::string>(), now, now);
         const auto id = db.LastInsertId();
+        EnsureDefaultGamePasses(db, id);
         Success(response, {{"id", id}, {"ownerId", auth.id}, {"name", body["name"]},
                            {"description", description}, {"genre", genre},
                            {"isPrivate", isPrivate}, {"maxPlayers", maxPlayers},
                            {"visits", 0}, {"playing", 0}, {"iconUrl", iconUrl},
                            {"placeUrl", placeUrl}, {"createdAt", now}, {"updatedAt", now}}, 201);
+        return;
+    }
+
+    if (const auto id = PathId(path, R"(/api/v1/games/([0-9]+)/passes)"); id && method == "GET")
+    {
+        const auto auth = Authenticate(db, request);
+        const Json game = db.One("SELECT owner_id, is_private FROM games WHERE id = ?", *id);
+        if (game.is_null() ||
+            (game.value("is_private", 0) != 0 &&
+             (!auth || (game.value("owner_id", 0LL) != auth->id && auth->role != "admin"))))
+        {
+            Error(response, 404, "Game not found");
+            return;
+        }
+        EnsureDefaultGamePasses(db, *id);
+        const long long userId = auth ? auth->id : 0;
+        Json passes = Json::array();
+        for (const Json& row : db.Rows(
+                 "SELECT gp.id, gp.name, gp.description, gp.price, gp.perk, "
+                 "CASE WHEN ? > 0 THEN (SELECT COUNT(*) FROM game_pass_ownership o "
+                 "WHERE o.pass_id = gp.id AND o.user_id = ?) ELSE 0 END AS owned, gp.created_at "
+                 "FROM game_passes gp WHERE gp.game_id = ? ORDER BY gp.price, gp.id",
+                 userId, userId, *id))
+        {
+            passes.push_back({{"id", row["id"]}, {"gameId", *id},
+                              {"name", row["name"]}, {"description", row["description"]},
+                              {"price", row["price"]}, {"perk", row["perk"]},
+                              {"owned", row.value("owned", 0LL) != 0},
+                              {"createdAt", row["created_at"]}});
+        }
+        Success(response, {{"gameId", *id}, {"passes", passes}});
+        return;
+    }
+
+    if (const auto id = PathId(path, R"(/api/v1/games/([0-9]+)/passes)"); id && method == "POST")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        const Json game = db.One("SELECT owner_id FROM games WHERE id = ?", *id);
+        if (game.is_null())
+        {
+            Error(response, 404, "Game not found");
+            return;
+        }
+        if (game.value("owner_id", 0LL) != auth.id && auth.role != "admin")
+        {
+            Error(response, 403, "Cannot edit this game");
+            return;
+        }
+        const Json body = ReadBody(request);
+        const Json name = body.is_object() ? body.value("name", Json()) : Json();
+        const Json description = body.is_object() ? body.value("description", Json("")) : Json();
+        const Json priceValue = body.is_object() ? body.value("price", Json(0)) : Json();
+        const Json perk = body.is_object() ? body.value("perk", Json("speed")) : Json();
+        const std::set<std::string> allowedPerks{"speed", "jump", "all"};
+        if (!body.is_object() || !ValidText(name, 80, false, true) ||
+            !ValidText(description, 500) || !priceValue.is_number_integer() ||
+            priceValue.get<long long>() < 0 || priceValue.get<long long>() > 1000000 ||
+            !perk.is_string() || !allowedPerks.contains(perk.get<std::string>()))
+        {
+            Error(response, 400, "Invalid game pass fields");
+            return;
+        }
+        const std::string now = Now();
+        db.Execute("INSERT INTO game_passes(game_id, name, description, price, perk, created_at) "
+                   "VALUES(?, ?, ?, ?, ?, ?)", *id, name.get<std::string>(),
+                   description.get<std::string>(), priceValue.get<long long>(),
+                   perk.get<std::string>(), now);
+        const auto passId = db.LastInsertId();
+        Success(response, {{"id", passId}, {"gameId", *id}, {"name", name},
+                           {"description", description}, {"price", priceValue},
+                           {"perk", perk}, {"owned", false}, {"createdAt", now}}, 201);
+        return;
+    }
+
+    if (const auto id = PathId(path, R"(/api/v1/game-passes/([0-9]+)/purchase)");
+        id && method == "POST")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        const Json pass = db.One(
+            "SELECT gp.price, gp.game_id, gp.name FROM game_passes gp WHERE gp.id = ?", *id);
+        if (pass.is_null())
+        {
+            Error(response, 404, "Game pass not found");
+            return;
+        }
+        const Json game = db.One("SELECT owner_id, is_private FROM games WHERE id = ?",
+                                 pass["game_id"].get<long long>());
+        if (game.is_null() ||
+            (game.value("is_private", 0) != 0 && game.value("owner_id", 0LL) != auth.id &&
+             auth.role != "admin"))
+        {
+            Error(response, 404, "Game pass not found");
+            return;
+        }
+        const Json user = db.One("SELECT balance FROM users WHERE id = ?", auth.id);
+        if (user.is_null())
+        {
+            Error(response, 404, "User not found");
+            return;
+        }
+        const long long price = std::max(0LL, pass.value("price", 0LL));
+        const long long balance = user.value("balance", 0LL);
+        if (price > balance)
+        {
+            Error(response, 402, "Not enough coins. This pass costs " +
+                std::to_string(price) + " coins and you have " +
+                std::to_string(balance) + ".");
+            return;
+        }
+        if (!db.One("SELECT 1 FROM game_pass_ownership WHERE pass_id = ? AND user_id = ?",
+                    *id, auth.id).is_null())
+        {
+            Error(response, 409, "Game pass already owned");
+            return;
+        }
+        db.Exec("BEGIN IMMEDIATE");
+        try
+        {
+            db.Execute("UPDATE users SET balance = balance - ? WHERE id = ? AND balance >= ?",
+                       price, auth.id, price);
+            db.Execute("INSERT INTO game_pass_ownership(pass_id, user_id, acquired_at) "
+                       "VALUES(?, ?, ?)", *id, auth.id, Now());
+            db.Execute("INSERT INTO transactions(user_id, amount, kind, reference, created_at) "
+                       "VALUES(?, ?, 'game_pass', ?, ?)", auth.id, -price,
+                       std::to_string(*id), Now());
+            db.Exec("COMMIT");
+        }
+        catch (...)
+        {
+            try { db.Exec("ROLLBACK"); } catch (...) {}
+            throw;
+        }
+        const Json updated = db.One("SELECT balance FROM users WHERE id = ?", auth.id);
+        Success(response, {{"message", "Game pass purchased"}, {"passId", *id},
+                           {"balance", updated.value("balance", 0LL)}});
         return;
     }
 
@@ -1315,10 +1477,13 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
             Error(response, 404, "User not found");
             return;
         }
-        const auto price = asset.value("price", 0LL);
-        if (price > user.value("balance", 0LL))
+        const long long price = std::max(0LL, asset.value("price", 0LL));
+        const long long balance = user.value("balance", 0LL);
+        if (price > balance)
         {
-            Error(response, 402, "Insufficient balance");
+            Error(response, 402, "Not enough coins. This item costs " +
+                std::to_string(price) + " coins and you have " +
+                std::to_string(balance) + ".");
             return;
         }
         if (!db.One("SELECT 1 FROM inventory WHERE user_id = ? AND asset_id = ?", auth.id, *id).is_null())
@@ -1329,7 +1494,8 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         db.Exec("BEGIN IMMEDIATE");
         try
         {
-            db.Execute("UPDATE users SET balance = balance - ? WHERE id = ?", price, auth.id);
+            db.Execute("UPDATE users SET balance = balance - ? WHERE id = ? AND balance >= ?",
+                       price, auth.id, price);
             db.Execute("INSERT INTO inventory(user_id, asset_id, acquired_at) VALUES(?, ?, ?)",
                        auth.id, *id, Now());
             db.Execute("INSERT INTO transactions(user_id, amount, kind, reference, created_at) "
@@ -1342,7 +1508,9 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
             try { db.Exec("ROLLBACK"); } catch (...) {}
             throw;
         }
-        Success(response, {{"message", "Asset purchased"}});
+        const Json updated = db.One("SELECT balance FROM users WHERE id = ?", auth.id);
+        Success(response, {{"message", "Asset purchased"},
+                           {"balance", updated.value("balance", 0LL)}});
         return;
     }
 

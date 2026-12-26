@@ -23,6 +23,7 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - Five-point game ratings, favorites, and report buttons on dashboard game rows, plus player and game reports for moderator review
 - Interactive desktop pages for messaging, friends, avatar colors, inventory and groups
 - Account system with login, signup, logout, profile, inventory, friends, groups, messages, economy, and game discovery API support
+- Coin economy: play rewards, a seeded Marketplace catalog with coin prices, and per-game passes that unlock speed and jump perks
 - Windows sign-in sessions are encrypted with DPAPI and restored on the next launch
 - Calibri-compatible Carlito UI font bundled with the desktop client
 - Windows builds launch directly into the GUI without a command prompt window
@@ -217,7 +218,8 @@ release branch with pull requests and the validation check.
 | Friends | `GET /api/v1/friends`, `GET /api/v1/friends/requests`, `POST /api/v1/friends/:id`, `POST /api/v1/friends/:id/accept` |
 | Groups | `GET/POST /api/v1/groups`, `POST /api/v1/groups/:id/join` |
 | Messages | `GET/POST /api/v1/messages` |
-| Economy | `GET /api/v1/economy` |
+| Economy | `GET /api/v1/economy`, `POST /api/v1/economy/earn` |
+| Game passes | `GET/POST /api/v1/games/:id/passes`, `POST /api/v1/game-passes/:id/purchase` |
 | Moderation | `POST /api/v1/reports`, `GET /api/v1/admin/reports`, `POST /api/v1/admin/reports/resolve` |
 | Anti-cheat | `POST /api/v1/anticheat/events`, `POST /api/v1/anticheat/device-id`, `GET /api/v1/admin/anticheat/events`, `GET /api/v1/admin/anticheat/devices`, `POST /api/v1/admin/anticheat/events/:id/review` |
 | Sanctions | `GET /api/v1/moderation/me`, `GET/POST /api/v1/admin/moderation/actions`, `POST /api/v1/admin/moderation/actions/:id/revoke` |

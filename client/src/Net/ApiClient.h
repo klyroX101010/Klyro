@@ -70,6 +70,8 @@ public:
     ApiResult FetchInventory();
     ApiResult FetchAssets();
     ApiResult PurchaseAsset(long long assetId);
+    ApiResult FetchGamePasses(long long gameId);
+    ApiResult PurchaseGamePass(long long passId);
     ApiResult FetchFriends();
     ApiResult SearchUsers(const std::string& search);
     ApiResult FetchFriendRequests();

@@ -372,8 +372,32 @@ ApiResult ApiClient::FetchAssets()
 
 ApiResult ApiClient::PurchaseAsset(long long assetId)
 {
-    return Request("POST", "/api/v1/assets/" + std::to_string(assetId) + "/purchase",
+    ApiResult result = Request("POST", "/api/v1/assets/" +
+                               std::to_string(assetId) + "/purchase", {}, true);
+    if (result.ok && result.data.is_object() && result.data.contains("balance") &&
+        result.data["balance"].is_number_integer())
+        m_CurrentUser.balance = result.data["balance"].get<long long>();
+    return result;
+}
+
+ApiResult ApiClient::FetchGamePasses(long long gameId)
+{
+    if (gameId <= 0)
+        return {false, 0, "Invalid game ID", nlohmann::json::object()};
+    return Request("GET", "/api/v1/games/" + std::to_string(gameId) + "/passes",
                    {}, true);
+}
+
+ApiResult ApiClient::PurchaseGamePass(long long passId)
+{
+    if (passId <= 0)
+        return {false, 0, "Invalid game pass ID", nlohmann::json::object()};
+    ApiResult result = Request("POST", "/api/v1/game-passes/" +
+                               std::to_string(passId) + "/purchase", {}, true);
+    if (result.ok && result.data.is_object() && result.data.contains("balance") &&
+        result.data["balance"].is_number_integer())
+        m_CurrentUser.balance = result.data["balance"].get<long long>();
+    return result;
 }
 
 ApiResult ApiClient::FetchFriends()
