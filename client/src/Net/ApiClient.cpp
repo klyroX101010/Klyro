@@ -464,6 +464,15 @@ ApiResult ApiClient::FetchEconomy()
     return Request("GET", "/api/v1/economy", {}, true);
 }
 
+ApiResult ApiClient::ClaimPlayReward()
+{
+    ApiResult result = Request("POST", "/api/v1/economy/earn", {}, true, 1500, 3000);
+    if (result.ok && result.data.is_object() && result.data.contains("balance") &&
+        result.data["balance"].is_number_integer())
+        m_CurrentUser.balance = result.data["balance"].get<long long>();
+    return result;
+}
+
 ApiResult ApiClient::UpdateProfile(const std::string& displayName, const std::string& bio)
 {
     if (m_CurrentUser.id == 0)

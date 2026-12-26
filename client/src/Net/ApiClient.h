@@ -86,6 +86,7 @@ public:
     ApiResult ReportAntiCheatDevice(const std::string& hardwareId);
     ApiResult FetchModerationActions();
     ApiResult FetchEconomy();
+    ApiResult ClaimPlayReward();
     ApiResult UpdateProfile(const std::string& displayName, const std::string& bio);
     ApiResult UpdateAvatarColor(const std::string& color);
     ApiResult CreateGame(const std::string& name, const std::string& description,
@@ -100,6 +101,7 @@ public:
         m_CurrentUser = KlyroUser{};
     }
     const KlyroUser& CurrentUser() const { return m_CurrentUser; }
+    void SetBalance(long long value) { m_CurrentUser.balance = value; }
     const std::vector<KlyroGame>& Games() const { return m_Games; }
 
 private:

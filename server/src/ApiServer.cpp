@@ -1689,6 +1689,28 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         return;
     }
 
+    if (method == "POST" && path == "/api/v1/economy/earn")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!RateLimit(db, "economy_earn:" + std::to_string(auth.id), 1, 60))
+        {
+            Error(response, 429, "Play reward is not ready yet");
+            return;
+        }
+        const long long reward = 10;
+        db.Execute("UPDATE users SET balance = balance + ? WHERE id = ?",
+                   reward, auth.id);
+        db.Execute("INSERT INTO transactions(user_id, amount, kind, reference, created_at) "
+                   "VALUES(?, ?, 'play_reward', ?, ?)",
+                   auth.id, reward, "game", Now());
+        const Json balance = db.One("SELECT balance FROM users WHERE id = ?", auth.id);
+        Success(response, {{"balance", balance.value("balance", 0LL)},
+                           {"earned", reward}});
+        return;
+    }
+
     if (method == "POST" && path == "/api/v1/anticheat/events")
     {
         AuthUser auth;
