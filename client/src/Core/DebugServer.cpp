@@ -188,32 +188,57 @@ bool Sha256File(const wchar_t* path, std::string& hash)
     return true;
 }
 
-bool IsAuthorizedDebuggerProcess(HANDLE pipe)
+bool IsAuthorizedDebuggerProcess(HANDLE pipe, std::string& reason)
 {
+    reason.clear();
     ULONG clientProcessId = 0;
     if (GetNamedPipeClientProcessId(pipe, &clientProcessId) == FALSE || clientProcessId == 0)
+    {
+        reason = "Could not identify the program that opened the debug link.";
         return false;
+    }
     const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, clientProcessId);
     if (process == nullptr)
+    {
+        reason = "Could not open the debugger program to verify it.";
         return false;
+    }
     wchar_t imagePath[1024]{};
     DWORD size = static_cast<DWORD>(sizeof(imagePath) / sizeof(imagePath[0]));
     const BOOL ok = QueryFullProcessImageNameW(process, 0, imagePath, &size);
     CloseHandle(process);
     if (ok == FALSE)
+    {
+        reason = "Could not read the debugger program path.";
         return false;
+    }
     const wchar_t* fileName = wcsrchr(imagePath, L'\\');
     fileName = fileName != nullptr ? fileName + 1 : imagePath;
     if (_wcsicmp(fileName, klyro::debug::kDebuggerProcessName) != 0)
+    {
+        reason = "Only KlyroDebugger.exe can use the debug link.";
         return false;
+    }
     // The client embeds the hash of the KlyroDebugger.exe built with it.
     // A copied or changed program with the same name is rejected.
     if (sizeof(KLYRO_DEBUGGER_SHA256) - 1 != 64)
+    {
+        reason = "This Klyro build cannot verify KlyroDebugger.exe. Install Klyro again.";
         return false;
+    }
     std::string fileHash;
     if (!Sha256File(imagePath, fileHash))
+    {
+        reason = "Could not read KlyroDebugger.exe to verify it.";
         return false;
-    return fileHash == KLYRO_DEBUGGER_SHA256;
+    }
+    if (fileHash != KLYRO_DEBUGGER_SHA256)
+    {
+        reason = "This KlyroDebugger.exe belongs to a different Klyro version. "
+                 "Use the KlyroDebugger.exe in your Klyro folder, or update Klyro again.";
+        return false;
+    }
+    return true;
 }
 }
 #endif
@@ -454,10 +479,13 @@ void DebugServer::Serve(void* pipeHandle)
         m_pipe = nullptr;
     };
 
-    if (!IsAuthorizedDebuggerProcess(pipe))
+    std::string authorizationError;
+    if (!IsAuthorizedDebuggerProcess(pipe, authorizationError))
     {
+        if (authorizationError.empty())
+            authorizationError = "This debug link accepts only the Klyro Debugger app built with this client.";
         WriteLine(pipe, nlohmann::json{{"type", "error"},
-            {"message", "This debug link accepts only the Klyro Debugger app built with this client."}}.dump(), 1500);
+            {"message", authorizationError}}.dump(), 1500);
         releasePipe();
         return;
     }

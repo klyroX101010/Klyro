@@ -533,6 +533,12 @@ bool InstallKlyro(const fs::path& installPath, bool createDesktopShortcut,
     {
         return false;
     }
+    if (fs::exists(installPath / L"KlyroDebugger.exe")
+        && !WriteShortcut(startMenu / L"Klyro Debugger.lnk",
+            installPath / L"KlyroDebugger.exe", L"", installPath, error))
+    {
+        return false;
+    }
 
     if (createDesktopShortcut)
     {
@@ -628,6 +634,7 @@ bool UninstallKlyro(std::vector<PayloadFile>& files, std::wstring& error)
     {
         const fs::path startMenu = fs::path(programsDirectory) / L"Klyro";
         for (const auto& shortcut : {startMenu / L"Klyro.lnk",
+                startMenu / L"Klyro Debugger.lnk",
                 startMenu / L"Uninstall Klyro.lnk"})
         {
             if (!DeleteFileW(shortcut.c_str()))
