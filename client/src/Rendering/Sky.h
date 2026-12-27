@@ -21,9 +21,9 @@ public:
               const glm::vec3& toSun, float time) const;
 
     // Colours 
-    glm::vec3 zenithColor{0.25f, 0.28f, 0.55f};    // straight up its dark blue-purple
-    glm::vec3 midColor{0.56f, 0.50f, 0.73f};       // halfway up its purple
-    glm::vec3 horizonColor{0.86f, 0.66f, 0.72f};   // at the horizon its pink
+    glm::vec3 zenithColor{0.22f, 0.26f, 0.50f};    // straight up its dark blue-purple
+    glm::vec3 midColor{0.48f, 0.45f, 0.66f};       // halfway up its purple
+    glm::vec3 horizonColor{0.76f, 0.61f, 0.66f};   // at the horizon its pink
     glm::vec3 sunColor{1.0f, 0.84f, 0.52f};        // sun disc glow and sunlight
     float sunSize = 2.2f;       // the radius of the sun disc, in degrees
 
