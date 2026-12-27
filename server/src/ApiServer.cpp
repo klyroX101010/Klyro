@@ -7,6 +7,7 @@
 #include "Database.h"
 #include "Decoys.h"
 #include "EdgeSensor.h"
+#include "GameLogic.h"
 #include "ResponseActions.h"
 #include "Roles.h"
 #include "SelfUpdate.h"
@@ -46,6 +47,7 @@
 namespace
 {
 using Json = nlohmann::json;
+using klyro::GameLogic;
 
 struct AuthUser
 {
@@ -352,8 +354,10 @@ struct GameRealtimeState
     Json payload = Json::object();
 };
 
-GameRealtimeState ReadGameRealtimeState(Database& db, std::int64_t gameId,
-                                        std::int64_t userId)
+GameRealtimeState ReadGameRealtimeState(Database& db, GameLogic& gameLogic,
+                                        std::int64_t gameId, std::int64_t userId,
+                                        std::uint64_t knownSceneRevision,
+                                        std::uint64_t afterLogId)
 {
     const std::string since = ActiveSince();
     if (db.One("SELECT 1 FROM game_players WHERE game_id = ? AND user_id = ? "
@@ -362,10 +366,11 @@ GameRealtimeState ReadGameRealtimeState(Database& db, std::int64_t gameId,
     const Json messages = NearbyMessages(db, gameId, userId, since);
     if (messages.is_null())
         return {};
-    return {true,
-            {{"gameId", gameId},
-             {"players", GamePlayers(db, gameId, since)},
-             {"messages", messages}}};
+    Json payload = {{"gameId", gameId},
+                    {"players", GamePlayers(db, gameId, since)},
+                    {"messages", messages}};
+    gameLogic.FillRealtimeState(gameId, knownSceneRevision, afterLogId, payload);
+    return {true, std::move(payload)};
 }
 
 void EnsureDefaultGamePasses(Database& db, std::int64_t gameId)
@@ -980,7 +985,8 @@ std::string EdgeIpHash(const std::string& secret, const std::string& ip)
                           : HmacSha256(secret, "edge-ip:" + ip);
 }
 
-void HandleRequest(Database& db, RealtimeHub& realtime, std::mutex& databaseMutex,
+void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
+                   std::mutex& databaseMutex,
                    const std::filesystem::path& assetDirectory,
                    const WebAssets& web,
                    const std::string& publicBaseUrl, const std::string& deviceSecret,
@@ -1797,6 +1803,14 @@ void HandleRequest(Database& db, RealtimeHub& realtime, std::mutex& databaseMute
             Error(response, 400, "Invalid Studio project");
             return;
         }
+        std::string logicError;
+        if (!GameLogic::ValidateProject(body["project"], logicError))
+        {
+            Error(response, 400, logicError.rfind("KlyroScript", 0) == 0
+                                     ? logicError
+                                     : "Invalid Studio project: " + logicError);
+            return;
+        }
         const std::string project = body["project"].dump();
         if (project.size() > 262144)
         {
@@ -1808,6 +1822,12 @@ void HandleRequest(Database& db, RealtimeHub& realtime, std::mutex& databaseMute
                    "ON CONFLICT(game_id) DO UPDATE SET project_json = excluded.project_json, "
                    "updated_at = excluded.updated_at",
                    *id, project, updatedAt);
+        if (!gameLogic.ResetRoom(*id, body["project"], logicError))
+        {
+            Error(response, 500, "Studio game logic error: " + logicError);
+            return;
+        }
+        realtime.Notify(*id);
         Success(response, {{"message", "Project saved"}, {"updatedAt", updatedAt}});
         return;
     }
@@ -1836,6 +1856,7 @@ void HandleRequest(Database& db, RealtimeHub& realtime, std::mutex& databaseMute
                 return;
             }
             db.Execute("DELETE FROM games WHERE id = ?", *id);
+            gameLogic.RemoveRoom(*id);
             Success(response, {{"message", "Game deleted"}});
             return;
         }
@@ -1938,30 +1959,67 @@ void HandleRequest(Database& db, RealtimeHub& realtime, std::mutex& databaseMute
         const std::string since = ActiveSince();
         const std::string now = Now();
         db.Execute("DELETE FROM game_players WHERE game_id = ? AND last_seen_at < ?", *id, since);
+        const Json active = db.One(
+            "SELECT COUNT(*) AS count FROM game_players WHERE game_id = ? "
+            "AND last_seen_at >= ?", *id, since);
+        const bool firstPlayer = active.value("count", 0LL) == 0;
+        double spawnX = 0.0;
+        double spawnY = 0.0;
+        double spawnZ = 9.0;
+        const Json projectRow = db.One(
+            "SELECT project_json FROM game_projects WHERE game_id = ?", *id);
+        if (!projectRow.is_null())
+        {
+            if (firstPlayer || !gameLogic.HasRoom(*id))
+            {
+                const Json project = Json::parse(
+                    projectRow.value("project_json", ""), nullptr, false);
+                if (project.is_discarded())
+                {
+                    Error(response, 500, "Stored game project is invalid");
+                    return;
+                }
+                std::string logicError;
+                if (!gameLogic.ResetRoom(*id, project, logicError))
+                {
+                    Error(response, 500, "Studio game logic error: " + logicError);
+                    return;
+                }
+            }
+            (void)gameLogic.SpawnPoint(*id, spawnX, spawnY, spawnZ);
+        }
+        else if (firstPlayer)
+        {
+            gameLogic.RemoveRoom(*id);
+        }
         const int joined = db.Execute(
             "INSERT INTO game_players(game_id, user_id, x, y, z, yaw, last_seen_at) "
-            "SELECT ?, ?, 0, 0, 9, 0, ? WHERE "
+            "SELECT ?, ?, ?, ?, ?, 0, ? WHERE "
             "EXISTS (SELECT 1 FROM game_players WHERE game_id = ? AND user_id = ?) OR "
             "(SELECT COUNT(*) FROM game_players WHERE game_id = ? AND last_seen_at >= ?) < ? "
-            "ON CONFLICT(game_id, user_id) DO UPDATE SET x = 0, y = 0, z = 9, yaw = 0, "
-            "last_seen_at = excluded.last_seen_at",
-            *id, auth.id, now, *id, auth.id, *id, since, game.value("max_players", 50));
+            "ON CONFLICT(game_id, user_id) DO UPDATE SET x = excluded.x, y = excluded.y, "
+            "z = excluded.z, yaw = 0, last_seen_at = excluded.last_seen_at",
+            *id, auth.id, spawnX, spawnY, spawnZ, now, *id, auth.id, *id, since,
+            game.value("max_players", 50));
         if (!joined)
         {
             Error(response, 409, "Game server is full");
             return;
         }
+        gameLogic.PlayerJoined(*id, auth.id);
         db.Execute("INSERT INTO game_visits(user_id, game_id, visited_at) VALUES(?, ?, ?) "
                    "ON CONFLICT(user_id, game_id) DO UPDATE SET visited_at = excluded.visited_at",
                    auth.id, *id, now);
         db.Execute("UPDATE games SET visits = visits + 1 WHERE id = ?", *id);
         const Json players = GamePlayers(db, *id, since);
         realtime.Notify(*id);
-        Success(response, {{"gameId", *id},
-                           {"server", {{"id", *id},
-                                       {"maxPlayers", game.value("max_players", 50)},
-                                       {"playerCount", players.size()}}},
-                           {"players", players}});
+        Json payload = {{"gameId", *id},
+                        {"server", {{"id", *id},
+                                    {"maxPlayers", game.value("max_players", 50)},
+                                    {"playerCount", players.size()}}},
+                        {"players", players}};
+        gameLogic.FillJoinState(*id, payload);
+        Success(response, payload);
         return;
     }
 
@@ -1999,6 +2057,7 @@ void HandleRequest(Database& db, RealtimeHub& realtime, std::mutex& databaseMute
         if (IsRestricted(db, auth.id, "game_restriction"))
         {
             db.Execute("DELETE FROM game_players WHERE game_id = ? AND user_id = ?", *id, auth.id);
+            gameLogic.PlayerLeft(*id, auth.id);
             realtime.Notify(*id);
             Error(response, 403, "Game access is restricted");
             return;
@@ -2011,6 +2070,7 @@ void HandleRequest(Database& db, RealtimeHub& realtime, std::mutex& databaseMute
             Error(response, 409, "Join the game server before syncing");
             return;
         }
+        gameLogic.PlayerMoved(*id, auth.id, x, y, z);
         realtime.Notify(*id);
         Success(response, {{"gameId", *id}, {"players", GamePlayers(db, *id, ActiveSince())}});
         return;
@@ -2023,6 +2083,7 @@ void HandleRequest(Database& db, RealtimeHub& realtime, std::mutex& databaseMute
         if (!RequireAuth(db, request, response, auth))
             return;
         db.Execute("DELETE FROM game_players WHERE game_id = ? AND user_id = ?", *id, auth.id);
+        gameLogic.PlayerLeft(*id, auth.id);
         realtime.Notify(*id);
         Success(response, {{"gameId", *id}});
         return;
@@ -2059,7 +2120,7 @@ void HandleRequest(Database& db, RealtimeHub& realtime, std::mutex& databaseMute
         const std::int64_t userId = auth.id;
         response.set_chunked_content_provider(
             "text/event-stream",
-            [&db, &databaseMutex, &realtime, gameId, userId](
+            [&db, &databaseMutex, &realtime, &gameLogic, gameId, userId](
                 size_t, httplib::DataSink& sink) -> bool
             {
                 if (!sink.is_writable || !sink.is_writable())
@@ -2067,6 +2128,8 @@ void HandleRequest(Database& db, RealtimeHub& realtime, std::mutex& databaseMute
                 const auto started = std::chrono::steady_clock::now();
                 auto lastWrite = started;
                 std::uint64_t lastVersion = realtime.Version(gameId);
+                std::uint64_t lastSceneRevision = 0;
+                std::uint64_t lastLogId = 0;
                 bool first = true;
                 for (;;)
                 {
@@ -2078,11 +2141,29 @@ void HandleRequest(Database& db, RealtimeHub& realtime, std::mutex& databaseMute
                         GameRealtimeState state;
                         {
                             std::lock_guard<std::mutex> lock(databaseMutex);
-                            state = ReadGameRealtimeState(db, gameId, userId);
+                            state = ReadGameRealtimeState(
+                                db, gameLogic, gameId, userId, lastSceneRevision,
+                                lastLogId);
                         }
                         if (!state.ok)
                             return false;
                         state.payload["version"] = static_cast<long long>(version);
+                        if (state.payload.contains("sceneRevision") &&
+                            state.payload["sceneRevision"].is_number_unsigned())
+                            lastSceneRevision =
+                                state.payload["sceneRevision"].get<std::uint64_t>();
+                        if (state.payload.contains("logs") &&
+                            state.payload["logs"].is_array())
+                        {
+                            for (const Json& entry : state.payload["logs"])
+                            {
+                                if (entry.is_object() && entry.contains("id") &&
+                                    entry["id"].is_number_unsigned())
+                                    lastLogId = std::max(
+                                        lastLogId,
+                                        entry["id"].get<std::uint64_t>());
+                            }
+                        }
                         const std::string frame =
                             "event: state\ndata: " + state.payload.dump() + "\n\n";
                         if (!sink.write(frame.data(), frame.size()))
@@ -4330,6 +4411,42 @@ int RunApiServer(const std::string& host, int port,
     const Decoys::Runtime decoyRuntime = Decoys::MakeRuntime(publicBaseUrl);
     Captcha::Runtime captchaRuntime = Captcha::MakeRuntime();
     RealtimeHub realtimeHub;
+    GameLogic gameLogic;
+    std::atomic<bool> gameLogicStop{false};
+    std::thread gameLogicWorker([&]
+    {
+        while (!gameLogicStop.load())
+        {
+            for (int wait = 0; wait < 2 && !gameLogicStop.load(); ++wait)
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            if (gameLogicStop.load())
+                break;
+            try
+            {
+                std::map<std::int64_t, std::vector<klyro::RoomPlayerPosition>> players;
+                std::vector<std::int64_t> changedGames;
+                {
+                    std::lock_guard<std::mutex> lock(databaseMutex);
+                    const Json rows = database.Rows(
+                        "SELECT game_id, user_id, x, y, z FROM game_players "
+                        "WHERE last_seen_at >= ?", ActiveSince());
+                    for (const Json& row : rows)
+                    {
+                        players[row.value("game_id", 0LL)].push_back({
+                            row.value("user_id", 0LL), row.value("x", 0.0),
+                            row.value("y", 0.0), row.value("z", 0.0)});
+                    }
+                    changedGames = gameLogic.Tick(players);
+                }
+                for (const std::int64_t gameId : changedGames)
+                    realtimeHub.Notify(gameId);
+            }
+            catch (const std::exception& exception)
+            {
+                std::cerr << "Game logic worker: " << exception.what() << '\n';
+            }
+        }
+    });
     const auto dispatch = [&](const httplib::Request& request, httplib::Response& response)
     {
         std::lock_guard<std::mutex> lock(databaseMutex);
@@ -4352,9 +4469,9 @@ int RunApiServer(const std::string& host, int port,
             if (EdgeSensor::Observe(database, request, response, ipHash,
                                     publicBaseUrl, telemetrySecret))
                 return;
-            HandleRequest(database, realtimeHub, databaseMutex, assetDirectory, webAssets,
-                          publicBaseUrl, deviceIdHmacSecret, telemetrySecret, decoyRuntime,
-                          captchaRuntime, request, response);
+            HandleRequest(database, realtimeHub, gameLogic, databaseMutex,
+                          assetDirectory, webAssets, publicBaseUrl, deviceIdHmacSecret,
+                          telemetrySecret, decoyRuntime, captchaRuntime, request, response);
         }
         catch (const std::exception& exception)
         {
@@ -4422,6 +4539,7 @@ int RunApiServer(const std::string& host, int port,
     std::cout << "Klyro C++ API listening on " << host << ':' << port << std::endl;
     const bool listening = server.listen(host.c_str(), port);
     realtimeHub.Stop();
+    gameLogicStop.store(true);
     edgeWorkerStop.store(true);
     trustWorkerStop.store(true);
     responseWorkerStop.store(true);
@@ -4435,6 +4553,8 @@ int RunApiServer(const std::string& host, int port,
         responseWorker.join();
     if (updateWorker.joinable())
         updateWorker.join();
+    if (gameLogicWorker.joinable())
+        gameLogicWorker.join();
     if (reloadWorker.joinable())
         reloadWorker.join();
     if (!listening)

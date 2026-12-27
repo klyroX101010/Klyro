@@ -2,5 +2,13 @@
 .github
 build
 client
+!client/src
+client/src/*
+!client/src/Studio
+client/src/Studio/*
+!client/src/Studio/KlyroScript.h
+!client/src/Studio/KlyroScript.cpp
+!client/src/Studio/StudioProject.h
+!client/src/Studio/StudioProject.cpp
 installer
 server/tests

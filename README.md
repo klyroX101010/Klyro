@@ -7,7 +7,7 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - User registration and secure token-based login
 - User profiles, admin roles, and per-area permissions
 - Game creation, discovery, visits, and server assignment
-- Shared server-backed game rooms with live multiplayer avatar presence, push room updates over Server-Sent Events, and proximity chat
+- Shared server-backed game rooms with live multiplayer avatar presence, push room updates over Server-Sent Events, proximity chat, and server-side KlyroScript game logic that runs startup scripts, `after` timers, and `onTouch` callbacks and broadcasts the shared scene
 - Asset moderation, inventory, purchasing, and balances
 - Friend requests and friendships
 - Groups and membership
@@ -291,9 +291,12 @@ The C++ server preserves the existing API contracts, including the shared
 `GET /api/v1/games/:id/events` is a Server-Sent Events stream for an active room
 member. It sends the current player list and nearby proximity messages, then
 sends a new `state` event when players join, move, leave, or send a nearby
-message. Streams send a heartbeat every 10 seconds and close after two minutes;
-the client reconnects as needed. The desktop client sends positions about ten
-times per second and reads room updates from this stream instead of polling.
+message. For a Studio game, `join` returns the server-run `scene`, its
+`sceneRevision`, and the `spawn` point. A `state` event includes `scene` when its
+revision changed and `logs` for new server-side script output. Streams send a
+heartbeat every 10 seconds and close after two minutes; the client reconnects as
+needed. The desktop client sends positions about ten times per second and reads
+room updates from this stream instead of polling.
 Admin routes check a permission instead of the role name alone. The seeded
 `admin` role has every permission, `moderator` reads admin pages and manages
 moderation, and `user` and `shop` have none. `GET /api/v1/admin/roles` lists the
@@ -355,15 +358,19 @@ the selected object. Explorer scrolls through the scene objects. Project files a
 server-hosted Studio game; **LOAD CLOUD** reloads its saved scene. Use **CREATE
 > MY GAMES > EDIT** to open an owned published Studio project.
 
-**PLAY TEST** runs a local preview until the project is published. For a
-published project, it saves the current scene and starts a shared multiplayer
-room. All players load the same saved scene and run its deterministic startup
-script locally; the room service pushes player positions and proximity chat to
-players as they change, not scene edits or authoritative physics.
+**PLAY TEST** runs a local preview with a local script runtime. For a published
+project, **PLAY** creates a shared room on the server. The server validates the
+script when the project is saved, runs the startup script, runs `after` timers,
+and checks `onTouch` callbacks against player positions. The server owns the
+room scene and sends it to each player when they join and again whenever the
+scene changes. Players still simulate their own movement and collision, so
+movement and physics are not authoritative. Local **PLAY TEST** changes do not
+affect the published room.
 
 KlyroScript has a deliberately small, non-Turing-complete command set. Scripts
-run locally with statement, part-count, output, and input-size limits; they have
-no filesystem, network, or operating-system access:
+run locally during previews and on the server for shared rooms. They have
+statement, part-count, output, and input-size limits, and they have no
+filesystem, network, or operating-system access:
 
 ```text
 print("Welcome")
@@ -395,10 +402,11 @@ onTouch("Platform", "welcome")
 Lines beginning with `--` are comments. Script execution is transactional:
 errors leave the project unchanged. Recursion, variable count, and expanded
 statement count are bounded. `after(seconds, "function")` schedules a bounded
-one-shot callback, and `onTouch("object", "function")` calls a function when the
-player first touches that object during a local play test. Event callbacks can
-change the local preview scene and print to chat; they do not synchronize
-runtime edits to other players.
+one-shot callback, and `onTouch("object", "function")` calls a function when a
+player first touches that object. In a shared room, timers and touch callbacks
+run on the server, change the shared scene for all players, and send `print`
+output to room chat. In a local play test, callbacks change only the local
+preview scene and print to local chat.
 
 The client **Settings** page stores camera sensitivity, field of view,
 shift-lock preference, and movement/jump/sprint key bindings in the user's
