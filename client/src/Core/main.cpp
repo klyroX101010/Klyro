@@ -38,6 +38,7 @@
 #include "Rendering/Sky.h"
 #include "Rendering/Hud.h"
 #include "UI/UiKit.h"
+#include "UI/Marketplace.h"
 #include "Scene/Player.h"
 #include "Scene/Character.h"
 #include "Scene/Raycast.h"
@@ -577,6 +578,7 @@ static int RunApp()
     std::string studioScriptOutput;
     long long selectedMessageFriend = 0;
     bool marketplaceSelected = false;
+    market::State marketState;
     std::string pageStatus;
     bool pageStatusIsError = false;
     bool reportOpen = false;
@@ -2334,6 +2336,7 @@ static int RunApp()
                 case 0: field = &messageInput; break;
                 case 1: field = &friendSearch; break;
                 case 9: field = &discoverSearch; break;
+                case 10: field = &marketState.search; break;
                 case 2: field = &groupNameInput; break;
                 case 3: field = &groupDescriptionInput; break;
                 case 4: field = &gameNameInput; break;
@@ -2357,7 +2360,7 @@ static int RunApp()
                                              pageTextField == 6 ? 80 :
                                              pageTextField == 7 ? 16384 :
                                              pageTextField == 8 ? 400 :
-                                             pageTextField == 9 ? 64 : 0;
+                                             pageTextField == 9 || pageTextField == 10 ? 64 : 0;
                     if (field->size() > maxLength)
                         field->resize(maxLength);
                 }
@@ -2388,6 +2391,7 @@ static int RunApp()
                 case 0: field = &messageInput; break;
                 case 1: field = &friendSearch; break;
                 case 9: field = &discoverSearch; break;
+                case 10: field = &marketState.search; break;
                 case 2: field = &groupNameInput; break;
                 case 3: field = &groupDescriptionInput; break;
                 case 4: field = &gameNameInput; break;
@@ -3346,19 +3350,18 @@ static int RunApp()
                 }
                 if (marketplaceSelected)
                 {
-                    const float buyX = cardStartX + contentWidth - 164.0f;
-                    for (size_t i = 0; i < pageAssets.size() && i < 7; ++i)
+                    bool searchClicked = false;
+                    const int picked = market::Click(mousePosition,
+                        market::Measure(cardStartX, contentWidth,
+                            132.0f + std::max(230.0f, static_cast<float>(screenHeight) - 206.0f)),
+                        pageAssets, marketState, searchClicked);
+                    pageTextField = searchClicked ? 10 : -1;
+                    if (picked >= 0)
                     {
-                        const float rowY = 206.0f + static_cast<float>(i) * 52.0f;
-                        if (mousePosition.x >= buyX &&
-                            mousePosition.x <= buyX + 144.0f &&
-                            mousePosition.y >= rowY && mousePosition.y <= rowY + 36.0f)
+                        const size_t i = static_cast<size_t>(picked);
+                        do
                         {
-                            bool owned = false;
-                            for (const auto& item : pageInventory)
-                                owned = owned || item.value("id", 0LL) ==
-                                                 pageAssets[i].value("id", 0LL);
-                            if (owned)
+                            if (market::Owned(pageAssets[i], pageInventory))
                             {
                                 pageStatus = "You already own this item";
                                 pageStatusIsError = false;
@@ -3389,8 +3392,7 @@ static int RunApp()
                                 pageStatus = result.message;
                                 pageStatusIsError = true;
                             }
-                            break;
-                        }
+                        } while (false);
                     }
                 }
             }
@@ -5951,46 +5953,9 @@ static int RunApp()
                                      161.0f, 13.0f, ui::text);
                         if (marketplaceSelected)
                         {
-                            hud.DrawText("Item", cardStartX + 24.0f, 196.0f, 11.0f, ui::muted);
-                            hud.DrawText("Price (coins)", cardStartX + contentWidth - 232.0f,
-                                         196.0f, 11.0f, ui::muted);
-                            for (size_t i = 0; i < pageAssets.size() && i < 7; ++i)
-                            {
-                                const auto& asset = pageAssets[i];
-                                const float rowY = 206.0f + static_cast<float>(i) * 52.0f;
-                                hud.Rect(cardStartX + 16.0f, rowY, contentWidth - 32.0f,
-                                         42.0f, glm::vec3(0.084f, 0.102f, 0.135f),
-                                         1.0f, 10.0f);
-                                std::string name = asset.value("name", "Item");
-                                if (name.size() > 38) name.resize(38);
-                                ui::Monogram(hud, cardStartX + 24.0f, rowY + 6.0f, 30.0f,
-                                             glm::vec3(0.22f, 0.34f, 0.56f), name,
-                                             glm::vec3(1.0f), 8.0f);
-                                hud.DrawText(name, cardStartX + 64.0f, rowY + 14.0f,
-                                             13.5f, ui::text);
-                                const long long price =
-                                    std::max(0LL, asset.value("price", 0LL));
-                                hud.DrawText(std::to_string(price),
-                                             cardStartX + contentWidth - 232.0f, rowY + 14.0f,
-                                             13.5f, ui::textSoft);
-                                bool owned = false;
-                                for (const auto& item : pageInventory)
-                                    owned = owned || item.value("id", 0LL) == asset.value("id", 0LL);
-                                const std::string buyLabel = owned
-                                    ? std::string("Owned")
-                                    : (price > 0
-                                           ? "Buy - " + std::to_string(price) + " coins"
-                                           : std::string("Get"));
-                                ui::Button(hud, mousePosition,
-                                           cardStartX + contentWidth - 164.0f,
-                                           rowY, 144.0f, 36.0f,
-                                           buyLabel,
-                                           owned ? ui::Tone::Normal : ui::Tone::Primary,
-                                           owned, 12.5f, 8.0f);
-                            }
-                            if (pageAssets.empty())
-                                hud.DrawText("No items are available right now.",
-                                             cardStartX + 24.0f, 222.0f, 13.0f, ui::muted);
+                            market::Draw(hud, mousePosition,
+                                market::Measure(cardStartX, contentWidth, 132.0f + pageCardHeight),
+                                pageAssets, pageInventory, marketState, pageTextField == 10);
                         }
                         else
                         {
