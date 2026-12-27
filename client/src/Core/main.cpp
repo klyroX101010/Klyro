@@ -579,6 +579,8 @@ static int RunApp()
     long long selectedMessageFriend = 0;
     bool marketplaceSelected = false;
     market::State marketState;
+    Character previewCharacter;   // 3D model on the Avatar page
+    float previewYaw = 3.14159f;  // the model's front is -Z, so turn it to the camera
     std::string pageStatus;
     bool pageStatusIsError = false;
     bool reportOpen = false;
@@ -5854,50 +5856,13 @@ static int RunApp()
                     }
                     else if (activePage == 4)
                     {
-                        const float avatarX = cardStartX + 64.0f;
-                        const float avatarY = 190.0f;
                         const std::string colorName = api.CurrentUser().avatarColor;
-                        glm::vec3 shirtColor(0.28f, 0.48f, 0.90f);
-                        if (colorName == "purple") shirtColor = glm::vec3(0.60f, 0.34f, 0.83f);
-                        else if (colorName == "green") shirtColor = glm::vec3(0.26f, 0.68f, 0.42f);
-                        else if (colorName == "red") shirtColor = glm::vec3(0.84f, 0.30f, 0.30f);
-
-                        const float previewX = cardStartX + 34.0f;
-                        const float previewY = 176.0f;
-                        const float previewW = 280.0f;
-                        const float previewH = 256.0f;
-                        ui::Card(hud, previewX, previewY, previewW, previewH, ui::field,
-                                 14.0f, ui::borderSoft);
-                        hud.Rect(previewX + 14.0f, previewY + 12.0f, 92.0f, 20.0f,
-                                 ui::surfaceRaised, 1.0f, 10.0f);
-                        hud.DrawText("Avatar preview", previewX + 24.0f, previewY + 17.0f,
-                                     10.0f, ui::textSoft);
-
-                        // Soft halo and floor shadow behind the character.
-                        hud.Rect(avatarX + 62.0f, avatarY - 2.0f, 90.0f, 90.0f,
-                                 ui::accent, 0.14f, 45.0f);
-                        hud.Rect(avatarX + 58.0f, avatarY + 214.0f, 98.0f, 16.0f,
-                                 glm::vec3(0.0f), 0.28f, 8.0f);
-
-                        hud.Rect(avatarX + 78.0f, avatarY, 58.0f, 58.0f,
-                                 glm::vec3(0.90f, 0.72f, 0.58f), 1.0f, 18.0f);
-                        hud.Rect(avatarX + 58.0f, avatarY + 62.0f, 98.0f, 102.0f,
-                                 shirtColor, 1.0f, 14.0f);
-                        const glm::vec3 skinColor(0.94f, 0.70f, 0.50f);
-                        hud.Rect(avatarX + 35.0f, avatarY + 68.0f, 23.0f, 86.0f,
-                                 skinColor, 1.0f, 10.0f);
-                        hud.Rect(avatarX + 156.0f, avatarY + 68.0f, 23.0f, 86.0f,
-                                 skinColor, 1.0f, 10.0f);
-                        hud.Rect(avatarX + 92.0f, avatarY + 20.0f, 6.0f, 8.0f,
-                                 glm::vec3(0.08f, 0.10f, 0.15f), 1.0f, 3.0f);
-                        hud.Rect(avatarX + 116.0f, avatarY + 20.0f, 6.0f, 8.0f,
-                                 glm::vec3(0.08f, 0.10f, 0.15f), 1.0f, 3.0f);
-                        hud.Rect(avatarX + 101.0f, avatarY + 39.0f, 14.0f, 4.0f,
-                                 glm::vec3(0.08f, 0.10f, 0.15f), 1.0f, 2.0f);
-                        hud.Rect(avatarX + 63.0f, avatarY + 164.0f, 38.0f, 66.0f,
-                                 glm::vec3(0.20f, 0.25f, 0.36f), 1.0f, 8.0f);
-                        hud.Rect(avatarX + 113.0f, avatarY + 164.0f, 38.0f, 66.0f,
-                                 glm::vec3(0.20f, 0.25f, 0.36f), 1.0f, 8.0f);
+                        const float previewW = contentWidth * 0.52f - 20.0f;
+                        const float previewH = pageCardHeight - 32.0f;
+                        ui::Card(hud, cardStartX + 20.0f, 148.0f, previewW, previewH,
+                                 ui::field, 14.0f, ui::borderSoft);
+                        hud.DrawText("Drag to rotate", cardStartX + 36.0f,
+                                     148.0f + previewH - 24.0f, 11.0f, ui::muted);
 
                         const float paletteX = cardStartX + contentWidth * 0.56f;
                         hud.DrawText("Choose your color", paletteX, 194.0f, 18.0f, ui::text);
@@ -6596,6 +6561,47 @@ static int RunApp()
 #endif
 
         hud.End();
+
+        // 3D avatar preview, drawn over its HUD panel.
+        if (homeScreen && activePage == 4 && !reportOpen)
+        {
+            const float panelX = cardStartX + 20.0f;
+            const float panelW = contentWidth * 0.52f - 20.0f;
+            const float panelH = std::max(230.0f, static_cast<float>(screenHeight) - 206.0f) - 32.0f;
+            const float viewH = panelH - 40.0f;
+            if (mouseDown && ui::Hot(mousePosition, panelX, 148.0f, panelW, panelH))
+                previewYaw += mouseDelta.x * 0.01f;
+
+            previewCharacter.SetShirtColor(AvatarColor(api.CurrentUser().avatarColor));
+            previewCharacter.SetFacingYaw(previewYaw);
+            previewCharacter.Update(glm::vec3(0.0f), deltaTime, true);
+
+            const glm::vec3 eye(0.0f, 1.3f, 4.6f);
+            glViewport(static_cast<int>(panelX),
+                       static_cast<int>(screenHeight - (148.0f + chromeHeight + viewH)),
+                       static_cast<int>(panelW), static_cast<int>(viewH));
+            glEnable(GL_DEPTH_TEST);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            shader.Bind();
+            shader.SetMat4("view", glm::lookAt(eye, glm::vec3(0.0f, 1.0f, 0.0f),
+                                               glm::vec3(0.0f, 1.0f, 0.0f)));
+            shader.SetMat4("projection", glm::perspective(glm::radians(35.0f),
+                                                          panelW / viewH, 0.1f, 50.0f));
+            shader.SetVec3("viewPos", eye);
+            shader.SetVec3("lightDir", glm::normalize(glm::vec3(0.4f, 0.8f, 0.6f)));
+            shader.SetVec3("sunColor", glm::vec3(1.0f, 0.96f, 0.9f));
+            shader.SetVec3("skyColor", glm::vec3(0.45f, 0.5f, 0.6f));
+            shader.SetVec3("groundColor", glm::vec3(0.25f, 0.22f, 0.2f));
+            shader.SetFloat("fogDensity", 0.0f);
+            shader.SetFloat("fill", 0.15f);
+            glm::mat4 noShadow(0.0f);
+            noShadow[3] = glm::vec4(0.0f, 0.0f, 2.0f, 1.0f);
+            shader.SetMat4("lightSpaceMatrix", noShadow);
+            shader.SetInt("shadowMap", 3);
+            sunShadow.BindTexture(3);
+            previewCharacter.Draw(shader, *cube, glm::vec3(0.0f));
+            glViewport(0, 0, screenWidth, screenHeight);
+        }
 
 #ifdef _WIN32
         for (klyro::DebugCommand& command : debugServer.TakeCommands())
