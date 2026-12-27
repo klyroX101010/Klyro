@@ -1,0 +1,198 @@
+import hashlib, http.client, json, os, socket, sqlite3, subprocess, sys, tempfile, time, urllib.error, urllib.request
+
+binary, migrations, web_directory = sys.argv[1:4]
+
+def request(base, path, method="GET", body=None, token=None):
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        return error.code, json.loads(error.read())
+
+def open_stream(port, path, token):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
+    connection.putrequest("GET", path)
+    connection.putheader("Authorization", "Bearer " + token)
+    connection.putheader("Accept", "text/event-stream")
+    connection.endheaders()
+    return connection, connection.getresponse()
+
+def read_state(response, predicate=None):
+    event, data = "", []
+    while True:
+        raw = response.readline()
+        assert raw, "stream closed"
+        line = raw.decode().rstrip("\r\n")
+        if line == "":
+            if event == "state" and data:
+                state = json.loads("\n".join(data))
+                event, data = "", []
+                if predicate is None or predicate(state):
+                    return state
+            else:
+                event, data = "", []
+            continue
+        if line.startswith("event:"):
+            event = line[6:].strip()
+        elif line.startswith("data:"):
+            data.append(line[5:].lstrip())
+
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+base = f"http://127.0.0.1:{port}"
+
+with tempfile.TemporaryDirectory(prefix="klyro-logic-test-") as data_dir:
+    environment = os.environ.copy()
+    environment.pop("KLYRO_PORT", None)
+    environment["PORT"] = str(port)
+    environment["KLYRO_TRUST_FETCH"] = "0"
+    environment["KLYRO_SELF_UPDATE"] = "0"
+    db_path = os.path.join(data_dir, "test.sqlite")
+    process = subprocess.Popen([
+        binary, "--host", "127.0.0.1", "--database", db_path,
+        "--migrations", migrations,
+        "--asset-directory", os.path.join(data_dir, "assets"),
+        "--web-directory", web_directory,
+        "--public-base-url", "https://klyro.test",
+    ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=environment)
+    try:
+        for _ in range(100):
+            if process.poll() is not None:
+                raise RuntimeError(process.stderr.read().decode())
+            try:
+                if request(base, "/health")[0] == 200:
+                    break
+            except Exception:
+                time.sleep(0.05)
+        else:
+            raise RuntimeError("server not healthy")
+
+        tokens = ["a" * 64, "b" * 64]
+        connection = sqlite3.connect(db_path)
+        now = "2026-12-27T00:00:00.000Z"
+        for index, (name, token) in enumerate(zip(("logic_owner", "logic_guest"), tokens)):
+            connection.execute(
+                "INSERT INTO users(username, display_name, password_salt, password_hash, role, created_at) "
+                "VALUES(?, ?, 'salt', 'hash', ?, ?)",
+                (name, name, "admin" if index == 0 else "user", now),
+            )
+            uid = connection.execute("SELECT id FROM users WHERE username = ?", (name,)).fetchone()[0]
+            connection.execute(
+                "INSERT INTO sessions(token_hash, user_id, expires_at, created_at) VALUES(?, ?, ?, ?)",
+                (hashlib.sha256(token.encode()).hexdigest(), uid, "2099-01-01T00:00:00.000Z", now),
+            )
+        connection.commit()
+        connection.close()
+
+        owner, guest = tokens
+        status, game = request(base, "/api/v1/games", "POST",
+                               {"name": "Logic Test", "genre": "Studio", "maxPlayers": 4}, owner)
+        assert status == 201, (status, game)
+        game_id = game["id"]
+
+        script = "\n".join([
+            'after(1, "moveDoor")',
+            'onTouch("Door", "openDoor")',
+            'function("moveDoor")',
+            'move("Door", 3, 3, 0)',
+            'print("door moved")',
+            'end()',
+            'function("openDoor")',
+            'color("Door", 1, 0, 0)',
+            'move("Door", 3, 1, 6)',
+            'print("opened")',
+            'end()',
+            'print("welcome")',
+        ])
+        def project(text):
+            return {
+                "version": 1, "name": "Logic Test", "description": "", "script": text,
+                "parts": [
+                    {"name": "Spawn", "position": [0, 0, 0], "size": [4, 1, 4],
+                     "rotation": [0, 0, 0], "color": [0.2, 0.7, 0.3], "kind": "Spawn", "damage": 0},
+                    {"name": "Door", "position": [3, 1, 0], "size": [2, 2, 2],
+                     "rotation": [0, 0, 0], "color": [0.2, 0.5, 0.9], "kind": "Part", "damage": 0},
+                ],
+            }
+
+        status, saved = request(base, f"/api/v1/games/{game_id}/project", "PUT", {"project": project(script)}, owner)
+        assert status == 200, (status, saved)
+
+        status, bad = request(base, f"/api/v1/games/{game_id}/project", "PUT",
+                              {"project": project('nonsense("x")')}, owner)
+        assert status == 400 and "KlyroScript" in bad.get("error", ""), (status, bad)
+
+        status, joined = request(base, f"/api/v1/games/{game_id}/join", "POST", {}, owner)
+        assert status == 200, (status, joined)
+        assert joined["spawn"] == [0, 0.5, 0], joined
+        assert joined["sceneRevision"] == 2, joined
+        door = next(p for p in joined["scene"]["parts"] if p["name"] == "Door")
+        assert door["position"] == [3, 1, 0], door
+        player = next(p for p in joined["players"] if p["x"] == 0 and p["y"] == 0.5), joined
+        assert player, joined["players"]
+
+        conn, stream = open_stream(port, f"/api/v1/games/{game_id}/events", owner)
+        assert stream.status == 200, stream.status
+        state = read_state(stream)
+        assert state["sceneRevision"] == 2, state
+        assert [log["text"] for log in state.get("logs", [])] == ["welcome"], state
+        door = next(p for p in state["scene"]["parts"] if p["name"] == "Door")
+        assert door["position"] == [3, 1, 0], door
+
+        state = read_state(stream, lambda item: "logs" in item and
+                           any(log["text"] == "door moved" for log in item["logs"]))
+        assert state["sceneRevision"] == 3, state
+        door = next(p for p in state["scene"]["parts"] if p["name"] == "Door")
+        assert door["position"] == [3, 3, 0], door
+
+        status, joined2 = request(base, f"/api/v1/games/{game_id}/join", "POST", {}, guest)
+        assert status == 200 and joined2["sceneRevision"] == 3, (status, joined2)
+        assert next(p for p in joined2["scene"]["parts"] if p["name"] == "Door")["position"] == [3, 3, 0]
+        state = read_state(stream, lambda item: len(item["players"]) == 2)
+        assert state["sceneRevision"] == 3, state
+
+        status, _ = request(base, f"/api/v1/games/{game_id}/sync", "POST",
+                            {"x": 3, "y": 2, "z": 0, "yaw": 0}, guest)
+        assert status == 200, status
+        state = read_state(stream, lambda item: "logs" in item and
+                           any(log["text"] == "opened" for log in item["logs"]))
+        assert state["sceneRevision"] == 4, state
+        door = next(p for p in state["scene"]["parts"] if p["name"] == "Door")
+        assert door["position"] == [3, 1, 6] and door["color"] == [1, 0, 0], door
+
+        new_script = 'move("Door", 7, 1, 0)\nprint("reset")\n'
+        status, _ = request(base, f"/api/v1/games/{game_id}/project", "PUT",
+                            {"project": project(new_script)}, owner)
+        assert status == 200, status
+        state = read_state(stream, lambda item: "logs" in item and
+                           any(log["text"] == "reset" for log in item["logs"]))
+        assert state["sceneRevision"] == 5, state
+        assert next(p for p in state["scene"]["parts"] if p["name"] == "Door")["position"] == [7, 1, 0]
+
+        request(base, f"/api/v1/games/{game_id}/leave", "POST", {}, owner)
+        request(base, f"/api/v1/games/{game_id}/leave", "POST", {}, guest)
+        conn.close()
+        time.sleep(0.2)
+        status, joined3 = request(base, f"/api/v1/games/{game_id}/join", "POST", {}, owner)
+        assert status == 200, (status, joined3)
+        assert joined3["sceneRevision"] == 6, joined3
+        assert next(p for p in joined3["scene"]["parts"] if p["name"] == "Door")["position"] == [7, 1, 0]
+
+        status, joined4 = request(base, f"/api/v1/games/{game_id}/join", "POST", {}, guest)
+        assert status == 200 and joined4["sceneRevision"] == 6, (status, joined4)
+        request(base, f"/api/v1/games/{game_id}/leave", "POST", {}, owner)
+        request(base, f"/api/v1/games/{game_id}/leave", "POST", {}, guest)
+        print("GAME_LOGIC_TEST_OK")
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)

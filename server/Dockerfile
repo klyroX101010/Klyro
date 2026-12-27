@@ -3,13 +3,17 @@ FROM debian:trixie-slim AS build
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential cmake pkg-config libcpp-httplib-dev libssl-dev \
-        libsqlite3-dev nlohmann-json3-dev \
+        libsqlite3-dev nlohmann-json3-dev libglm-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
 COPY server/CMakeLists.txt /src/CMakeLists.txt
 COPY server/src/ /src/src/
 COPY server/migrations/ /src/migrations/
+COPY client/src/Studio/KlyroScript.h /client/src/Studio/KlyroScript.h
+COPY client/src/Studio/KlyroScript.cpp /client/src/Studio/KlyroScript.cpp
+COPY client/src/Studio/StudioProject.h /client/src/Studio/StudioProject.h
+COPY client/src/Studio/StudioProject.cpp /client/src/Studio/StudioProject.cpp
 RUN cmake -S /src -B /build -DCMAKE_BUILD_TYPE=Release \
     && cmake --build /build --parallel
 

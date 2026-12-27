@@ -11,10 +11,12 @@ find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(HTTPLIB REQUIRED IMPORTED_TARGET cpp-httplib)
+find_path(GLM_INCLUDE_DIR NAMES glm/glm.hpp REQUIRED)
 
 add_executable(klyro-backend
     src/main.cpp
     src/ApiServer.cpp
+    src/GameLogic.cpp
     src/AgentIdentity.cpp
     src/AiDetections.cpp
     src/Captcha.cpp
@@ -28,8 +30,14 @@ add_executable(klyro-backend
     src/ResponseActions.cpp
     src/Roles.cpp
     src/SelfUpdate.cpp
+    ../client/src/Studio/KlyroScript.cpp
+    ../client/src/Studio/StudioProject.cpp
 )
 target_include_directories(klyro-backend PRIVATE src)
+target_include_directories(klyro-backend SYSTEM PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../client/src/Studio"
+    "${GLM_INCLUDE_DIR}"
+)
 target_link_libraries(klyro-backend
     PRIVATE
     nlohmann_json::nlohmann_json
@@ -56,6 +64,13 @@ if(BUILD_TESTING)
         add_test(NAME backend-multiplayer-smoke
             COMMAND Python3::Interpreter
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/multiplayer_smoke.py"
+                "$<TARGET_FILE:klyro-backend>"
+                "${CMAKE_CURRENT_SOURCE_DIR}/migrations"
+                "${CMAKE_CURRENT_SOURCE_DIR}/web"
+        )
+        add_test(NAME backend-game-logic-smoke
+            COMMAND Python3::Interpreter
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/game_logic_smoke.py"
                 "$<TARGET_FILE:klyro-backend>"
                 "${CMAKE_CURRENT_SOURCE_DIR}/migrations"
                 "${CMAKE_CURRENT_SOURCE_DIR}/web"

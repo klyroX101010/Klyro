@@ -38,7 +38,7 @@
 #include "Rendering/Sky.h"
 #include "Rendering/Hud.h"
 #include "UI/UiKit.h"
-#include "UI/Marketplace.h"
+#include "UI/MarketPlace.h"
 #include "Scene/Player.h"
 #include "Scene/Character.h"
 #include "Scene/Raycast.h"
@@ -645,7 +645,6 @@ static int RunApp()
     std::string gameLaunchError;
     std::string gameLaunchGenre;
     nlohmann::json gameLaunchResponse = nlohmann::json::object();
-    nlohmann::json gameLaunchProject = nlohmann::json::object();
     long long gameLaunchGameId = 0;
     std::thread multiplayerThread;
     std::thread multiplayerEventsThread;
@@ -654,6 +653,9 @@ static int RunApp()
     glm::vec3 multiplayerPosition{0.0f};
     float multiplayerYaw = 0.0f;
     nlohmann::json multiplayerSnapshot = nlohmann::json::array();
+    nlohmann::json multiplayerScene = nlohmann::json::object();
+    nlohmann::json scriptLogs = nlohmann::json::array();
+    std::set<long long> scriptLogIds;
     nlohmann::json proximityMessages = nlohmann::json::array();
     std::set<long long> proximityMessageIds;
     std::string multiplayerError;
@@ -690,6 +692,7 @@ static int RunApp()
         activeGameGenre.clear();
         clearGamePasses();
         remoteAvatars.clear();
+        scriptLogIds.clear();
         proximityMessageIds.clear();
         proximityMessages = nlohmann::json::array();
         activeStudioScript = false;
@@ -699,6 +702,8 @@ static int RunApp()
         {
             std::lock_guard<std::mutex> lock(multiplayerMutex);
             multiplayerSnapshot = nlohmann::json::array();
+            multiplayerScene = nlohmann::json::object();
+            scriptLogs = nlohmann::json::array();
             error = std::move(multiplayerError);
             multiplayerError.clear();
         }
@@ -725,6 +730,13 @@ static int RunApp()
                             multiplayerSnapshot = state["players"];
                         if (state.contains("messages") && state["messages"].is_array())
                             proximityMessages = state["messages"];
+                        if (state.contains("scene") && state["scene"].is_object())
+                            multiplayerScene = state["scene"];
+                        if (state.contains("logs") && state["logs"].is_array())
+                        {
+                            for (const nlohmann::json& entry : state["logs"])
+                                scriptLogs.push_back(entry);
+                        }
                     });
                 if (!multiplayerStop.load() && !result.ok)
                 {
@@ -869,9 +881,7 @@ static int RunApp()
         }
         pageStatus = "Starting game...";
         pageStatusIsError = false;
-        setGameLaunchStage(genre == "Studio"
-            ? "Loading Studio project and validating script..."
-            : "Joining game server...");
+        setGameLaunchStage("Joining game server...");
         try
         {
             gameLaunchThread = std::thread([&, gameId, genre, includeDeviceIdentifier]()
@@ -879,63 +889,29 @@ static int RunApp()
                 bool succeeded = false;
                 std::string error;
                 nlohmann::json joinResponse = nlohmann::json::object();
-                nlohmann::json projectResponse = nlohmann::json::object();
                 bool joined = false;
                 try
                 {
-                    if (genre == "Studio")
+                    setGameLaunchStage("Joining game server...");
+                    const ApiResult joinResult = api.JoinGame(gameId);
+                    joined = joinResult.ok;
+                    if (!joinResult.ok)
                     {
-                        setGameLaunchStage("Loading Studio project and validating script...");
-                        const ApiResult projectResult = api.FetchGameProject(gameId);
-                        if (!projectResult.ok)
-                        {
-                            error = projectResult.message;
-                        }
-                        else if (!projectResult.data.is_object() ||
-                                 !projectResult.data.contains("project"))
-                        {
-                            error = "The server returned invalid Studio project data";
-                        }
-                        else
-                        {
-                            StudioProject project;
-                            if (!StudioProject::FromJson(
-                                    projectResult.data["project"], project, error))
-                            {
-                                error = "The server returned an invalid Studio project: " + error;
-                            }
-                            else
-                            {
-                                project.publishedGameId = gameId;
-                                const KlyroScriptResult scriptResult =
-                                    RunKlyroScript(project);
-                                if (!scriptResult.ok)
-                                    error = "KlyroScript error: " + scriptResult.error;
-                                else
-                                    projectResponse = project.ToJson();
-                            }
-                        }
+                        error = joinResult.message;
                     }
-
-                    if (error.empty())
+                    else if (!joinResult.data.is_object() ||
+                             !joinResult.data.contains("players") ||
+                             !joinResult.data["players"].is_array())
                     {
-                        setGameLaunchStage("Joining game server...");
-                        const ApiResult joinResult = api.JoinGame(gameId);
-                        joined = joinResult.ok;
-                        if (!joinResult.ok)
-                        {
-                            error = joinResult.message;
-                        }
-                        else if (!joinResult.data.is_object() ||
-                                 !joinResult.data.contains("players") ||
-                                 !joinResult.data["players"].is_array())
-                        {
-                            error = "The server returned invalid game room data";
-                        }
-                        else
-                        {
-                            joinResponse = joinResult.data;
-                        }
+                        error = "The server returned invalid game room data";
+                    }
+                    else
+                    {
+                        joinResponse = joinResult.data;
+                        if (genre == "Studio" &&
+                            (!joinResponse.contains("scene") ||
+                             !joinResponse["scene"].is_object()))
+                            error = "The server did not return the Studio game scene";
                     }
                     if (error.empty())
                     {
@@ -960,7 +936,6 @@ static int RunApp()
                 gameLaunchSucceeded = succeeded;
                 gameLaunchError = std::move(error);
                 gameLaunchResponse = std::move(joinResponse);
-                gameLaunchProject = std::move(projectResponse);
                 gameLaunchGameId = gameId;
                 gameLaunchGenre = genre;
                 gameLaunchStage.clear();
@@ -1422,7 +1397,6 @@ static int RunApp()
         std::string launchError;
         std::string launchGenre;
         nlohmann::json launchResponse = nlohmann::json::object();
-        nlohmann::json launchProject = nlohmann::json::object();
         long long launchGameId = 0;
         if (gameLaunchPending)
         {
@@ -1457,7 +1431,6 @@ static int RunApp()
                 launchError = std::move(gameLaunchError);
                 launchGenre = std::move(gameLaunchGenre);
                 launchResponse = std::move(gameLaunchResponse);
-                launchProject = std::move(gameLaunchProject);
                 launchGameId = gameLaunchGameId;
                 gameLaunchComplete = false;
             }
@@ -1475,9 +1448,13 @@ static int RunApp()
                 if (launchGenre == "Studio")
                 {
                     StudioProject launchedProject;
-                    if (!StudioProject::FromJson(launchProject, launchedProject, sceneError))
+                    const nlohmann::json scene = launchResponse.contains("scene")
+                        ? launchResponse["scene"] : nlohmann::json::object();
+                    if (!StudioProject::FromJson(scene, launchedProject, sceneError))
                     {
                         sceneReady = false;
+                        sceneError = "The server returned an invalid Studio scene: " +
+                                     sceneError;
                     }
                     else
                     {
@@ -1505,6 +1482,8 @@ static int RunApp()
                     pageStatusIsError = false;
                     activeGameId = launchGameId;
                     activeGameGenre = launchGenre;
+                    activeStudioScript = false;
+                    activeStudioScriptRuntime = KlyroScriptRuntime{};
                     enterGame(spawn);
                     character.SetShirtColor(AvatarColor(api.CurrentUser().avatarColor));
                     {
@@ -1523,6 +1502,8 @@ static int RunApp()
                         multiplayerPosition = player.position;
                         multiplayerYaw = 0.0f;
                         multiplayerSnapshot = launchResponse["players"];
+                        multiplayerScene = nlohmann::json::object();
+                        scriptLogs = nlohmann::json::array();
                         multiplayerError.clear();
                     }
                     if (!startMultiplayer(activeGameId))
@@ -2597,11 +2578,20 @@ static int RunApp()
 
         std::string multiplayerNotice;
         nlohmann::json incomingProximityMessages = nlohmann::json::array();
+        nlohmann::json incomingScriptLogs = nlohmann::json::array();
+        nlohmann::json incomingScene = nlohmann::json::object();
         {
             std::lock_guard<std::mutex> lock(multiplayerMutex);
             multiplayerNotice = std::move(multiplayerError);
             multiplayerError.clear();
             incomingProximityMessages = proximityMessages;
+            incomingScriptLogs = scriptLogs;
+            scriptLogs = nlohmann::json::array();
+            if (!multiplayerScene.empty())
+            {
+                incomingScene = std::move(multiplayerScene);
+                multiplayerScene = nlohmann::json::object();
+            }
         }
         if (incomingProximityMessages.is_array())
         {
@@ -2634,6 +2624,51 @@ static int RunApp()
                     chatLog.erase(chatLog.begin(), chatLog.begin() +
                                    (chatLog.size() - 100));
                 chatShowTimer = 8.0f;
+            }
+        }
+        if (incomingScriptLogs.is_array())
+        {
+            for (const nlohmann::json& entry : incomingScriptLogs)
+            {
+                if (!entry.is_object() || !entry.contains("id") ||
+                    !entry["id"].is_number_integer() || !entry.contains("text") ||
+                    !entry["text"].is_string())
+                    continue;
+                const long long logId = entry["id"].get<long long>();
+                if (!scriptLogIds.insert(logId).second)
+                    continue;
+                std::string text = "[Script] " + entry["text"].get<std::string>();
+                bool firstLine = true;
+                while (!text.empty())
+                {
+                    const size_t take = std::min(text.size(), chatLineChars);
+                    chatLog.push_back((firstLine ? "" : "  ") +
+                                      text.substr(0, take));
+                    text.erase(0, take);
+                    firstLine = false;
+                }
+                if (chatLog.size() > 100)
+                    chatLog.erase(chatLog.begin(), chatLog.begin() +
+                                   (chatLog.size() - 100));
+                chatShowTimer = 8.0f;
+            }
+        }
+        if (!incomingScene.empty() && activeGameId > 0 && !activeStudioScript)
+        {
+            StudioProject serverProject;
+            std::string sceneError;
+            if (!StudioProject::FromJson(incomingScene, serverProject, sceneError))
+            {
+                chatLog.push_back("The server scene could not be loaded.");
+                if (chatLog.size() > 100)
+                    chatLog.erase(chatLog.begin());
+                chatShowTimer = 8.0f;
+            }
+            else
+            {
+                serverProject.publishedGameId = activeGameId;
+                studioProject = std::move(serverProject);
+                buildStudioWorld(studioProject);
             }
         }
         if (!multiplayerNotice.empty())
