@@ -58,10 +58,10 @@ int main(int argc, char** argv)
 {
     try
     {
-        if (argc != 4 && argc != 5)
+        if (argc < 4)
         {
             throw std::runtime_error(
-                "Usage: klyro-payload-pack <output> <client.exe> <assets> [source]");
+                "Usage: klyro-payload-pack <output> <client.exe> <assets> [destination=source ...]");
         }
 
         const fs::path outputPath = argv[1];
@@ -75,9 +75,29 @@ int main(int argc, char** argv)
         }
         files.push_back({clientExecutable, "klyro-client.exe"});
         AddDirectory(assetsDirectory, "assets", files);
-        if (argc == 5)
+        for (int index = 4; index < argc; ++index)
         {
-            AddDirectory(argv[4], "source/UltimateAntiCheat", files);
+            const std::string spec = argv[index];
+            const std::size_t separator = spec.find('=');
+            if (separator == std::string::npos || separator == 0
+                || separator + 1 >= spec.size())
+            {
+                throw std::runtime_error("Invalid extra file entry: " + spec);
+            }
+            const std::string destination = spec.substr(0, separator);
+            const fs::path source = spec.substr(separator + 1);
+            if (fs::is_directory(source))
+            {
+                AddDirectory(source, destination, files);
+            }
+            else if (fs::is_regular_file(source))
+            {
+                files.push_back({source, destination});
+            }
+            else
+            {
+                throw std::runtime_error("Payload source does not exist: " + source.string());
+            }
         }
 
         std::sort(files.begin(), files.end(),

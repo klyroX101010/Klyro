@@ -25,6 +25,10 @@
 #include <utility>
 #include <vector>
 
+#ifndef KLYRO_DEBUGGER_VERSION
+#define KLYRO_DEBUGGER_VERSION "0.0.0"
+#endif
+
 namespace
 {
 constexpr int kRefreshButton = 2001;
@@ -966,7 +970,15 @@ void ProcessIncoming()
         }
         else if (type == "local")
         {
-            AddLog(message.value("message", std::string()), message.value("tone", 0));
+            const std::string text = message.value("message", std::string());
+            const int tone = message.value("tone", 0);
+            AddLog(text, tone);
+            if (tone == 1 && !text.empty() && g_window != nullptr)
+            {
+                const std::wstring wide = Widen(text);
+                MessageBoxW(g_window, wide.c_str(), L"Klyro Debugger",
+                    MB_OK | MB_ICONWARNING);
+            }
         }
         else if (type == "error")
         {
@@ -1078,7 +1090,9 @@ void PaintSidebar(HDC deviceContext)
     FillRoundedRect(deviceContext, tile, 9, kAccentColor, kAccentColor);
     DrawWideCentered(deviceContext, tile, L"K", g_titleFont, RGB(255, 255, 255));
     DrawWide(deviceContext, 64, 17, 176, L"Klyro Debugger", g_titleFont, kTextColor);
-    DrawWide(deviceContext, 64, 40, 176, L"Local debug link", g_smallFont, kMutedColor);
+    DrawWide(deviceContext, 64, 40, 176,
+        Widen(std::string("Debug link - v") + KLYRO_DEBUGGER_VERSION),
+        g_smallFont, kMutedColor);
 
     DrawWide(deviceContext, 20, 82, 214, L"Clients", g_smallFont, kMutedColor);
     if (g_processes.empty())

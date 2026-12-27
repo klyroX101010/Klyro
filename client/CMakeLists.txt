@@ -169,10 +169,10 @@ install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/assets"
 )
 
 if(WIN32)
-    add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../installer"
-        "${CMAKE_CURRENT_BINARY_DIR}/installer")
     add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../debugger"
         "${CMAKE_CURRENT_BINARY_DIR}/debugger")
+    add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../installer"
+        "${CMAKE_CURRENT_BINARY_DIR}/installer")
     set(KLYRO_DEBUGGER_HASH_HEADER "${CMAKE_BINARY_DIR}/generated/KlyroDebuggerHash.h")
     add_custom_command(
         OUTPUT "${KLYRO_DEBUGGER_HASH_HEADER}"

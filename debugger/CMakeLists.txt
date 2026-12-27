@@ -10,6 +10,7 @@ target_compile_definitions(klyro-debugger PRIVATE
     _UNICODE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
+    "KLYRO_DEBUGGER_VERSION=\"${KLYRO_CLIENT_VERSION}\""
 )
 target_include_directories(klyro-debugger PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"

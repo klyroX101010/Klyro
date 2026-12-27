@@ -15,11 +15,12 @@ configure_file(KlyroVersion.h.in "${KLYRO_VERSION_HEADER}" @ONLY)
 set_source_files_properties("${KLYRO_SETUP_RESOURCE}" PROPERTIES
     OBJECT_DEPENDS "${KLYRO_PAYLOAD_FILE}")
 
-set(KLYRO_PAYLOAD_DEPENDS klyro-client)
-set(KLYRO_OPTIONAL_PAYLOAD_ARGUMENTS)
+set(KLYRO_PAYLOAD_DEPENDS klyro-client klyro-debugger)
+set(KLYRO_OPTIONAL_PAYLOAD_ARGUMENTS
+    "KlyroDebugger.exe=$<TARGET_FILE:klyro-debugger>")
 if(KLYRO_ULTIMATE_ANTICHEAT_ENABLED)
     list(APPEND KLYRO_OPTIONAL_PAYLOAD_ARGUMENTS
-        "$<TARGET_FILE_DIR:klyro-client>/source/UltimateAntiCheat")
+        "source/UltimateAntiCheat=$<TARGET_FILE_DIR:klyro-client>/source/UltimateAntiCheat")
 endif()
 
 add_custom_command(

@@ -115,7 +115,7 @@ cmake --build build/client --config Release
 .\build\client\klyro-client.exe
 ```
 
-The Windows CMake build also produces `build/client/Klyro-Setup.exe`, a native Klyro installer that embeds the client and its assets. It offers a selectable install location, optional shortcuts, per-user installation, and an uninstall entry without an external installer framework.
+The Windows CMake build also produces `build/client/Klyro-Setup.exe`, a native Klyro installer that embeds the client and its assets. It offers a selectable install location, optional shortcuts, per-user installation, and an uninstall entry without an external installer framework. The installer and the update package also include `KlyroDebugger.exe`, so updates keep the client and its debugger in sync. The installed debugger is in the Klyro folder and in the Start Menu.
 
 The client loads assets from `client/assets`. Create that directory and add the expected `Shaders`, `Models`, and `Textures` folders when running custom assets.
 
