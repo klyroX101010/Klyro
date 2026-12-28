@@ -616,7 +616,7 @@ ApiResult ApiClient::SyncGame(long long gameId, float x, float y, float z, float
 {
     return Request("POST", "/api/v1/games/" + std::to_string(gameId) + "/sync",
                    {{"x", x}, {"y", y}, {"z", z}, {"yaw", yaw},
-                    {"onGround", onGround}}, true, 1000, 1000);
+                    {"onGround", onGround}}, true, 1500, 2000);
 }
 
 ApiResult ApiClient::UseGamePart(long long gameId, const std::string& part)
