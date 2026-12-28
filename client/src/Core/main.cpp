@@ -667,6 +667,7 @@ static int RunApp()
     std::mutex multiplayerMutex;
     glm::vec3 multiplayerPosition{0.0f};
     float multiplayerYaw = 0.0f;
+    bool multiplayerOnGround = false;
     nlohmann::json multiplayerSnapshot = nlohmann::json::array();
     nlohmann::json multiplayerScene = nlohmann::json::object();
     nlohmann::json multiplayerPlayerState = nlohmann::json::object();
@@ -755,6 +756,7 @@ static int RunApp()
             multiplayerTeleport = nlohmann::json();
             multiplayerSpawn = nlohmann::json();
             multiplayerRound = 0;
+            multiplayerOnGround = false;
             scriptLogs = nlohmann::json::array();
             error = std::move(multiplayerError);
             multiplayerError.clear();
@@ -812,17 +814,21 @@ static int RunApp()
             multiplayerThread = std::thread([&, gameId]()
             {
                 bool connectionErrorReported = false;
+                const auto syncInterval = std::chrono::milliseconds(50);
+                auto nextSync = std::chrono::steady_clock::now();
                 while (!multiplayerStop.load())
                 {
                     glm::vec3 position;
                     float yaw = 0.0f;
+                    bool onGround = false;
                     {
                         std::lock_guard<std::mutex> lock(multiplayerMutex);
                         position = multiplayerPosition;
                         yaw = multiplayerYaw;
+                        onGround = multiplayerOnGround;
                     }
                     const ApiResult result = api.SyncGame(
-                        gameId, position.x, position.y, position.z, yaw);
+                        gameId, position.x, position.y, position.z, yaw, onGround);
                     if (!result.ok || !result.data.is_object() ||
                         !result.data.contains("players") ||
                         !result.data["players"].is_array())
@@ -837,10 +843,12 @@ static int RunApp()
                         connectionErrorReported = true;
                         for (int i = 0; i < 10 && !multiplayerStop.load(); ++i)
                             std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                        nextSync = std::chrono::steady_clock::now();
                         continue;
                     }
                     {
                         std::lock_guard<std::mutex> lock(multiplayerMutex);
+                        multiplayerSnapshot = result.data["players"];
                         if (result.data.contains("playerState") &&
                             result.data["playerState"].is_object())
                             multiplayerPlayerState = result.data["playerState"];
@@ -855,8 +863,11 @@ static int RunApp()
                             multiplayerRound = result.data["round"].get<long long>();
                     }
                     connectionErrorReported = false;
-                    for (int i = 0; i < 2 && !multiplayerStop.load(); ++i)
-                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    nextSync += syncInterval;
+                    const auto now = std::chrono::steady_clock::now();
+                    if (nextSync < now)
+                        nextSync = now;
+                    std::this_thread::sleep_until(nextSync);
                 }
 
                 const ApiResult leaveResult = api.LeaveGame(gameId);
@@ -890,6 +901,7 @@ static int RunApp()
     {
         player.position = spawnPosition;
         player.velocity = glm::vec3(0.0f);
+        player.onGround = false;
         player.camera.pitch = 0.0f;
         combatSpawnPosition = spawnPosition;
         combatState.Reset();
@@ -1749,6 +1761,7 @@ static int RunApp()
                         std::lock_guard<std::mutex> lock(multiplayerMutex);
                         multiplayerPosition = player.position;
                         multiplayerYaw = 0.0f;
+                        multiplayerOnGround = false;
                         multiplayerSnapshot = launchResponse["players"];
                         multiplayerScene = nlohmann::json::object();
                         multiplayerPlayerState = nlohmann::json::object();
@@ -2857,6 +2870,7 @@ static int RunApp()
                 std::lock_guard<std::mutex> lock(multiplayerMutex);
                 multiplayerPosition = player.position;
                 multiplayerYaw = std::atan2(-forward.x, -forward.z);
+                multiplayerOnGround = player.onGround;
             }
 
             nlohmann::json snapshot;
@@ -2906,10 +2920,17 @@ static int RunApp()
                 }
                 avatar.yaw = entry["yaw"].get<float>();
                 avatar.position += (avatar.targetPosition - avatar.position) *
-                    std::clamp(deltaTime * 12.0f, 0.0f, 1.0f);
+                    std::clamp(deltaTime * 18.0f, 0.0f, 1.0f);
                 avatar.velocity *= std::exp(-4.0f * std::max(deltaTime, 0.0f));
-                avatar.character.Update(avatar.velocity, deltaTime,
-                                        avatar.position.y <= 0.01f);
+                bool onGround = std::abs(avatar.velocity.y) < 0.75f;
+                if (entry.contains("onGround"))
+                {
+                    if (entry["onGround"].is_boolean())
+                        onGround = entry["onGround"].get<bool>();
+                    else if (entry["onGround"].is_number())
+                        onGround = entry["onGround"].get<double>() != 0.0;
+                }
+                avatar.character.Update(avatar.velocity, deltaTime, onGround);
                 avatar.character.SetFacingYaw(avatar.yaw);
                 activeRemoteIds.push_back(userId);
             }
@@ -3047,6 +3068,7 @@ static int RunApp()
                 combatState.Reset();
                 std::lock_guard<std::mutex> lock(multiplayerMutex);
                 multiplayerPosition = player.position;
+                multiplayerOnGround = false;
             }
         }
         if (!incomingPlayerState.empty())
@@ -3080,8 +3102,10 @@ static int RunApp()
                 incomingTeleport[0].get<float>(), incomingTeleport[1].get<float>(),
                 incomingTeleport[2].get<float>());
             player.velocity = glm::vec3(0.0f);
+            player.onGround = false;
             std::lock_guard<std::mutex> lock(multiplayerMutex);
             multiplayerPosition = player.position;
+            multiplayerOnGround = false;
         }
         if (!multiplayerNotice.empty())
         {
