@@ -27,6 +27,8 @@ public:
     glm::vec2 GetMousePosition() const;
     void AppendTypedText(unsigned int codepoint);
     std::string ConsumeTypedText();
+    void SetClipboard(const std::string& text);
+    std::string GetClipboard() const;
 
     int GetWidth() const;
     int GetHeight() const;

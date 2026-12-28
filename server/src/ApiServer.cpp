@@ -421,8 +421,54 @@ Json PublicGame(const Json& row)
             {"playing", row.value("playing", 0LL)},
             {"iconUrl", row.value("icon_url", "")},
             {"placeUrl", row.value("place_url", "")},
+            {"shareCode", row.value("share_code", "")},
             {"createdAt", row.value("created_at", "")},
             {"updatedAt", row.value("updated_at", "")}};
+}
+
+std::string NormalizeShareCode(const std::string& input)
+{
+    std::string code;
+    code.reserve(input.size());
+    for (unsigned char ch : input)
+    {
+        if (std::isalnum(ch))
+            code.push_back(static_cast<char>(std::toupper(ch)));
+    }
+    if (code.size() > 16)
+        code.resize(16);
+    return code;
+}
+
+bool ValidShareCode(const std::string& code)
+{
+    return code.size() >= 4 && code.size() <= 16;
+}
+
+std::string GenerateShareCode(Database& db)
+{
+    static constexpr char alphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    for (int attempt = 0; attempt < 20; ++attempt)
+    {
+        unsigned char bytes[8]{};
+        if (RAND_bytes(bytes, sizeof(bytes)) != 1)
+            throw std::runtime_error("Could not generate a game share code");
+        std::string code;
+        code.reserve(sizeof(bytes));
+        for (unsigned char byte : bytes)
+            code.push_back(alphabet[byte % (sizeof(alphabet) - 1)]);
+        if (db.One("SELECT 1 FROM games WHERE share_code = ?", code).is_null())
+            return code;
+    }
+    throw std::runtime_error("Could not generate a unique game share code");
+}
+
+std::string GameShareLink(const std::string& publicBaseUrl, const std::string& code)
+{
+    std::string base = publicBaseUrl;
+    while (!base.empty() && base.back() == '/')
+        base.pop_back();
+    return base + "/game/" + code;
 }
 
 bool ValidVector(const Json& value, double minimum, double maximum)
@@ -1008,7 +1054,9 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
                            {"time", Now()}});
         return;
     }
-    if (method == "GET" && path == "/")
+    if (method == "GET" &&
+        (path == "/" || (path.rfind("/game/", 0) == 0 && path.size() > 6 &&
+                        path.find('/', 6) == std::string::npos)))
     {
         SendHtmlPage(web.Get("index.html"), response);
         return;
@@ -1114,6 +1162,8 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
                               {"rotateSecret", "/api/v1/admin/captcha/rotate-secret"}}},
             {"users", "/api/v1/users"},
             {"games", "/api/v1/games"},
+            {"gameShare", {{"code", "/api/v1/games/code/:code"},
+                          {"page", "/game/:code"}}},
             {"gameRooms", {{"join", "/api/v1/games/:id/join"},
                            {"sync", "/api/v1/games/:id/sync"},
                            {"use", "/api/v1/games/:id/use"},
@@ -1488,7 +1538,7 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
         const auto auth = Authenticate(db, request);
         Json games = Json::array();
         for (const Json& row : db.Rows(
-                 "SELECT id, owner_id, name, description, genre, is_private, max_players, visits, "
+                 "SELECT id, owner_id, name, description, genre, is_private, max_players, visits, share_code, "
                  "(SELECT COUNT(*) FROM game_players gp WHERE gp.game_id = games.id AND "
                  "gp.last_seen_at >= ?) AS playing, "
                  "(SELECT COALESCE(AVG(rating), 0) FROM game_ratings WHERE game_id = games.id) AS average_rating, "
@@ -1510,6 +1560,7 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             game["creatorName"] = row.value("creator_name", "");
             game["isFeatured"] = row.value("is_featured", 0) != 0;
             game["weeklyVisits"] = row.value("weekly_visits", 0LL);
+            game["shareLink"] = GameShareLink(publicBaseUrl, game.value("shareCode", ""));
             games.push_back(std::move(game));
         }
         Success(response, {{"games", games}});
@@ -1553,17 +1604,59 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
         const std::string genre = body.value("genre", "All");
         const bool isPrivate = body.value("isPrivate", false);
         const int maxPlayers = maxPlayersValue.get<int>();
+        const std::string shareCode = GenerateShareCode(db);
         db.Execute("INSERT INTO games(owner_id, name, description, genre, is_private, max_players, "
-                   "icon_url, place_url, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   "icon_url, place_url, share_code, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                    auth.id, body["name"].get<std::string>(), description, genre, isPrivate,
-                   maxPlayers, iconUrl.get<std::string>(), placeUrl.get<std::string>(), now, now);
+                   maxPlayers, iconUrl.get<std::string>(), placeUrl.get<std::string>(), shareCode, now, now);
         const auto id = db.LastInsertId();
         EnsureDefaultGamePasses(db, id);
         Success(response, {{"id", id}, {"ownerId", auth.id}, {"name", body["name"]},
                            {"description", description}, {"genre", genre},
                            {"isPrivate", isPrivate}, {"maxPlayers", maxPlayers},
                            {"visits", 0}, {"playing", 0}, {"iconUrl", iconUrl},
-                           {"placeUrl", placeUrl}, {"createdAt", now}, {"updatedAt", now}}, 201);
+                           {"placeUrl", placeUrl}, {"shareCode", shareCode},
+                           {"shareLink", GameShareLink(publicBaseUrl, shareCode)},
+                           {"createdAt", now}, {"updatedAt", now}}, 201);
+        return;
+    }
+
+    if (method == "GET" && path.rfind("/api/v1/games/code/", 0) == 0)
+    {
+        if (!RateLimit(db, "game_code:" + ClientAddress(request), 120, 60))
+        {
+            Error(response, 429, "Too many game code lookups");
+            return;
+        }
+        const std::string rawCode = path.substr(std::string("/api/v1/games/code/").size());
+        const std::string code = NormalizeShareCode(rawCode);
+        if (rawCode.find('/') != std::string::npos || !ValidShareCode(code))
+        {
+            Error(response, 404, "Game code not found");
+            return;
+        }
+        const Json row = db.One(
+            "SELECT g.id, g.owner_id, g.name, g.description, g.genre, g.is_private, g.max_players, "
+            "g.visits, g.icon_url, g.place_url, g.created_at, g.updated_at, g.share_code, "
+            "u.display_name AS creator_name, "
+            "(SELECT COUNT(*) FROM game_players gp WHERE gp.game_id = g.id AND "
+            "gp.last_seen_at >= ?) AS playing, "
+            "(SELECT COALESCE(AVG(rating), 0) FROM game_ratings WHERE game_id = g.id) AS average_rating, "
+            "(SELECT COUNT(*) FROM game_ratings WHERE game_id = g.id) AS rating_count "
+            "FROM games g JOIN users u ON u.id = g.owner_id WHERE g.share_code = ?",
+            ActiveSince(), code);
+        if (row.is_null())
+        {
+            Error(response, 404, "Game code not found");
+            return;
+        }
+        Json game = PublicGame(row);
+        game["shareCode"] = row.value("share_code", code);
+        game["shareLink"] = GameShareLink(publicBaseUrl, game["shareCode"].get<std::string>());
+        game["creatorName"] = row.value("creator_name", "");
+        game["averageRating"] = row.value("average_rating", 0.0);
+        game["ratingCount"] = row.value("rating_count", 0LL);
+        Success(response, {{"game", game}});
         return;
     }
 
@@ -1841,7 +1934,7 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             return;
         const Json row = db.One(
             "SELECT id, owner_id, name, description, genre, is_private, max_players, visits, "
-            "playing, icon_url, place_url, created_at, updated_at FROM games WHERE id = ?", *id);
+            "playing, icon_url, place_url, share_code, created_at, updated_at FROM games WHERE id = ?", *id);
         if (row.is_null() ||
             (row.value("is_private", 0) != 0 && row.value("owner_id", 0LL) != auth.id &&
              auth.role != "admin"))
@@ -1884,7 +1977,9 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             Success(response, {{"message", "Game updated"}, {"updatedAt", updatedAt}});
             return;
         }
-        Success(response, PublicGame(row));
+        Json game = PublicGame(row);
+        game["shareLink"] = GameShareLink(publicBaseUrl, game.value("shareCode", ""));
+        Success(response, game);
         return;
     }
 
@@ -1950,9 +2045,21 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             Error(response, 403, "Game access is restricted");
             return;
         }
-        const Json game = db.One("SELECT owner_id, is_private, max_players FROM games WHERE id = ?", *id);
-        if (game.is_null() ||
-            (game.value("is_private", 0) != 0 && game.value("owner_id", 0LL) != auth.id))
+        const Json game = db.One(
+            "SELECT owner_id, is_private, max_players, share_code FROM games WHERE id = ?", *id);
+        if (game.is_null())
+        {
+            Error(response, 404, "Game not found");
+            return;
+        }
+        const Json joinBody = ReadBody(request);
+        std::string inviteCode;
+        if (joinBody.is_object() && joinBody.contains("code") && joinBody["code"].is_string())
+            inviteCode = NormalizeShareCode(joinBody["code"].get<std::string>());
+        const std::string shareCode = game.value("share_code", "");
+        if (game.value("is_private", 0) != 0 &&
+            game.value("owner_id", 0LL) != auth.id && auth.role != "admin" &&
+            (shareCode.empty() || inviteCode != shareCode))
         {
             Error(response, 404, "Game not found");
             return;
@@ -2018,6 +2125,8 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
                         {"server", {{"id", *id},
                                     {"maxPlayers", game.value("max_players", 50)},
                                     {"playerCount", players.size()}}},
+                        {"shareCode", shareCode},
+                        {"shareLink", GameShareLink(publicBaseUrl, shareCode)},
                         {"players", players}};
         gameLogic.FillJoinState(*id, auth.id, payload);
         Success(response, payload);
@@ -2459,14 +2568,32 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
         if (!RequireAuth(db, request, response, auth))
             return;
         Json friends = Json::array();
+        const std::string since = ActiveSince();
         for (const Json& row : db.Rows(
                  "SELECT u.id, u.username, u.display_name, u.status FROM friendships f "
                  "JOIN users u ON u.id = CASE WHEN f.requester_id = ? "
                  "THEN f.addressee_id ELSE f.requester_id END "
                  "WHERE (f.requester_id = ? OR f.addressee_id = ?) AND f.status = 'accepted'",
                  auth.id, auth.id, auth.id))
-            friends.push_back({{"id", row["id"]}, {"username", row["username"]},
-                               {"displayName", row["display_name"]}, {"status", row["status"]}});
+        {
+            Json friendEntry = {{"id", row["id"]}, {"username", row["username"]},
+                                {"displayName", row["display_name"]}, {"status", row["status"]}};
+            const Json playing = db.One(
+                "SELECT g.id, g.name, g.genre, g.share_code FROM game_players gp "
+                "JOIN games g ON g.id = gp.game_id WHERE gp.user_id = ? "
+                "AND gp.last_seen_at >= ? "
+                "ORDER BY gp.last_seen_at DESC LIMIT 1",
+                row.value("id", 0LL), since);
+            if (playing.is_null())
+                friendEntry["currentGame"] = nullptr;
+            else
+                friendEntry["currentGame"] = {
+                    {"id", playing["id"]}, {"name", playing["name"]},
+                    {"genre", playing["genre"]},
+                    {"shareCode", playing.value("share_code", "")},
+                    {"shareLink", GameShareLink(publicBaseUrl, playing.value("share_code", ""))}};
+            friends.push_back(std::move(friendEntry));
+        }
         Success(response, {{"friends", friends}});
         return;
     }

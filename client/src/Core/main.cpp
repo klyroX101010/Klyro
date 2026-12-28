@@ -563,6 +563,7 @@ static int RunApp()
     nlohmann::json pageModerationActions = nlohmann::json::array();
     std::string messageInput;
     std::string friendSearch;
+    std::string joinCodeInput;
     std::string discoverSearch;
     std::string discoverGenre = "All";
     int discoverSort = 0;
@@ -644,6 +645,9 @@ static int RunApp()
     bool deviceConsentDecided = false;
     bool reportDeviceIdentifier = false;
     long long pendingGameId = 0;
+    std::string pendingGameName;
+    std::string pendingGameGenre;
+    std::string pendingGameInviteCode;
 #endif
     std::thread gameLaunchThread;
     std::mutex gameLaunchMutex;
@@ -676,10 +680,29 @@ static int RunApp()
     std::set<long long> proximityMessageIds;
     std::string multiplayerError;
     long long activeGameId = 0;
+    std::string activeGameShareCode;
+    std::string activeGameShareLink;
     std::map<long long, RemoteAvatar> remoteAvatars;
     bool showMyGames = false;
     bool customGameEditor = false;
     long long pendingDeleteGameId = 0;
+    bool pasteWasDown = false;
+
+    auto normalizeShareCode = [](const std::string& value)
+    {
+        std::string code;
+        code.reserve(value.size());
+        for (unsigned char ch : value)
+        {
+            if ((ch >= 'a' && ch <= 'z'))
+                code.push_back(static_cast<char>(ch - 'a' + 'A'));
+            else if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))
+                code.push_back(static_cast<char>(ch));
+        }
+        if (code.size() > 16)
+            code.resize(16);
+        return code;
+    };
 
     auto stopMultiplayer = [&]()
     {
@@ -702,6 +725,8 @@ static int RunApp()
         if (multiplayerEventsThread.joinable())
             multiplayerEventsThread.join();
         activeGameId = 0;
+        activeGameShareCode.clear();
+        activeGameShareLink.clear();
         gameBlocks.clear();
         colliders.clear();
         blockSandboxMode = false;
@@ -958,7 +983,9 @@ static int RunApp()
         gameLaunchStageStartedAt = std::chrono::steady_clock::now();
     };
 
-    auto launchGame = [&](long long gameId, bool includeDeviceIdentifier)
+    auto launchGame = [&](long long gameId, bool includeDeviceIdentifier,
+                          std::string knownName = {}, std::string knownGenre = {},
+                          std::string inviteCode = {})
     {
         if (gameLaunchPending)
             return false;
@@ -970,14 +997,17 @@ static int RunApp()
         }
 
         gameLaunchPending = true;
-        std::string genre = "Custom";
-        std::string gameName = "Game";
+        inviteCode = normalizeShareCode(inviteCode);
+        std::string genre = knownGenre.empty() ? "Custom" : knownGenre;
+        std::string gameName = knownName.empty() ? "Game" : knownName;
         for (const KlyroGame& game : api.Games())
         {
             if (game.id == gameId)
             {
-                gameName = game.name;
-                genre = game.genre;
+                if (knownName.empty())
+                    gameName = game.name;
+                if (knownGenre.empty())
+                    genre = game.genre;
                 break;
             }
         }
@@ -990,7 +1020,8 @@ static int RunApp()
         setGameLaunchStage("Joining game server...");
         try
         {
-            gameLaunchThread = std::thread([&, gameId, genre, includeDeviceIdentifier]()
+            gameLaunchThread = std::thread(
+                [&, gameId, genre, includeDeviceIdentifier, inviteCode]()
             {
                 bool succeeded = false;
                 std::string error;
@@ -999,7 +1030,7 @@ static int RunApp()
                 try
                 {
                     setGameLaunchStage("Joining game server...");
-                    const ApiResult joinResult = api.JoinGame(gameId);
+                    const ApiResult joinResult = api.JoinGame(gameId, inviteCode);
                     joined = joinResult.ok;
                     if (!joinResult.ok)
                     {
@@ -1056,6 +1087,91 @@ static int RunApp()
             return false;
         }
         return true;
+    };
+
+    auto requestLaunchGame = [&](long long gameId, const std::string& name,
+                                 const std::string& genre, const std::string& inviteCode)
+    {
+#ifdef KLYRO_HAS_ULTIMATE_ANTICHEAT
+        if (!deviceConsentDecided)
+        {
+            pendingGameId = gameId;
+            pendingGameName = name;
+            pendingGameGenre = genre;
+            pendingGameInviteCode = inviteCode;
+            showDeviceConsent = true;
+            return;
+        }
+        launchGame(gameId, reportDeviceIdentifier, name, genre, inviteCode);
+#else
+        launchGame(gameId, false, name, genre, inviteCode);
+#endif
+    };
+
+    auto copyShareInfo = [&](long long gameId, std::string code, std::string link)
+    {
+        for (const KlyroGame& game : api.Games())
+        {
+            if (game.id == gameId)
+            {
+                code = game.shareCode;
+                link = game.shareLink;
+                break;
+            }
+        }
+        if (code.empty() && gameId > 0)
+        {
+            const ApiResult detail = api.FetchGame(gameId);
+            if (detail.ok && detail.data.is_object())
+            {
+                code = detail.data.value("shareCode", "");
+                link = detail.data.value("shareLink", "");
+            }
+        }
+        if (code.empty())
+        {
+            pageStatus = "Publish the game before sharing it";
+            pageStatusIsError = true;
+            return;
+        }
+        if (link.empty())
+            link = "/game/" + code;
+        window.SetClipboard(api.WebUrl(link));
+        pageStatus = "Game link copied. Code: " + code;
+        pageStatusIsError = false;
+    };
+
+    auto submitJoinCode = [&]()
+    {
+        const std::string code = normalizeShareCode(joinCodeInput);
+        joinCodeInput = code;
+        if (code.size() < 4 || code.size() > 16)
+        {
+            pageStatus = "Enter a game join code";
+            pageStatusIsError = true;
+            return;
+        }
+        const ApiResult lookup = api.FetchGameByCode(code);
+        if (!lookup.ok)
+        {
+            pageStatus = lookup.message;
+            pageStatusIsError = true;
+            return;
+        }
+        if (!lookup.data.is_object() || !lookup.data.contains("game") ||
+            !lookup.data["game"].is_object() ||
+            lookup.data["game"].value("id", 0LL) <= 0)
+        {
+            pageStatus = "The server returned invalid game data";
+            pageStatusIsError = true;
+            return;
+        }
+        const nlohmann::json& game = lookup.data["game"];
+        const std::string name = game.value("name", std::string("Game"));
+        const std::string genre = game.value("genre", std::string("Custom"));
+        joinCodeInput.clear();
+        pageTextField = -1;
+        requestLaunchGame(game.value("id", 0LL), name, genre, code);
     };
 
     auto publishGame = [&](const std::string& name, const std::string& description,
@@ -1587,6 +1703,26 @@ static int RunApp()
                     pageStatus.clear();
                     pageStatusIsError = false;
                     activeGameId = launchGameId;
+                    activeGameShareCode.clear();
+                    activeGameShareLink.clear();
+                    if (launchResponse.contains("shareCode") &&
+                        launchResponse["shareCode"].is_string())
+                        activeGameShareCode = launchResponse["shareCode"].get<std::string>();
+                    if (launchResponse.contains("shareLink") &&
+                        launchResponse["shareLink"].is_string())
+                        activeGameShareLink = launchResponse["shareLink"].get<std::string>();
+                    if (activeGameShareCode.empty())
+                    {
+                        for (const KlyroGame& game : api.Games())
+                        {
+                            if (game.id == activeGameId)
+                            {
+                                activeGameShareCode = game.shareCode;
+                                activeGameShareLink = game.shareLink;
+                                break;
+                            }
+                        }
+                    }
                     activeGameGenre = launchGenre;
                     activeStudioScript = false;
                     activeStudioScriptRuntime = KlyroScriptRuntime{};
@@ -1816,6 +1952,8 @@ static int RunApp()
                 else pageStatus = error;
             }
             else if (action == Action::Publish) publishStudioProject();
+            else if (action == Action::Share)
+                copyShareInfo(studioProject.publishedGameId, {}, {});
             else if (action == Action::PlayTest)
             {
                 StudioProject testProject = studioProject;
@@ -2048,6 +2186,8 @@ static int RunApp()
         if (pageTextField == 8 && enterPressed &&
             (reportOpen || (menuOpen && menuTab == 3)))
             submitReport();
+        if (pageTextField == 11 && enterPressed && homeScreen)
+            submitJoinCode();
         slashWasDown = slashDown;
         enterWasDown = enterDown;
 
@@ -2101,6 +2241,13 @@ static int RunApp()
                 }
                 else if (menuTab == 1)
                 {
+                    if (!activeGameShareCode.empty() &&
+                        inside(screenWidth - menuMargin - 132.0f * ui,
+                               menuInviteY + 5.0f * ui, 120.0f * ui, 32.0f * ui))
+                    {
+                        copyShareInfo(activeGameId, activeGameShareCode,
+                                      activeGameShareLink);
+                    }
                     const float addFriendX =
                         screenWidth - menuMargin - 132.0f * ui;
                     const size_t visibleCount = std::min(
@@ -2474,6 +2621,7 @@ static int RunApp()
                 case 6: field = &studioProject.name; break;
                 case 7: field = &studioProject.script; break;
                 case 8: field = &reportReason; break;
+                case 11: field = &joinCodeInput; break;
                 default: break;
                 }
                 if (field)
@@ -2490,9 +2638,12 @@ static int RunApp()
                                              pageTextField == 6 ? 80 :
                                              pageTextField == 7 ? 16384 :
                                              pageTextField == 8 ? 400 :
-                                             pageTextField == 9 || pageTextField == 10 ? 64 : 0;
+                                             pageTextField == 9 || pageTextField == 10 ? 64 :
+                                             pageTextField == 11 ? 16 : 0;
                     if (field->size() > maxLength)
                         field->resize(maxLength);
+                    if (pageTextField == 11)
+                        joinCodeInput = normalizeShareCode(joinCodeInput);
                 }
             }
         }
@@ -2529,6 +2680,7 @@ static int RunApp()
                 case 6: field = &studioProject.name; break;
                 case 7: field = &studioProject.script; break;
                 case 8: field = &reportReason; break;
+                case 11: field = &joinCodeInput; break;
                 default: break;
                 }
                 if (field && !field->empty())
@@ -2536,6 +2688,13 @@ static int RunApp()
             }
         }
         backspaceWasDown = backspaceDown;
+        const bool controlDown =
+            window.IsKeyDown(GLFW_KEY_LEFT_CONTROL) ||
+            window.IsKeyDown(GLFW_KEY_RIGHT_CONTROL);
+        const bool pasteDown = controlDown && window.IsKeyDown(GLFW_KEY_V);
+        if (pasteDown && !pasteWasDown && pageTextField == 11 && homeScreen)
+            joinCodeInput = normalizeShareCode(joinCodeInput + window.GetClipboard());
+        pasteWasDown = pasteDown;
         if (homeScreen && activePage == 10)
         {
             const int lineCount = 1 + static_cast<int>(std::count(
@@ -3343,7 +3502,8 @@ static int RunApp()
                 deviceConsentDecided = true;
                 reportDeviceIdentifier = true;
                 showDeviceConsent = false;
-                launchGame(pendingGameId, reportDeviceIdentifier);
+                launchGame(pendingGameId, reportDeviceIdentifier, pendingGameName,
+                           pendingGameGenre, pendingGameInviteCode);
             }
             else if (mousePosition.x >= rightButtonX &&
                      mousePosition.x <= rightButtonX + buttonWidth &&
@@ -3352,7 +3512,8 @@ static int RunApp()
                 deviceConsentDecided = true;
                 reportDeviceIdentifier = false;
                 showDeviceConsent = false;
-                launchGame(pendingGameId, reportDeviceIdentifier);
+                launchGame(pendingGameId, reportDeviceIdentifier, pendingGameName,
+                           pendingGameGenre, pendingGameInviteCode);
             }
             mousePressed = false;
         }
@@ -3522,6 +3683,20 @@ static int RunApp()
                     readPageList(api.SearchUsers(friendSearch), pageUsers, "users");
                     pageTextField = -1;
                 }
+                const float joinInputY = 414.0f;
+                if (mousePosition.x >= searchX && mousePosition.x <= searchX + 218.0f &&
+                    mousePosition.y >= joinInputY &&
+                    mousePosition.y <= joinInputY + 36.0f)
+                    pageTextField = 11;
+                else if (mousePosition.x >= searchX + 228.0f &&
+                         mousePosition.x <= searchX + 320.0f &&
+                         mousePosition.y >= joinInputY &&
+                         mousePosition.y <= joinInputY + 36.0f)
+                {
+                    pageStatus.clear();
+                    pageStatusIsError = false;
+                    submitJoinCode();
+                }
                 const float leftActionX = cardStartX + 320.0f;
                 for (size_t i = 0; i < pageUsers.size() && i < 4; ++i)
                 {
@@ -3570,6 +3745,28 @@ static int RunApp()
                             pageStatus = result.message;
                             pageStatusIsError = true;
                         }
+                        break;
+                    }
+                }
+                const float friendJoinX = cardStartX + contentWidth - 168.0f;
+                for (size_t i = 0; i < pageFriends.size() && i < 4; ++i)
+                {
+                    const float rowY = 184.0f + static_cast<float>(i) * 36.0f;
+                    if (pageFriends[i].contains("currentGame") &&
+                        pageFriends[i]["currentGame"].is_object() &&
+                        mousePosition.x >= friendJoinX &&
+                        mousePosition.x <= friendJoinX + 74.0f &&
+                        mousePosition.y >= rowY - 4.0f &&
+                        mousePosition.y <= rowY + 22.0f)
+                    {
+                        const auto& currentGame = pageFriends[i]["currentGame"];
+                        pageStatus.clear();
+                        pageStatusIsError = false;
+                        requestLaunchGame(
+                            currentGame.value("id", 0LL),
+                            currentGame.value("name", std::string("Game")),
+                            currentGame.value("genre", std::string("Custom")),
+                            currentGame.value("shareCode", std::string()));
                         break;
                     }
                 }
@@ -4100,7 +4297,8 @@ static int RunApp()
                         if (ownedIndex >= 5)
                             break;
                         const float rowY = 204.0f + static_cast<float>(ownedIndex) * 46.0f;
-                        const float editX = formX + formWidth - 312.0f;
+                        const float editX = formX + formWidth - 408.0f;
+                        const float shareX = formX + formWidth - 208.0f;
                         const float confirmX = formX + formWidth - 210.0f;
                         const float cancelX = formX + formWidth - 106.0f;
                         if (game.genre == "Studio" &&
@@ -4139,6 +4337,13 @@ static int RunApp()
                                 pageStatus = "Studio project loaded";
                                 pageStatusIsError = false;
                             }
+                            break;
+                        }
+                        if (pendingDeleteGameId != game.id &&
+                            mousePosition.y >= rowY && mousePosition.y <= rowY + 36.0f &&
+                            mousePosition.x >= shareX && mousePosition.x <= shareX + 96.0f)
+                        {
+                            copyShareInfo(game.id, game.shareCode, game.shareLink);
                             break;
                         }
                         if (mousePosition.y >= rowY && mousePosition.y <= rowY + 36.0f &&
@@ -4397,19 +4602,7 @@ static int RunApp()
                 }
                 if (clickedGameId > 0)
                 {
-#ifdef KLYRO_HAS_ULTIMATE_ANTICHEAT
-                    if (!deviceConsentDecided)
-                    {
-                        pendingGameId = clickedGameId;
-                        showDeviceConsent = true;
-                    }
-                    else
-                    {
-                        launchGame(clickedGameId, reportDeviceIdentifier);
-                    }
-#else
-                    launchGame(clickedGameId, false);
-#endif
+                    requestLaunchGame(clickedGameId, {}, {}, {});
                     mousePressed = false;
                 }
             }
@@ -4827,10 +5020,26 @@ static int RunApp()
                     ui::DrawIcon(hud, ui::Icon::Friends, menuMargin + 24.0f * ui,
                                  menuInviteY + menuInviteHeight * 0.5f,
                                  18.0f * ui, ui::accent, ui::surface);
-                    hud.DrawText("Invite friends to join",
-                                 menuMargin + 46.0f * ui,
-                                 menuInviteY + 14.0f * ui, 13.5f * ui,
-                                 ui::textSoft);
+                    if (activeGameShareCode.empty())
+                    {
+                        hud.DrawText("Invite friends to join",
+                                     menuMargin + 46.0f * ui,
+                                     menuInviteY + 14.0f * ui, 13.5f * ui,
+                                     ui::textSoft);
+                    }
+                    else
+                    {
+                        hud.DrawText("Share code: " + activeGameShareCode,
+                                     menuMargin + 46.0f * ui,
+                                     menuInviteY + 14.0f * ui, 13.0f * ui,
+                                     ui::textSoft);
+                        const float copyX = screenWidth - menuMargin - 132.0f * ui;
+                        const bool copyHovered = inside(copyX, menuInviteY + 5.0f * ui,
+                                                        120.0f * ui, 32.0f * ui);
+                        ui::Button(hud, copyX, menuInviteY + 5.0f * ui,
+                                   120.0f * ui, 32.0f * ui, "Copy link", copyHovered,
+                                   ui::Tone::Primary, false, 12.0f * ui, 8.0f * ui);
+                    }
 
                     const size_t visibleCount = std::min(
                         menuVisiblePlayers,
@@ -6144,6 +6353,10 @@ static int RunApp()
                                 drawButton("Report", leftX + 384.0f, rowY,
                                            70.0f, 30.0f, false);
                         }
+                        hud.DrawText("Join with a code", leftX, 392.0f, 12.0f, accent);
+                        drawInput(joinCodeInput, "Game code", leftX, 414.0f, 218.0f,
+                                  36.0f, pageTextField == 11);
+                        drawButton("Join", leftX + 228.0f, 414.0f, 92.0f, 36.0f, false);
                         hud.Rect(cardStartX + contentWidth * 0.49f, 150.0f, 1.0f,
                                  std::max(0.0f, pageCardHeight - 32.0f), ui::borderSoft);
                         hud.DrawText("Your friends", rightX, 158.0f, 12.0f, accent);
@@ -6157,6 +6370,19 @@ static int RunApp()
                                        glm::vec3(0.24f, 0.34f, 0.52f), name);
                             hud.DrawText(name, rightX + 32.0f, rowY + 2.0f, 13.5f,
                                          ui::text);
+                            const bool friendPlaying = pageFriends[i].contains("currentGame") &&
+                                pageFriends[i]["currentGame"].is_object();
+                            if (friendPlaying)
+                            {
+                                std::string playingName = pageFriends[i]["currentGame"].value(
+                                    "name", std::string("a game"));
+                                if (playingName.size() > 18)
+                                    playingName = playingName.substr(0, 15) + "...";
+                                hud.DrawText("Playing " + playingName, rightX + 32.0f,
+                                             rowY + 18.0f, 10.5f, ui::muted);
+                                drawButton("Join", cardStartX + contentWidth - 168.0f,
+                                           rowY - 4.0f, 74.0f, 26.0f, false);
+                            }
                             drawButton("Report", cardStartX + contentWidth - 86.0f,
                                        rowY - 4.0f, 70.0f, 26.0f, false);
                         }
@@ -6382,9 +6608,12 @@ static int RunApp()
                                 if (game.genre == "Studio")
                                 {
                                     drawButton("Edit",
-                                               formX + formWidth - 312.0f,
+                                               formX + formWidth - 408.0f,
                                                rowY, 96.0f, 36.0f);
                                 }
+                                drawButton("Share",
+                                           formX + formWidth - 208.0f,
+                                           rowY, 96.0f, 36.0f);
                                 drawButton("Delete", formX + formWidth - 106.0f,
                                            rowY, 96.0f, 36.0f, true);
                             }

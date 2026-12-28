@@ -308,6 +308,20 @@ std::string Window::ConsumeTypedText()
     return text;
 }
 
+void Window::SetClipboard(const std::string& text)
+{
+    if (m_Handle)
+        glfwSetClipboardString(m_Handle, text.c_str());
+}
+
+std::string Window::GetClipboard() const
+{
+    if (!m_Handle)
+        return {};
+    const char* text = glfwGetClipboardString(m_Handle);
+    return text ? std::string(text) : std::string();
+}
+
 int Window::GetWidth() const
 {
     int width, height;

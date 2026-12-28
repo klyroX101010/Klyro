@@ -468,11 +468,38 @@ ApiResult ApiClient::FetchGames()
             item.creatorName = game.value("creatorName", "");
             item.isFeatured = game.value("isFeatured", false);
             item.weeklyVisits = game.value("weeklyVisits", 0LL);
+            item.shareCode = game.value("shareCode", "");
+            item.shareLink = game.value("shareLink", "");
             item.createdAt = game.value("createdAt", "");
             m_Games.push_back(item);
         }
     }
     return result;
+}
+
+ApiResult ApiClient::FetchGame(long long gameId)
+{
+    if (gameId <= 0)
+        return {false, 0, "Invalid game ID", nlohmann::json::object()};
+    return Request("GET", "/api/v1/games/" + std::to_string(gameId), {}, true);
+}
+
+ApiResult ApiClient::FetchGameByCode(const std::string& code)
+{
+    if (code.empty())
+        return {false, 0, "Enter a game join code", nlohmann::json::object()};
+    return Request("GET", "/api/v1/games/code/" + EncodeQueryParameter(code));
+}
+
+std::string ApiClient::WebUrl(const std::string& url) const
+{
+    if (url.empty())
+        return {};
+    if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0)
+        return url;
+    if (url.front() == '/')
+        return m_Origin + url;
+    return m_Origin + "/" + url;
 }
 
 ApiResult ApiClient::RateGame(long long gameId, int rating)
@@ -542,10 +569,13 @@ ApiResult ApiClient::VisitGame(long long gameId)
     return Request("POST", "/api/v1/games/" + std::to_string(gameId) + "/visit", {}, true);
 }
 
-ApiResult ApiClient::JoinGame(long long gameId)
+ApiResult ApiClient::JoinGame(long long gameId, const std::string& shareCode)
 {
+    nlohmann::json payload = nlohmann::json::object();
+    if (!shareCode.empty())
+        payload["code"] = shareCode;
     return Request("POST", "/api/v1/games/" + std::to_string(gameId) + "/join",
-                   {}, true, 1500, 2000);
+                   payload, true, 1500, 2000);
 }
 
 ApiResult ApiClient::SyncGame(long long gameId, float x, float y, float z, float yaw)

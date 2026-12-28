@@ -15,7 +15,7 @@
 
 struct StudioEditor
 {
-    enum class Action { None, Save, SaveAndExit, Load, Publish, PlayTest, Exit };
+    enum class Action { None, Save, SaveAndExit, Load, Publish, Share, PlayTest, Exit };
     bool active = false;
     Camera camera;
     StudioProject saved;                 // restored by "Leave without saving"
@@ -406,6 +406,8 @@ struct StudioEditor
         if (bar(7, "Load local")) action = Action::Load;
         if (bar(8, "Publish")) popup = 1;
         if (bar(9, "Play test")) action = Action::PlayTest;
+        if (8 * ui + 10 * barStep + barWidth < w - 98 * ui && bar(10, "Copy link"))
+            action = Action::Share;
         if (!popup && Button(hud, w - 90 * ui, toolbarY, 82 * ui, 32 * ui, "Exit")) popup = 2;
 
         hud.DrawText("Toolbox", 14 * ui, top + 14 * ui, 16 * ui, ui::text);
