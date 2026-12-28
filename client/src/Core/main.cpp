@@ -57,6 +57,7 @@
 #include "Studio/StudioProject.h"
 #include "Studio/KlyroScript.h"
 #include "Studio/StudioEditor.h"
+#include "Studio/StudioSurface.h"
 
 #ifndef KLYRO_CLIENT_VERSION
 #define KLYRO_CLIENT_VERSION "0.0.0"
@@ -88,6 +89,8 @@ struct WorldBlock
     glm::vec3 rotation{0.0f};
     int hazardDamage = 0;
     std::string name;
+    std::string material = "Plastic";
+    std::string texture = "None";
 };
 
 static glm::mat4 BlockMatrix(const WorldBlock& block)
@@ -374,6 +377,8 @@ static int RunApp()
             gameBlocks.back().hazardDamage =
                 part.kind == "Hazard" ? part.damage : 0;
             gameBlocks.back().name = part.name;
+            gameBlocks.back().material = part.material;
+            gameBlocks.back().texture = part.texture;
 
             const glm::vec3 half = part.size * 0.5f;
             colliders.back() = {
@@ -568,8 +573,14 @@ static int RunApp()
     int pageTextField = -1;
     StudioProject studioProject = CreateDefaultStudioProject();
     StudioProject activeStudioProject;
+    StudioProject activeStudioBaseProject;
     KlyroScriptRuntime activeStudioScriptRuntime;
     bool activeStudioScript = false;
+    bool localRoundReset = false;
+    bool hasScriptPlayerState = false;
+    long long appliedRound = 0;
+    int scriptCoins = 0;
+    std::string scriptTeam;
     int studioSelectedPart = 0;
     int studioExplorerScroll = 0;
     int studioScriptScroll = 0;
@@ -654,6 +665,11 @@ static int RunApp()
     float multiplayerYaw = 0.0f;
     nlohmann::json multiplayerSnapshot = nlohmann::json::array();
     nlohmann::json multiplayerScene = nlohmann::json::object();
+    nlohmann::json multiplayerPlayerState = nlohmann::json::object();
+    nlohmann::json multiplayerTeleport;
+    nlohmann::json multiplayerSpawn;
+    long long multiplayerRound = 0;
+    int lastServerHealth = -1;
     nlohmann::json scriptLogs = nlohmann::json::array();
     std::set<long long> scriptLogIds;
     nlohmann::json proximityMessages = nlohmann::json::array();
@@ -698,11 +714,22 @@ static int RunApp()
         activeStudioScript = false;
         activeStudioScriptRuntime = KlyroScriptRuntime{};
         activeStudioProject = StudioProject{};
+        activeStudioBaseProject = StudioProject{};
+        localRoundReset = false;
+        hasScriptPlayerState = false;
+        appliedRound = 0;
+        scriptCoins = 0;
+        scriptTeam.clear();
+        lastServerHealth = -1;
         std::string error;
         {
             std::lock_guard<std::mutex> lock(multiplayerMutex);
             multiplayerSnapshot = nlohmann::json::array();
             multiplayerScene = nlohmann::json::object();
+            multiplayerPlayerState = nlohmann::json::object();
+            multiplayerTeleport = nlohmann::json();
+            multiplayerSpawn = nlohmann::json();
+            multiplayerRound = 0;
             scriptLogs = nlohmann::json::array();
             error = std::move(multiplayerError);
             multiplayerError.clear();
@@ -732,6 +759,16 @@ static int RunApp()
                             proximityMessages = state["messages"];
                         if (state.contains("scene") && state["scene"].is_object())
                             multiplayerScene = state["scene"];
+                        if (state.contains("playerState") &&
+                            state["playerState"].is_object())
+                            multiplayerPlayerState = state["playerState"];
+                        if (state.contains("teleport") &&
+                            state["teleport"].is_array())
+                            multiplayerTeleport = state["teleport"];
+                        if (state.contains("spawn") && state["spawn"].is_array())
+                            multiplayerSpawn = state["spawn"];
+                        if (state.contains("round") && state["round"].is_number_integer())
+                            multiplayerRound = state["round"].get<long long>();
                         if (state.contains("logs") && state["logs"].is_array())
                         {
                             for (const nlohmann::json& entry : state["logs"])
@@ -776,6 +813,21 @@ static int RunApp()
                         for (int i = 0; i < 10 && !multiplayerStop.load(); ++i)
                             std::this_thread::sleep_for(std::chrono::milliseconds(100));
                         continue;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(multiplayerMutex);
+                        if (result.data.contains("playerState") &&
+                            result.data["playerState"].is_object())
+                            multiplayerPlayerState = result.data["playerState"];
+                        if (result.data.contains("teleport") &&
+                            result.data["teleport"].is_array())
+                            multiplayerTeleport = result.data["teleport"];
+                        if (result.data.contains("spawn") &&
+                            result.data["spawn"].is_array())
+                            multiplayerSpawn = result.data["spawn"];
+                        if (result.data.contains("round") &&
+                            result.data["round"].is_number_integer())
+                            multiplayerRound = result.data["round"].get<long long>();
                     }
                     connectionErrorReported = false;
                     for (int i = 0; i < 2 && !multiplayerStop.load(); ++i)
@@ -824,6 +876,28 @@ static int RunApp()
         clearGamePasses();
     };
 
+    auto resetLocalStudioRound = [&]()
+    {
+        localRoundReset = true;
+        StudioProject project = activeStudioBaseProject;
+        KlyroScriptRuntime runtime;
+        const KlyroScriptResult result = RunKlyroScript(project, &runtime);
+        if (!result.ok)
+        {
+            pageStatus = "KlyroScript round reset error: " + result.error;
+            pageStatusIsError = true;
+            return;
+        }
+        activeStudioProject = std::move(project);
+        activeStudioScriptRuntime = std::move(runtime);
+        scriptCoins = 0;
+        scriptTeam.clear();
+        lastServerHealth = -1;
+        hasScriptPlayerState = true;
+        enterGame(buildStudioWorld(activeStudioProject));
+        character.SetShirtColor(AvatarColor(api.CurrentUser().avatarColor));
+    };
+
     auto runStudioCallback = [&](const std::string& functionName)
     {
         const KlyroScriptResult result = RunKlyroScriptFunction(
@@ -841,8 +915,40 @@ static int RunApp()
                 chatLog.erase(chatLog.begin());
             chatShowTimer = 4.0f;
         }
+        if (result.coinsDelta != 0)
+            scriptCoins = std::clamp(scriptCoins + result.coinsDelta, 0, 1000000);
+        if (result.hasHealth)
+        {
+            combatState.SetHealth(std::clamp(result.health, 0, CombatState::MaxHealth));
+        }
+        if (result.hasTeam)
+            scriptTeam = result.team;
+        if (result.hasTeleport)
+        {
+            player.position = result.teleport;
+            player.velocity = glm::vec3(0.0f);
+        }
+        if (result.roundEnded)
+        {
+            resetLocalStudioRound();
+            return true;
+        }
         combatSpawnPosition = buildStudioWorld(activeStudioProject);
         return true;
+    };
+
+    auto runLocalJoinEvents = [&]()
+    {
+        hasScriptPlayerState = true;
+        const std::vector<std::string> functions =
+            activeStudioScriptRuntime.joinFunctions;
+        localRoundReset = false;
+        for (const std::string& functionName : functions)
+        {
+            if (!runStudioCallback(functionName) || localRoundReset)
+                break;
+        }
+        localRoundReset = false;
     };
 
     auto setGameLaunchStage = [&](std::string stage)
@@ -1484,6 +1590,12 @@ static int RunApp()
                     activeGameGenre = launchGenre;
                     activeStudioScript = false;
                     activeStudioScriptRuntime = KlyroScriptRuntime{};
+                    activeStudioBaseProject = StudioProject{};
+                    hasScriptPlayerState = false;
+                    appliedRound = 0;
+                    scriptCoins = 0;
+                            scriptTeam.clear();
+                    lastServerHealth = -1;
                     enterGame(spawn);
                     character.SetShirtColor(AvatarColor(api.CurrentUser().avatarColor));
                     {
@@ -1503,6 +1615,22 @@ static int RunApp()
                         multiplayerYaw = 0.0f;
                         multiplayerSnapshot = launchResponse["players"];
                         multiplayerScene = nlohmann::json::object();
+                        multiplayerPlayerState = nlohmann::json::object();
+                        multiplayerTeleport = nlohmann::json();
+                        multiplayerSpawn = nlohmann::json();
+                        multiplayerRound = 0;
+                        if (launchResponse.contains("playerState") &&
+                            launchResponse["playerState"].is_object())
+                            multiplayerPlayerState = launchResponse["playerState"];
+                        if (launchResponse.contains("teleport") &&
+                            launchResponse["teleport"].is_array())
+                            multiplayerTeleport = launchResponse["teleport"];
+                        if (launchResponse.contains("spawn") &&
+                            launchResponse["spawn"].is_array())
+                            multiplayerSpawn = launchResponse["spawn"];
+                        if (launchResponse.contains("round") &&
+                            launchResponse["round"].is_number_integer())
+                            multiplayerRound = launchResponse["round"].get<long long>();
                         scriptLogs = nlohmann::json::array();
                         multiplayerError.clear();
                     }
@@ -1652,8 +1780,7 @@ static int RunApp()
                 for (const StudioPart& part : studioProject.parts)
                 {
                     Material material;
-                    material.color = part.color;
-                    material.specStrength = 0.03f;
+                    ApplyStudioSurface(material, part);
                     material.Apply(shader);
                     shader.SetMat4("model", BlockMatrix(
                         {part.position - glm::vec3(0.0f, part.size.y * 0.5f, 0.0f),
@@ -1699,11 +1826,17 @@ static int RunApp()
                 {
                     activeGameId = 0;
                     activeGameGenre = "Studio";
+                    activeStudioBaseProject = studioProject;
                     activeStudioProject = std::move(testProject);
                     activeStudioScriptRuntime = std::move(scriptRuntime);
                     activeStudioScript = true;
+                    hasScriptPlayerState = true;
+                    scriptCoins = 0;
+                            scriptTeam.clear();
+                    lastServerHealth = -1;
                     enterGame(buildStudioWorld(activeStudioProject));
                     character.SetShirtColor(AvatarColor(api.CurrentUser().avatarColor));
+                    runLocalJoinEvents();
                 }
                 else
                 {
@@ -1948,6 +2081,18 @@ static int RunApp()
                          inside(menuHomeButtonX, menuLeaveY, menuHomeButtonWidth,
                                 menuHomeButtonHeight))
                 {
+                    if (activeStudioScript && activeGameId == 0)
+                    {
+                        const std::vector<std::string> leaveFunctions =
+                            activeStudioScriptRuntime.leaveFunctions;
+                        localRoundReset = false;
+                        for (const std::string& functionName : leaveFunctions)
+                        {
+                            if (!runStudioCallback(functionName) || localRoundReset)
+                                break;
+                        }
+                        localRoundReset = false;
+                    }
                     stopMultiplayer();
                     menuOpen = false;
                     chatOpen = false;
@@ -2501,6 +2646,49 @@ static int RunApp()
             keyEWasDown = keyE;
             keyQWasDown = keyQ;
 
+            if (mousePressed && cursorCaptured && !chatOpen && !combatState.IsDead())
+            {
+                const RayHit hit = Raycast(
+                    player.camera.position, player.camera.Forward(), 8.0f, colliders);
+                if (hit.hit && hit.boxIndex >= 0 &&
+                    hit.boxIndex < static_cast<int>(gameBlocks.size()))
+                {
+                    const std::string partName =
+                        gameBlocks[static_cast<size_t>(hit.boxIndex)].name;
+                    if (activeStudioScript)
+                    {
+                        std::vector<std::string> functions;
+                        for (const KlyroScriptUseEvent& event :
+                             activeStudioScriptRuntime.useEvents)
+                        {
+                            if (event.partName == partName)
+                                functions.push_back(event.functionName);
+                        }
+                        for (const std::string& functionName : functions)
+                        {
+                            localRoundReset = false;
+                            if (!runStudioCallback(functionName) || localRoundReset)
+                                break;
+                        }
+                        localRoundReset = false;
+                    }
+                    else if (activeGameId > 0 && !partName.empty() &&
+                             (studioProject.script.find("onUse") != std::string::npos ||
+                              studioProject.script.find("onClick") != std::string::npos))
+                    {
+                        const ApiResult useResult =
+                            api.UseGamePart(activeGameId, partName);
+                        if (!useResult.ok && useResult.status != 404)
+                        {
+                            chatLog.push_back("Use failed: " + useResult.message);
+                            if (chatLog.size() > 100)
+                                chatLog.erase(chatLog.begin());
+                            chatShowTimer = 4.0f;
+                        }
+                    }
+                }
+            }
+
         }
 
         if (!homeScreen && activeGameId > 0)
@@ -2580,6 +2768,10 @@ static int RunApp()
         nlohmann::json incomingProximityMessages = nlohmann::json::array();
         nlohmann::json incomingScriptLogs = nlohmann::json::array();
         nlohmann::json incomingScene = nlohmann::json::object();
+        nlohmann::json incomingPlayerState = nlohmann::json::object();
+        nlohmann::json incomingTeleport;
+        nlohmann::json incomingSpawn;
+        long long incomingRound = 0;
         {
             std::lock_guard<std::mutex> lock(multiplayerMutex);
             multiplayerNotice = std::move(multiplayerError);
@@ -2592,6 +2784,16 @@ static int RunApp()
                 incomingScene = std::move(multiplayerScene);
                 multiplayerScene = nlohmann::json::object();
             }
+            if (!multiplayerPlayerState.empty())
+                incomingPlayerState = multiplayerPlayerState;
+            if (!multiplayerTeleport.is_null())
+            {
+                incomingTeleport = multiplayerTeleport;
+                multiplayerTeleport = nlohmann::json();
+            }
+            if (!multiplayerSpawn.is_null())
+                incomingSpawn = multiplayerSpawn;
+            incomingRound = multiplayerRound;
         }
         if (incomingProximityMessages.is_array())
         {
@@ -2671,6 +2873,57 @@ static int RunApp()
                 buildStudioWorld(studioProject);
             }
         }
+        if (incomingRound > appliedRound)
+        {
+            appliedRound = incomingRound;
+            if (activeGameId > 0 && !activeStudioScript &&
+                incomingSpawn.is_array() && incomingSpawn.size() == 3 &&
+                incomingSpawn[0].is_number() && incomingSpawn[1].is_number() &&
+                incomingSpawn[2].is_number())
+            {
+                player.position = glm::vec3(
+                    incomingSpawn[0].get<float>(), incomingSpawn[1].get<float>(),
+                    incomingSpawn[2].get<float>());
+                player.velocity = glm::vec3(0.0f);
+                combatState.Reset();
+                std::lock_guard<std::mutex> lock(multiplayerMutex);
+                multiplayerPosition = player.position;
+            }
+        }
+        if (!incomingPlayerState.empty())
+        {
+            hasScriptPlayerState = true;
+            if (incomingPlayerState.contains("coins") &&
+                incomingPlayerState["coins"].is_number_integer())
+                scriptCoins = std::clamp(
+                    incomingPlayerState["coins"].get<int>(), 0, 1000000);
+            if (incomingPlayerState.contains("team") &&
+                incomingPlayerState["team"].is_string())
+                scriptTeam = incomingPlayerState["team"].get<std::string>();
+            if (incomingPlayerState.contains("health") &&
+                incomingPlayerState["health"].is_number_integer())
+            {
+                const int health = std::clamp(
+                    incomingPlayerState["health"].get<int>(), 0,
+                    CombatState::MaxHealth);
+                if (health != lastServerHealth)
+                {
+                    lastServerHealth = health;
+                    combatState.SetHealth(health);
+                }
+            }
+        }
+        if (incomingTeleport.is_array() && incomingTeleport.size() == 3 &&
+            incomingTeleport[0].is_number() && incomingTeleport[1].is_number() &&
+            incomingTeleport[2].is_number())
+        {
+            player.position = glm::vec3(
+                incomingTeleport[0].get<float>(), incomingTeleport[1].get<float>(),
+                incomingTeleport[2].get<float>());
+            player.velocity = glm::vec3(0.0f);
+            std::lock_guard<std::mutex> lock(multiplayerMutex);
+            multiplayerPosition = player.position;
+        }
         if (!multiplayerNotice.empty())
         {
             const std::string message = "Multiplayer: " + multiplayerNotice;
@@ -2693,6 +2946,7 @@ static int RunApp()
         combatState.Update(deltaTime);
         if (!homeScreen && activeStudioScript)
         {
+            std::vector<std::string> dueFunctions;
             for (size_t i = 0; i < activeStudioScriptRuntime.timers.size();)
             {
                 KlyroScriptTimer& timer = activeStudioScriptRuntime.timers[i];
@@ -2702,19 +2956,34 @@ static int RunApp()
                     ++i;
                     continue;
                 }
-                const std::string functionName = timer.functionName;
+                dueFunctions.push_back(timer.functionName);
                 activeStudioScriptRuntime.timers.erase(
                     activeStudioScriptRuntime.timers.begin() +
                     static_cast<std::vector<KlyroScriptTimer>::difference_type>(i));
-                runStudioCallback(functionName);
+            }
+            for (KlyroScriptLoop& loop : activeStudioScriptRuntime.loops)
+            {
+                loop.remainingSeconds -= deltaTime;
+                if (loop.remainingSeconds <= 0.0f)
+                {
+                    dueFunctions.push_back(loop.functionName);
+                    loop.remainingSeconds = std::max(loop.intervalSeconds, 0.1f);
+                }
+            }
+            for (const std::string& functionName : dueFunctions)
+            {
+                localRoundReset = false;
+                if (!runStudioCallback(functionName) || localRoundReset)
+                    break;
             }
 
-            if (!combatState.IsDead())
+            if (!localRoundReset && !combatState.IsDead())
             {
                 const Box playerBox{
                     player.position - glm::vec3(player.radius, 0.0f, player.radius),
                     player.position + glm::vec3(player.radius, player.height,
                                                  player.radius)};
+                localRoundReset = false;
                 for (size_t eventIndex = 0;
                      eventIndex < activeStudioScriptRuntime.touchEvents.size();
                      ++eventIndex)
@@ -2738,10 +3007,13 @@ static int RunApp()
                     const bool entered = touching &&
                         !activeStudioScriptRuntime.touchEvents[eventIndex].touching;
                     activeStudioScriptRuntime.touchEvents[eventIndex].touching = touching;
-                    if (entered)
-                        runStudioCallback(functionName);
+                    if (entered && !runStudioCallback(functionName))
+                        break;
+                    if (localRoundReset)
+                        break;
                 }
             }
+            localRoundReset = false;
         }
         hazardDamageCooldown = std::max(0.0f, hazardDamageCooldown - deltaTime);
         if (!homeScreen && !combatState.IsDead() && hazardDamageCooldown <= 0.0f)
@@ -2783,7 +3055,8 @@ static int RunApp()
             player.position = combatSpawnPosition;
             player.velocity = glm::vec3(0.0f);
             combatState.Reset();
-            hazardDamageCooldown = 1.0f;
+            if (activeStudioScript)
+                hazardDamageCooldown = 1.0f;
         }
 
         if (authScreen && mousePressed)
@@ -3669,12 +3942,18 @@ static int RunApp()
                         {
                             activeGameId = 0;
                             activeGameGenre = "Studio";
+                            activeStudioBaseProject = studioProject;
                             activeStudioProject = std::move(testProject);
                             activeStudioScriptRuntime = std::move(scriptRuntime);
                             activeStudioScript = true;
+                            hasScriptPlayerState = true;
+                            scriptCoins = 0;
+                                            scriptTeam.clear();
+                            lastServerHealth = -1;
                             enterGame(buildStudioWorld(activeStudioProject));
                             character.SetShirtColor(
                                 AvatarColor(api.CurrentUser().avatarColor));
+                            runLocalJoinEvents();
                         }
                     }
                 }
@@ -4211,9 +4490,7 @@ static int RunApp()
         for (const WorldBlock& block : gameBlocks)
         {
             Material material;
-            material.color = block.color;
-            material.specStrength = 0.03f;
-            material.shininess = 12.0f;
+            ApplyStudioSurface(material, block.material, block.texture, block.color);
             material.Apply(shader);
             shader.SetMat4("model", BlockMatrix(block));
             cube->Draw();
@@ -4322,9 +4599,21 @@ static int RunApp()
             const float healthY = screenHeight - 46.0f * uiScale;
             const float healthW = 220.0f * uiScale;
             const float healthH = 12.0f * uiScale;
-            hud.Rect(22.0f * uiScale, healthY - 34.0f * uiScale,
-                     healthW + 28.0f * uiScale, 56.0f * uiScale,
+            const bool showScriptHud = hasScriptPlayerState;
+            hud.Rect(22.0f * uiScale,
+                     healthY - (showScriptHud ? 56.0f : 34.0f) * uiScale,
+                     healthW + 28.0f * uiScale,
+                     (showScriptHud ? 78.0f : 56.0f) * uiScale,
                      glm::vec3(0.025f, 0.032f, 0.045f), 0.62f, 14.0f * uiScale);
+            if (showScriptHud)
+            {
+                std::string scriptState = "Coins " + std::to_string(scriptCoins);
+                if (!scriptTeam.empty())
+                    scriptState += "   Team " + scriptTeam;
+                hud.DrawText(scriptState.substr(0, 34), healthX,
+                             healthY - 47.0f * uiScale, 12.0f * uiScale,
+                             ui::textSoft);
+            }
             hud.DrawText("Health", healthX, healthY - 25.0f * uiScale,
                          12.0f * uiScale, ui::textSoft);
             const std::string healthValue = std::to_string(combatState.Health());

@@ -21,7 +21,8 @@ struct RoomPlayerPosition
 
 // Runs KlyroScript game logic for shared rooms. Each game with a saved Studio
 // project has one room scene. The server applies startup scripts, after timers,
-// and onTouch callbacks, then clients receive the shared scene over SSE.
+// repeating timers, join/leave/use/touch events, and script gameplay effects,
+// then clients receive the shared scene and player state over SSE.
 class GameLogic
 {
 public:
@@ -40,26 +41,40 @@ public:
     void RemoveRoom(std::int64_t gameId);
     bool HasRoom(std::int64_t gameId);
 
-    void PlayerJoined(std::int64_t gameId, std::int64_t userId);
-    void PlayerLeft(std::int64_t gameId, std::int64_t userId);
+    // Runs onJoin/onLeave callbacks. Returns true when the scene, logs, or player
+    // state changed.
+    bool PlayerJoined(std::int64_t gameId, std::int64_t userId);
+    bool PlayerLeft(std::int64_t gameId, std::int64_t userId);
 
-    // Runs touch events for one player after a position update.
-    // Returns true when the scene or script logs changed.
+    // Runs touch and other player-triggered callbacks after a position update.
+    // Returns true when the scene, logs, or player state changed.
     bool PlayerMoved(std::int64_t gameId, std::int64_t userId, double x, double y,
                      double z);
 
+    // Runs onUse callbacks for a part. handled is true when at least one onUse
+    // event matched the part. Returns true when the scene, logs, or player state
+    // changed.
+    bool UsePart(std::int64_t gameId, std::int64_t userId, const std::string& partName,
+                 bool& handled);
+
     // Advances timers and touch events for the players in each room.
-    // Returns the game IDs whose scene or script logs changed.
+    // Returns the game IDs whose scene, logs, or player state changed.
     std::vector<std::int64_t> Tick(
         const std::map<std::int64_t, std::vector<RoomPlayerPosition>>& players);
 
     // Adds scene fields to an SSE state payload when the room scene changed since
-    // knownSceneRevision, and adds script logs newer than afterLogId.
-    void FillRealtimeState(std::int64_t gameId, std::uint64_t knownSceneRevision,
+    // knownSceneRevision, adds script logs newer than afterLogId, and adds the
+    // current player's script state and pending teleport for userId.
+    void FillRealtimeState(std::int64_t gameId, std::int64_t userId,
+                           std::uint64_t knownSceneRevision,
                            std::uint64_t afterLogId, nlohmann::json& payload);
 
-    // Adds the full scene, revision, and spawn point to a join response.
-    void FillJoinState(std::int64_t gameId, nlohmann::json& payload);
+    // Adds the full scene, revision, spawn point, and player state to a join response.
+    void FillJoinState(std::int64_t gameId, std::int64_t userId, nlohmann::json& payload);
+
+    // Adds the player's script state and pending teleport to a sync response.
+    void FillPlayerState(std::int64_t gameId, std::int64_t userId,
+                         nlohmann::json& payload);
 
     // Copies the room's current spawn point. Returns false if the room has no scene.
     bool SpawnPoint(std::int64_t gameId, double& x, double& y, double& z);

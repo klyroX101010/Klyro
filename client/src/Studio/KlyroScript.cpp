@@ -1,5 +1,6 @@
 #include "KlyroScript.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <functional>
@@ -404,24 +405,62 @@ bool ExpandFunctions(const std::vector<Statement>& statements,
     {
         for (const Statement& statement : source)
         {
-            if (statement.name == "after" || statement.name == "onTouch")
+            if (statement.name == "after" || statement.name == "every" ||
+                statement.name == "onTouch" || statement.name == "onJoin" ||
+                statement.name == "onLeave" || statement.name == "onUse" ||
+                statement.name == "onClick")
             {
+                const bool useEvent = statement.name == "onUse" ||
+                                      statement.name == "onClick";
                 if (!functionToExecute.empty() || depth > 0)
                 {
                     error = "Line " + std::to_string(statement.line) +
-                        ": timers and touch events must be declared at top level";
+                        ": events must be declared at top level";
                     return false;
                 }
-                if (statement.name == "after")
+                if (statement.name == "onJoin" || statement.name == "onLeave")
+                {
+                    if (!HasArguments(statement, 1, error))
+                        return false;
+                    std::string functionName;
+                    if (statement.arguments[0].type != TokenType::String ||
+                        !ReadName(statement, statement.arguments, functionName, error))
+                    {
+                        if (error.empty())
+                            error = "Line " + std::to_string(statement.line) +
+                                ": " + statement.name + " expects a function name";
+                        return false;
+                    }
+                    if (!functions.count(functionName))
+                    {
+                        error = "Line " + std::to_string(statement.line) +
+                            ": no function named '" + functionName + "'";
+                        return false;
+                    }
+                    auto& list = statement.name == "onJoin" ? runtime.joinFunctions
+                                                             : runtime.leaveFunctions;
+                    if (list.size() >= 16)
+                    {
+                        error = "Line " + std::to_string(statement.line) +
+                            ": script exceeds the 16-player-event limit";
+                        return false;
+                    }
+                    list.push_back(std::move(functionName));
+                    continue;
+                }
+                if (statement.name == "after" || statement.name == "every")
                 {
                     if (!HasArguments(statement, 2, error))
                         return false;
+                    const float minimum = statement.name == "every" ? 0.1f : 0.0f;
                     if (statement.arguments[0].type != TokenType::Number ||
-                        statement.arguments[0].number < 0.0f ||
+                        statement.arguments[0].number < minimum ||
                         statement.arguments[0].number > 3600.0f)
                     {
                         error = "Line " + std::to_string(statement.line) +
-                            ": after delay must be between 0 and 3600 seconds";
+                            ": " + statement.name + " delay must be between " +
+                            (statement.name == "every" ? "0.1" : "0") +
+                            " and 3600 seconds";
                         return false;
                     }
                     std::string functionName;
@@ -431,7 +470,7 @@ bool ExpandFunctions(const std::vector<Statement>& statements,
                     {
                         if (error.empty())
                             error = "Line " + std::to_string(statement.line) +
-                                ": after expects a function name";
+                                ": " + statement.name + " expects a function name";
                         return false;
                     }
                     if (!functions.count(functionName))
@@ -440,16 +479,31 @@ bool ExpandFunctions(const std::vector<Statement>& statements,
                             ": no function named '" + functionName + "'";
                         return false;
                     }
-                    if (runtime.timers.size() >= 64)
+                    if (statement.name == "after")
                     {
-                        error = "Script exceeds the 64-timer limit";
-                        return false;
+                        if (runtime.timers.size() >= 64)
+                        {
+                            error = "Script exceeds the 64-timer limit";
+                            return false;
+                        }
+                        runtime.timers.push_back({
+                            statement.arguments[0].number, std::move(functionName),
+                        });
                     }
-                    runtime.timers.push_back({
-                        statement.arguments[0].number, std::move(functionName),
-                    });
+                    else
+                    {
+                        if (runtime.loops.size() >= 32)
+                        {
+                            error = "Script exceeds the 32-loop limit";
+                            return false;
+                        }
+                        const float interval = statement.arguments[0].number;
+                        runtime.loops.push_back({
+                            interval, interval, std::move(functionName),
+                        });
+                    }
+                    continue;
                 }
-                else
                 {
                     if (!HasArguments(statement, 2, error))
                         return false;
@@ -462,7 +516,8 @@ bool ExpandFunctions(const std::vector<Statement>& statements,
                     {
                         if (error.empty())
                             error = "Line " + std::to_string(statement.line) +
-                                ": onTouch expects an object and function name";
+                                ": " + statement.name +
+                                " expects an object and function name";
                         return false;
                     }
                     if (!functions.count(functionName))
@@ -471,14 +526,28 @@ bool ExpandFunctions(const std::vector<Statement>& statements,
                             ": no function named '" + functionName + "'";
                         return false;
                     }
-                    if (runtime.touchEvents.size() >= 64)
+                    if (useEvent)
                     {
-                        error = "Script exceeds the 64-touch-event limit";
-                        return false;
+                        if (runtime.useEvents.size() >= 64)
+                        {
+                            error = "Script exceeds the 64-use-event limit";
+                            return false;
+                        }
+                        runtime.useEvents.push_back({
+                            std::move(partName), std::move(functionName),
+                        });
                     }
-                    runtime.touchEvents.push_back({
-                        std::move(partName), std::move(functionName), false,
-                    });
+                    else
+                    {
+                        if (runtime.touchEvents.size() >= 64)
+                        {
+                            error = "Script exceeds the 64-touch-event limit";
+                            return false;
+                        }
+                        runtime.touchEvents.push_back({
+                            std::move(partName), std::move(functionName), false,
+                        });
+                    }
                 }
                 continue;
             }
@@ -635,6 +704,140 @@ KlyroScriptResult RunKlyroScriptInternal(StudioProject& targetProject,
             {
                 result.error = "Script output exceeds the 4 KB limit";
                 return result;
+            }
+            continue;
+        }
+
+        if (statement.name == "giveCoins" || statement.name == "setHealth")
+        {
+            if (!HasArguments(statement, 1, result.error))
+                return result;
+            float value = 0.0f;
+            if (!ReadNumber(statement, arguments[0], variables, value, result.error))
+                return result;
+            if (std::floor(value) != value)
+            {
+                result.error = "Line " + std::to_string(statement.line) +
+                    ": " + statement.name + " expects a whole number";
+                return result;
+            }
+            if (statement.name == "giveCoins")
+            {
+                if (value < -10000.0f || value > 10000.0f)
+                {
+                    result.error = "Line " + std::to_string(statement.line) +
+                        ": coin change must be between -10000 and 10000";
+                    return result;
+                }
+                result.coinsDelta = std::clamp(
+                    result.coinsDelta + static_cast<int>(value), -100000, 100000);
+            }
+            else
+            {
+                if (value < 0.0f || value > 100.0f)
+                {
+                    result.error = "Line " + std::to_string(statement.line) +
+                        ": health must be between 0 and 100";
+                    return result;
+                }
+                result.hasHealth = true;
+                result.health = static_cast<int>(value);
+            }
+            continue;
+        }
+
+        if (statement.name == "setTeam")
+        {
+            if (!HasArguments(statement, 1, result.error))
+                return result;
+            if (arguments[0].type != TokenType::String ||
+                arguments[0].text.empty() || arguments[0].text.size() > 24)
+            {
+                result.error = "Line " + std::to_string(statement.line) +
+                    ": setTeam expects a team name between 1 and 24 characters";
+                return result;
+            }
+            for (unsigned char character : arguments[0].text)
+            {
+                if (character < 0x20 || character == 0x7f)
+                {
+                    result.error = "Line " + std::to_string(statement.line) +
+                        ": team names cannot contain control characters";
+                    return result;
+                }
+            }
+            result.hasTeam = true;
+            result.team = arguments[0].text;
+            continue;
+        }
+
+        if (statement.name == "teleport")
+        {
+            if (!HasArguments(statement, 3, result.error))
+                return result;
+            glm::vec3 position(0.0f);
+            if (!ReadNumbers(statement, 0, position, variables, result.error))
+                return result;
+            if (position.x < -10000.0f || position.x > 10000.0f ||
+                position.y < -100.0f || position.y > 1000.0f ||
+                position.z < -10000.0f || position.z > 10000.0f)
+            {
+                result.error = "Line " + std::to_string(statement.line) +
+                    ": teleport position is out of range";
+                return result;
+            }
+            result.hasTeleport = true;
+            result.teleport = position;
+            continue;
+        }
+
+        if (statement.name == "endRound")
+        {
+            if (!HasArguments(statement, 0, result.error))
+                return result;
+            result.roundEnded = true;
+            continue;
+        }
+
+        if (statement.name == "material" || statement.name == "texture")
+        {
+            if (!HasArguments(statement, 2, result.error))
+                return result;
+            std::string name;
+            if (!ReadName(statement, arguments, name, result.error))
+                return result;
+            if (arguments[1].type != TokenType::String)
+            {
+                result.error = "Line " + std::to_string(statement.line) +
+                    ": " + statement.name + " expects a text value";
+                return result;
+            }
+            StudioPart* part = FindPart(project, name);
+            if (!part)
+            {
+                result.error = "Line " + std::to_string(statement.line) +
+                    ": no part named '" + name + "'";
+                return result;
+            }
+            if (statement.name == "material")
+            {
+                if (!IsStudioMaterial(arguments[1].text))
+                {
+                    result.error = "Line " + std::to_string(statement.line) +
+                        ": unknown material '" + arguments[1].text + "'";
+                    return result;
+                }
+                part->material = arguments[1].text;
+            }
+            else
+            {
+                if (!IsStudioTexture(arguments[1].text))
+                {
+                    result.error = "Line " + std::to_string(statement.line) +
+                        ": unknown texture '" + arguments[1].text + "'";
+                    return result;
+                }
+                part->texture = arguments[1].text;
             }
             continue;
         }
@@ -825,6 +1028,15 @@ KlyroScriptResult RunKlyroScriptInternal(StudioProject& targetProject,
             if (!FindPart(project, event.partName))
             {
                 result.error = "Touch event references missing object '" +
+                    event.partName + "'";
+                return result;
+            }
+        }
+        for (const KlyroScriptUseEvent& event : runtime.useEvents)
+        {
+            if (!FindPart(project, event.partName))
+            {
+                result.error = "Use event references missing object '" +
                     event.partName + "'";
                 return result;
             }

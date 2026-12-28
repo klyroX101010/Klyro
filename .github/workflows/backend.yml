@@ -8,23 +8,45 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: backend-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   linux:
     runs-on: ubuntu-latest
+    env:
+      CCACHE_DIR: /home/runner/.cache/ccache
     steps:
       - uses: actions/checkout@v4
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ${{ runner.os }}-ccache-backend-${{ hashFiles('server/src/**', 'server/CMakeLists.txt', 'client/src/Studio/**', 'server/Dockerfile') }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-backend-
       - name: Install backend dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake g++ pkg-config libcpp-httplib-dev libssl-dev libsqlite3-dev nlohmann-json3-dev libglm-dev python3
+          sudo apt-get install -y cmake g++ ccache pkg-config libcpp-httplib-dev libssl-dev libsqlite3-dev nlohmann-json3-dev libglm-dev python3
       - name: Configure
-        run: cmake -S server -B build/server -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S server -B build/server -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_C_COMPILER_LAUNCHER=ccache
       - name: Build
         run: cmake --build build/server --parallel
       - name: Test
         run: ctest --test-dir build/server --output-on-failure
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
       - name: Build Docker image
-        run: docker build -f server/Dockerfile -t klyro-backend:test .
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: server/Dockerfile
+          push: false
+          tags: klyro-backend:test
+          cache-from: type=gha,scope=klyro-backend
+          cache-to: type=gha,scope=klyro-backend,mode=max
 
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -61,12 +83,23 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             KLYRO_COMMIT=${{ github.sha }}
+          cache-from: type=gha,scope=klyro-backend
+          cache-to: type=gha,scope=klyro-backend,mode=max
+      - name: Build server update bundle image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: server/Dockerfile
+          target: build
+          load: true
+          push: false
+          tags: klyro-backend-bundle
+          cache-from: type=gha,scope=klyro-backend
       - name: Build server update bundle
         run: |
           set -euo pipefail
           rm -rf update-bundle update-assets
           mkdir -p update-bundle/web update-bundle/migrations update-assets
-          docker build --target build -f server/Dockerfile -t klyro-backend-bundle .
           container_id="$(docker create klyro-backend-bundle)"
           docker cp "${container_id}:/build/klyro-backend" update-bundle/klyro-backend
           docker rm "${container_id}" >/dev/null

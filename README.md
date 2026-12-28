@@ -7,7 +7,7 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - User registration and secure token-based login
 - User profiles, admin roles, and per-area permissions
 - Game creation, discovery, visits, and server assignment
-- Shared server-backed game rooms with live multiplayer avatar presence, push room updates over Server-Sent Events, proximity chat, and server-side KlyroScript game logic that runs startup scripts, `after` timers, and `onTouch` callbacks and broadcasts the shared scene
+- Shared server-backed game rooms with live multiplayer avatar presence, push room updates over Server-Sent Events, proximity chat, and server-side KlyroScript game logic that runs startup scripts, `after`/`every` timers, touch/use/join/leave callbacks, gameplay effects, and round resets and broadcasts the shared scene
 - Asset moderation, inventory, purchasing, and balances
 - Friend requests and friendships
 - Groups and membership
@@ -17,8 +17,8 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - C++20 REST API with a Linux Docker deployment and SQLite persistence
 - SQLite persistence
 - OpenGL 3D desktop client with first-person controls
-- Integrated Studio editor for scene parts, transforms, local/cloud projects, and play-testing
-- KlyroScript, a bounded Lua-inspired language for building and changing scene parts
+- Integrated 3D Studio editor with multi-select, grouping, grid snap, axis rotations, reusable prefab groups, materials, textures, local/cloud projects, and play-testing
+- KlyroScript, a bounded Lua-inspired language for building and changing scene parts, handling player events, and changing coins, health, teams, teleports, and rounds
 - Roblox-style Klyro homepage with navigation, sidebar, recommended game cards, search, genre filter, Popular/New/Top rated sorting, and click-to-launch games
 - Five-point game ratings, favorites, and report buttons on dashboard game rows, plus player and game reports for moderator review
 - Interactive desktop pages for messaging, friends, avatar colors, inventory and groups
@@ -42,6 +42,7 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - Windows artifacts include a portable folder and a native, self-contained `Klyro-Setup.exe` installer
 - Installed Windows clients check GitHub Releases at startup and show a branded progress window while downloading updates
 - Pull requests build the Windows client; semantic releases reuse that build workflow to produce Windows release assets without a duplicate push-triggered build
+- GitHub Actions builds use ccache for the backend, vcpkg binary and download caches plus optional ccache for the Windows client, Docker Buildx GitHub cache for backend images, and PR concurrency cancellation
 - CMake builds for the backend and Windows client
 
 ## Build
@@ -232,7 +233,7 @@ release branch with pull requests and the validation check.
 | Browser accounts and captcha | `GET /login`, `GET /signup`, `GET /auth.js`, `GET /klyro-captcha.js`, `POST /api/v1/auth/web/signup`, `POST /api/v1/auth/web/login`, `GET /api/v1/captcha/config`, `GET /api/v1/captcha/challenge`, `POST /api/v1/captcha/verify`, `POST /api/v1/captcha/score`, `POST /api/v1/captcha/token/verify`, `POST /api/v1/captcha/siteverify`, `GET/PUT/POST/PATCH /api/v1/admin/captcha`, `GET /api/v1/admin/captcha/verdicts`, `POST /api/v1/admin/captcha/rotate-secret` |
 | Captcha compatibility | `GET /api/pow/challenge`, `POST /api/verify`, `POST /api/score`, `POST /api/token/verify`, `POST /siteverify`, `POST /turnstile/v0/siteverify`, `POST /recaptcha/api/siteverify`, widget script aliases `GET /turnstile/v0/api.js`, `GET /1/api.js`, `GET /recaptcha/api.js` |
 | Users | `GET /api/v1/users`, `GET/PATCH /api/v1/users/:id`, `GET /api/v1/users/me` |
-| Games | `GET/POST /api/v1/games`, `GET/PATCH/DELETE /api/v1/games/:id`, `POST /api/v1/games/:id/visit`, `POST /api/v1/games/:id/join`, `POST /api/v1/games/:id/sync`, `POST /api/v1/games/:id/leave`, `GET /api/v1/games/:id/events` |
+| Games | `GET/POST /api/v1/games`, `GET/PATCH/DELETE /api/v1/games/:id`, `POST /api/v1/games/:id/visit`, `POST /api/v1/games/:id/join`, `POST /api/v1/games/:id/sync`, `POST /api/v1/games/:id/use`, `POST /api/v1/games/:id/leave`, `GET /api/v1/games/:id/events` |
 | Studio projects | `GET/PUT /api/v1/games/:id/project` |
 | Assets | `GET/POST /api/v1/assets`, `POST /api/v1/assets/:id/upload`, `POST /api/v1/assets/:id/purchase`, `GET /assets/:key` |
 | Friends | `GET /api/v1/friends`, `GET /api/v1/friends/requests`, `POST /api/v1/friends/:id`, `POST /api/v1/friends/:id/accept` |
@@ -290,10 +291,13 @@ The C++ server preserves the existing API contracts, including the shared
 `join`, `sync`, and `leave` game-room endpoints used for multiplayer presence.
 `GET /api/v1/games/:id/events` is a Server-Sent Events stream for an active room
 member. It sends the current player list and nearby proximity messages, then
-sends a new `state` event when players join, move, leave, or send a nearby
-message. For a Studio game, `join` returns the server-run `scene`, its
-`sceneRevision`, and the `spawn` point. A `state` event includes `scene` when its
-revision changed and `logs` for new server-side script output. Streams send a
+sends a new `state` event when players join, move, leave, use a part, trigger a
+script change, or send a nearby message. For a Studio game, `join` returns the
+server-run `scene`, its `sceneRevision`, the `spawn` point, and the player's
+script state (`playerState`: coins, health, team). A `state` event includes
+`scene` when its revision changed, `logs` for new server-side script output, and
+`playerState`/`teleport` for the receiving player. `POST /api/v1/games/:id/use`
+with a `part` name runs that part's `onUse`/`onClick` callbacks. Streams send a
 heartbeat every 10 seconds and close after two minutes; the client reconnects as
 needed. The desktop client sends positions about ten times per second and reads
 room updates from this stream instead of polling.
@@ -349,22 +353,32 @@ Profile updates accept `avatarColor` values `blue`, `purple`, `green`, or `red`.
 
 ## Klyro Studio
 
-Open **STUDIO** from the client sidebar to edit a project. The top-down X/Z scene
-view supports adding parts, spawn points, and damage hazards; selecting and
-dragging objects; and adjusting position, size, Y rotation, and color in
-Properties. Ctrl+Z/Y undo and redo scene edits, while Ctrl+C/V copies and pastes
-the selected object. Explorer scrolls through the scene objects. Project files are saved under
+Open **STUDIO** from the client sidebar to edit a project in a full-screen 3D
+editor with a toolbox, Explorer, and Properties panel. It supports adding parts,
+spawn points, and damage hazards; clicking a part to select it; Shift/Ctrl click
+for multi-select; drag arrows to move and drag rings to rotate around all three
+axes. Grid snap cycles through Off, 0.5, 1, and 2 (default 0.5). Toolbar buttons
+group and ungroup selections and save reusable prefabs; saved prefabs appear in
+the left panel and insert at the camera target with unique names. Properties
+buttons cycle part materials (Plastic, Metal, Neon, Rubber, Wood, Stone) and
+textures (None, Checker, Stripes, Bricks, Tiles, Wood). Ctrl+Z/Y undo and redo
+scene edits, and Ctrl+C/V copies and pastes selections with their groups.
+Explorer labels grouped parts. Project files are saved under
 `Documents/KlyroStudio` as `.klyro.json` files. **PUBLISH** creates or updates a
 server-hosted Studio game; **LOAD CLOUD** reloads its saved scene. Use **CREATE
 > MY GAMES > EDIT** to open an owned published Studio project.
 
 **PLAY TEST** runs a local preview with a local script runtime. For a published
 project, **PLAY** creates a shared room on the server. The server validates the
-script when the project is saved, runs the startup script, runs `after` timers,
-and checks `onTouch` callbacks against player positions. The server owns the
-room scene and sends it to each player when they join and again whenever the
-scene changes. Players still simulate their own movement and collision, so
-movement and physics are not authoritative. Local **PLAY TEST** changes do not
+script when the project is saved, runs the startup script, handles `after`
+timers, repeating `every` timers, `onTouch`, `onUse`/`onClick`, and
+`onJoin`/`onLeave` events, and applies gameplay effects for the triggering
+player (or all players for timers). The server owns the room scene and the
+player coins, health, team, and pending teleport, sends them to each player when
+they join and again whenever they change, and restarts the room from the saved
+project when a script calls `endRound()`. Players still simulate their own
+movement and collision, so movement and physics are not authoritative. Local
+**PLAY TEST** applies the same script effects to the local player and does not
 affect the published room.
 
 KlyroScript has a deliberately small, non-Turing-complete command set. Scripts
@@ -379,6 +393,8 @@ move("Platform", 2, 0, 0)
 resize("Platform", 10, 1, 8)
 rotate("Platform", 0, 15, 0)
 color("Platform", 0.2, 0.7, 0.4)
+material("Platform", "Neon")
+texture("Platform", "Checker")
 ```
 
 `print` takes one string. `part` takes a name, position (x/y/z), and size
@@ -399,14 +415,48 @@ after(3, "welcome")
 onTouch("Platform", "welcome")
 ```
 
+Player commands change the triggering player's state: `giveCoins(amount)` adds
+or removes coins (from -10000 to 10000 per call), `setHealth(0..100)` sets
+health, `setTeam("name")` sets a team name up to 24 characters, `teleport(x, y,
+z)` moves the player, and `endRound()` restarts the room from the saved project
+and clears player state. Materials and textures can be changed with
+`material("object", "Neon")` and `texture("object", "Checker")`.
+
+Events can be declared at the top level: `after(seconds, "function")`,
+`every(seconds, "function")` (minimum 0.1 seconds), `onTouch("object",
+"function")`, `onUse("object", "function")`, `onClick("object", "function")`,
+`onJoin("function")`, and `onLeave("function")`. `onUse` and `onClick` both run
+when a player clicks that part in the game. In a shared room, timers and events
+run on the server, change the shared scene for all players, apply effects to
+the triggering player (all players for timers), and send `print` output to room
+chat. In a local play test, callbacks change the local preview and player state
+and print to local chat:
+
+```text
+function("join")
+setTeam("Blue")
+giveCoins(5)
+end()
+function("tick")
+giveCoins(1)
+end()
+function("heal")
+setHealth(100)
+print("Healed")
+end()
+function("finish")
+endRound()
+end()
+every(5, "tick")
+onJoin("join")
+onUse("Button", "heal")
+onClick("Finish", "finish")
+```
+
 Lines beginning with `--` are comments. Script execution is transactional:
 errors leave the project unchanged. Recursion, variable count, and expanded
-statement count are bounded. `after(seconds, "function")` schedules a bounded
-one-shot callback, and `onTouch("object", "function")` calls a function when a
-player first touches that object. In a shared room, timers and touch callbacks
-run on the server, change the shared scene for all players, and send `print`
-output to room chat. In a local play test, callbacks change only the local
-preview scene and print to local chat.
+statement count are bounded. Local play test callbacks change only the local
+preview.
 
 The client **Settings** page stores camera sensitivity, field of view,
 shift-lock preference, and movement/jump/sprint key bindings in the user's

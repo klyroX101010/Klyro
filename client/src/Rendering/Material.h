@@ -14,6 +14,8 @@ struct Material
     float specStrength = 0.1f;
     float shininess = 16.0f;
     float checker = 0.0f;        // 1 = world-space checker pattern 
+    int pattern = 0;             // Studio texture: 0 none, 1 checker, 2 stripes, 3 bricks, 4 tiles, 5 wood
+    float emissive = 0.0f;       // self-light added for Neon parts
 
     std::shared_ptr<Texture> baseColor;
     std::shared_ptr<Texture> normal;

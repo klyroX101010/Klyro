@@ -554,6 +554,12 @@ ApiResult ApiClient::SyncGame(long long gameId, float x, float y, float z, float
                    {{"x", x}, {"y", y}, {"z", z}, {"yaw", yaw}}, true, 1000, 1000);
 }
 
+ApiResult ApiClient::UseGamePart(long long gameId, const std::string& part)
+{
+    return Request("POST", "/api/v1/games/" + std::to_string(gameId) + "/use",
+                   {{"part", part}}, true, 1000, 1500);
+}
+
 ApiResult ApiClient::StreamGameEvents(
     long long gameId, const std::atomic<bool>& stop,
     const std::function<void(const nlohmann::json&)>& onState)

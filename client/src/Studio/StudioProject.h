@@ -15,6 +15,15 @@ struct StudioPart
     glm::vec3 color{0.25f, 0.62f, 0.9f};
     std::string kind = "Part";
     int damage = 0;
+    std::string material = "Plastic";
+    std::string texture = "None";
+    std::string group{};
+};
+
+struct StudioPrefab
+{
+    std::string name;
+    std::vector<StudioPart> parts;
 };
 
 struct StudioProject
@@ -24,11 +33,15 @@ struct StudioProject
     std::string script;
     long long publishedGameId = 0;
     std::vector<StudioPart> parts;
+    std::vector<StudioPrefab> prefabs;
 
     nlohmann::json ToJson() const;
     static bool FromJson(const nlohmann::json& data, StudioProject& project,
                          std::string& error);
 };
+
+bool IsStudioMaterial(const std::string& material);
+bool IsStudioTexture(const std::string& texture);
 
 StudioProject CreateDefaultStudioProject();
 StudioProject CreateObbyTutorialProject();

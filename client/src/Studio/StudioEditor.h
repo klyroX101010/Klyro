@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "StudioHistory.h"
 #include "../UI/UiKit.h"
@@ -17,7 +19,7 @@ struct StudioEditor
     bool active = false;
     Camera camera;
     StudioProject saved;                 // restored by "Leave without saving"
-    int selected = -1;
+    int selected = -1;                   // primary selected part (kept for the old Studio page)
 
     void MarkSaved(const StudioProject& p) { saved = p; }
     void MarkLoaded(const StudioProject& p)
@@ -25,6 +27,17 @@ struct StudioEditor
         saved = p;
         history.Reset();
         dragHistoryRecorded = false;
+        ClearSelection();
+        first = 0;
+        prefabScroll = 0;
+        notice.clear();
+        noticeTimer = 0.0f;
+    }
+    void ClearSelection()
+    {
+        selection.clear();
+        selected = -1;
+        drag = -1;
     }
 
     static glm::mat4 Rotation(const glm::vec3& r)
@@ -41,10 +54,17 @@ struct StudioEditor
     {
         if (!active)
         {
-            active = true; saved = project; selected = -1; popup = 0; drag = -1;
+            active = true; saved = project; ClearSelection(); popup = 0; drag = -1;
+            first = 0; prefabScroll = 0;
             history.Reset();
+            dragHistoryRecorded = false;
+            notice.clear(); noticeTimer = 0.0f;
             camera.position = {8, 8, 12}; camera.yaw = -124; camera.pitch = -28;
         }
+        noticeTimer = std::max(0.0f, noticeTimer - dt);
+        if (noticeTimer <= 0.0f)
+            notice.clear();
+
         const float w = static_cast<float>(window.GetWidth());
         const float h = static_cast<float>(std::max(1, window.GetHeight()));
         ui = h / 720.0f;
@@ -58,11 +78,23 @@ struct StudioEditor
         const float top = chromeHeight + 50 * ui, left = 170 * ui, right = 270 * ui;
         const bool inView = mouse.x > left && mouse.x < w - right && mouse.y > top;
         auto count = [&] { return static_cast<int>(project.parts.size()); };
-        if (selected >= count()) selected = -1;
+        NormalizeSelection(project);
+
+        const bool controlDown =
+            window.IsKeyDown(GLFW_KEY_LEFT_CONTROL) ||
+            window.IsKeyDown(GLFW_KEY_RIGHT_CONTROL);
+        const bool shiftDown =
+            window.IsKeyDown(GLFW_KEY_LEFT_SHIFT) ||
+            window.IsKeyDown(GLFW_KEY_RIGHT_SHIFT);
+        const bool additiveSelect = controlDown || shiftDown;
+
         auto addObject = [&](const std::string& kind)
         {
             if (count() >= 256)
+            {
+                SetNotice("The project has the maximum of 256 parts");
                 return;
+            }
             history.Record(project);
             int suffix = 1;
             std::string name;
@@ -70,7 +102,9 @@ struct StudioEditor
             while (std::any_of(project.parts.begin(), project.parts.end(),
                                [&](const StudioPart& part) { return part.name == name; }));
 
-            const glm::vec3 at = camera.position + camera.Forward() * 10.0f;
+            glm::vec3 at = camera.position + camera.Forward() * 10.0f;
+            at.x = Snap(at.x);
+            at.z = Snap(at.z);
             StudioPart part;
             part.name = std::move(name);
             part.position = {at.x, std::max(1.0f, at.y), at.z};
@@ -86,12 +120,11 @@ struct StudioEditor
                 part.color = {0.2f, 0.75f, 0.38f};
             }
             project.parts.push_back(std::move(part));
+            selection = {count() - 1};
             selected = count() - 1;
+            drag = -1;
         };
 
-        const bool controlDown =
-            window.IsKeyDown(GLFW_KEY_LEFT_CONTROL) ||
-            window.IsKeyDown(GLFW_KEY_RIGHT_CONTROL);
         const bool undoDown = controlDown && window.IsKeyDown(GLFW_KEY_Z);
         const bool redoDown = controlDown && window.IsKeyDown(GLFW_KEY_Y);
         const bool copyDown = controlDown && window.IsKeyDown(GLFW_KEY_C);
@@ -100,25 +133,25 @@ struct StudioEditor
         {
             if (history.Undo(project))
             {
-                selected = -1;
-                drag = -1;
+                ClearSelection();
+                SetNotice("Undo");
             }
         }
         if (redoDown && !redoWasDown)
         {
             if (history.Redo(project))
             {
-                selected = -1;
-                drag = -1;
+                ClearSelection();
+                SetNotice("Redo");
             }
         }
         if (copyDown && !copyWasDown)
-            history.Copy(project, selected);
-        if (pasteDown && !pasteWasDown && history.CanPaste(project))
         {
-            history.Record(project);
-            selected = history.Paste(project);
+            if (CopySelection(project))
+                SetNotice("Copied selection");
         }
+        if (pasteDown && !pasteWasDown && history.CanPaste(project))
+            PasteClipboard(project);
         undoWasDown = undoDown;
         redoWasDown = redoDown;
         copyWasDown = copyDown;
@@ -151,7 +184,7 @@ struct StudioEditor
         // ---- Gizmo: arrows (move) or rings (rotate) ----
         bool usedClick = false;
         if (!window.IsMouseButtonDown(GLFW_MOUSE_BUTTON_LEFT) || popup) drag = -1;
-        if (selected >= 0 && mode > 0)
+        if (selected >= 0 && selected < count() && mode > 0)
         {
             StudioPart& p = project.parts[selected];
             const float len = std::max(1.0f, glm::length(camera.position - p.position) * 0.15f);
@@ -197,6 +230,22 @@ struct StudioEditor
                     dragHistoryRecorded = false;
                     startMouse = mouse;
                     startValue = mode == 1 ? p.position[a] : p.rotation[a];
+                    dragIndices = SelectedSorted(project);
+                    if (dragIndices.empty())
+                        dragIndices.push_back(selected);
+                    dragStartPositions.clear();
+                    dragStartRotations.clear();
+                    dragPivot = glm::vec3(0.0f);
+                    for (int index : dragIndices)
+                    {
+                        if (index < 0 || index >= count())
+                            continue;
+                        dragStartPositions.push_back(project.parts[index].position);
+                        dragStartRotations.push_back(project.parts[index].rotation);
+                        dragPivot += project.parts[index].position;
+                    }
+                    if (!dragStartPositions.empty())
+                        dragPivot /= static_cast<float>(dragStartPositions.size());
                     screenAxis = (end - centre) / len;   // pixels per world unit
                     startAngle = std::atan2(mouse.y - centre.y, mouse.x - centre.x);
                     turnSign = glm::dot(spin[a], camera.position - p.position) > 0 ? -1.0f : 1.0f;
@@ -206,31 +255,100 @@ struct StudioEditor
             {
                 float value = startValue + glm::dot(mouse - startMouse, screenAxis) /
                     glm::dot(screenAxis, screenAxis);
-                if (snapEnabled)
-                    value = std::round(value / snapSize) * snapSize;
+                if (snapSize > 0.0f)
+                    value = Snap(value);
                 value = std::clamp(value, -10000.0f, 10000.0f);
-                if (value != p.position[drag])
+                const float delta = value - startValue;
+                if (!dragIndices.empty() && delta != 0.0f)
                 {
-                    if (!dragHistoryRecorded)
+                    bool changed = false;
+                    for (size_t k = 0; k < dragIndices.size(); ++k)
                     {
-                        history.Record(project);
-                        dragHistoryRecorded = true;
+                        const int index = dragIndices[k];
+                        if (index < 0 || index >= count())
+                            continue;
+                        const float targetValue = std::clamp(
+                            dragStartPositions[k][drag] + delta, -10000.0f, 10000.0f);
+                        if (project.parts[index].position[drag] != targetValue)
+                        {
+                            changed = true;
+                            break;
+                        }
                     }
-                    p.position[drag] = value;
+                    if (changed)
+                    {
+                        if (!dragHistoryRecorded)
+                        {
+                            history.Record(project);
+                            dragHistoryRecorded = true;
+                        }
+                        for (size_t k = 0; k < dragIndices.size(); ++k)
+                        {
+                            const int index = dragIndices[k];
+                            if (index < 0 || index >= count())
+                                continue;
+                            project.parts[index].position[drag] = std::clamp(
+                                dragStartPositions[k][drag] + delta, -10000.0f, 10000.0f);
+                        }
+                    }
                 }
             }
-            if (drag >= 0 && mode == 2)
+            if (drag >= 0 && mode == 2 && !dragIndices.empty())
             {
-                const float value = std::fmod(startValue + turnSign * glm::degrees(
-                    std::atan2(mouse.y - centre.y, mouse.x - centre.x) - startAngle), 360.0f);
-                if (value != p.rotation[drag])
+                const float deltaDegrees = turnSign * glm::degrees(
+                    std::atan2(mouse.y - centre.y, mouse.x - centre.x) - startAngle);
+                if (deltaDegrees != 0.0f)
                 {
-                    if (!dragHistoryRecorded)
+                    const glm::vec3 spinAxis = glm::normalize(spin[drag]);
+                    const glm::mat3 rotation = glm::mat3(
+                        glm::rotate(glm::mat4(1.0f), glm::radians(deltaDegrees), spinAxis));
+                    const bool grouped = dragIndices.size() > 1;
+                    auto rotatedPosition = [&](size_t k)
                     {
-                        history.Record(project);
-                        dragHistoryRecorded = true;
+                        if (!grouped)
+                            return dragStartPositions[k];
+                        return dragPivot + rotation * (dragStartPositions[k] - dragPivot);
+                    };
+                    bool changed = false;
+                    for (size_t k = 0; k < dragIndices.size(); ++k)
+                    {
+                        const int index = dragIndices[k];
+                        if (index < 0 || index >= count())
+                            continue;
+                        const float targetRotation = std::fmod(
+                            dragStartRotations[k][drag] + deltaDegrees, 360.0f);
+                        const glm::vec3 targetPosition = rotatedPosition(k);
+                        if (project.parts[index].rotation[drag] != targetRotation ||
+                            (grouped && glm::length(project.parts[index].position - targetPosition) > 0.0001f))
+                        {
+                            changed = true;
+                            break;
+                        }
                     }
-                    p.rotation[drag] = value;
+                    if (changed)
+                    {
+                        if (!dragHistoryRecorded)
+                        {
+                            history.Record(project);
+                            dragHistoryRecorded = true;
+                        }
+                        for (size_t k = 0; k < dragIndices.size(); ++k)
+                        {
+                            const int index = dragIndices[k];
+                            if (index < 0 || index >= count())
+                                continue;
+                            project.parts[index].rotation[drag] = std::fmod(
+                                dragStartRotations[k][drag] + deltaDegrees, 360.0f);
+                            if (grouped)
+                            {
+                                glm::vec3 next = rotatedPosition(k);
+                                next.x = std::clamp(next.x, -10000.0f, 10000.0f);
+                                next.y = std::clamp(next.y, -10000.0f, 10000.0f);
+                                next.z = std::clamp(next.z, -10000.0f, 10000.0f);
+                                project.parts[index].position = next;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -242,7 +360,7 @@ struct StudioEditor
                 glm::vec4(mouse.x / w * 2 - 1, 1 - mouse.y / h * 2, 1, 1);
             const glm::vec3 dir = glm::normalize(glm::vec3(farPoint) / farPoint.w - camera.position);
             float best = 1e9f;
-            selected = -1;
+            int picked = -1;
             for (int i = 0; i < count(); ++i)
             {
                 const StudioPart& p = project.parts[i];
@@ -252,8 +370,12 @@ struct StudioEditor
                 const glm::vec3 t0 = (-p.size * 0.5f - o) / d, t1 = (p.size * 0.5f - o) / d;
                 const glm::vec3 lo = glm::min(t0, t1), hi = glm::max(t0, t1);
                 const float in = std::max({lo.x, lo.y, lo.z, 0.0f});
-                if (in <= std::min({hi.x, hi.y, hi.z}) && in < best) { best = in; selected = i; }
+                if (in <= std::min({hi.x, hi.y, hi.z}) && in < best) { best = in; picked = i; }
             }
+            if (picked >= 0)
+                SelectPart(picked, additiveSelect, project);
+            else if (!additiveSelect)
+                ClearSelection();
         }
 
         // ---- Panels ----
@@ -265,33 +387,25 @@ struct StudioEditor
         hud.Rect(0, top - 1 * ui, w, 1 * ui, ui::borderSoft);
         hud.Rect(left - 1 * ui, top, 1 * ui, h - top, ui::borderSoft);
         hud.Rect(w - right, top, 1 * ui, h - top, ui::borderSoft);
+
         const float toolbarY = chromeHeight + 9 * ui;
+        const float barWidth = 86 * ui;
+        const float barStep = 90 * ui;
         auto bar = [&](int i, const char* label)
-        { return !popup && Button(hud, 8 * ui + i * 112 * ui, toolbarY, 106 * ui, 32 * ui, label); };
+        { return !popup && Button(hud, 8 * ui + i * barStep, toolbarY, barWidth, 32 * ui, label); };
         if (bar(0, "Add part")) addObject("Part");
         const bool del = window.IsKeyDown(GLFW_KEY_DELETE);
-        if ((bar(1, "Delete") || (del && !delWasDown && !popup)) && selected >= 0)
-        {
-            history.Record(project);
-            project.parts.erase(project.parts.begin() + selected);
-            selected = -1;
-        }
+        if ((bar(1, "Delete") || (del && !delWasDown && !popup)))
+            DeleteSelection(project);
         delWasDown = del;
-        if (bar(2, "Save project")) action = Action::Save;
-        if (bar(3, "Load local")) action = Action::Load;
-        if (bar(4, "Publish")) popup = 1;
-        if (bar(5, "Play test")) action = Action::PlayTest;
-        if (bar(6, "Templates")) popup = 4;
-        if (bar(6, "Duplicate") && selected >= 0 && count() < 256)
-        {
-            if (history.Copy(project, selected) && history.CanPaste(project))
-            {
-                history.Record(project);
-                selected = history.Paste(project);
-            }
-        }
-        if (bar(7, snapEnabled ? "Snap: 0.5" : "Snap: Off"))
-            snapEnabled = !snapEnabled;
+        if (bar(2, "Duplicate")) DuplicateSelection(project);
+        if (bar(3, "Group")) GroupSelection(project, true);
+        if (bar(4, "Ungroup")) GroupSelection(project, false);
+        if (bar(5, "Save prefab")) SavePrefab(project);
+        if (bar(6, "Save project")) action = Action::Save;
+        if (bar(7, "Load local")) action = Action::Load;
+        if (bar(8, "Publish")) popup = 1;
+        if (bar(9, "Play test")) action = Action::PlayTest;
         if (!popup && Button(hud, w - 90 * ui, toolbarY, 82 * ui, 32 * ui, "Exit")) popup = 2;
 
         hud.DrawText("Toolbox", 14 * ui, top + 14 * ui, 16 * ui, ui::text);
@@ -301,82 +415,157 @@ struct StudioEditor
         for (int i = 0; i < 3; ++i)
             if (!popup && Button(hud, 12 * ui, top + (78 + i * 38) * ui, left - 24 * ui,
                                  32 * ui, modes[i], mode == i)) mode = i;
-        hud.DrawText("Objects", 14 * ui, top + 208 * ui, 11 * ui, ui::muted);
-        if (!popup && Button(hud, 12 * ui, top + 228 * ui, left - 24 * ui, 30 * ui,
+        hud.DrawText("Objects", 14 * ui, top + 202 * ui, 11 * ui, ui::muted);
+        if (!popup && Button(hud, 12 * ui, top + 220 * ui, left - 24 * ui, 28 * ui,
                              "Add spawn point"))
             addObject("Spawn");
-        if (!popup && Button(hud, 12 * ui, top + 262 * ui, left - 24 * ui, 30 * ui,
+        if (!popup && Button(hud, 12 * ui, top + 252 * ui, left - 24 * ui, 28 * ui,
                              "Add hazard"))
             addObject("Hazard");
-        hud.DrawText("Right mouse: look", 12 * ui, h - 70 * ui, 11 * ui, ui::faint);
-        hud.DrawText("WASD fly, Q/E down/up", 12 * ui, h - 50 * ui, 11 * ui, ui::faint);
-        hud.DrawText("Ctrl+Z/Y undo/redo, Ctrl+C/V copy/paste",
-                     12 * ui, h - 92 * ui, 11 * ui, ui::faint);
-        if (!status.empty())
-            hud.DrawText(status.substr(0, 90), left + 12 * ui, h - 24 * ui, 12 * ui,
+        if (!popup && Button(hud, 12 * ui, top + 284 * ui, left - 24 * ui, 28 * ui,
+                             "Templates")) popup = 4;
+        char snapLabel[32];
+        if (snapSize <= 0.0f)
+            std::snprintf(snapLabel, sizeof(snapLabel), "Grid snap: Off");
+        else
+            std::snprintf(snapLabel, sizeof(snapLabel), "Grid snap: %.1f", snapSize);
+        if (!popup && Button(hud, 12 * ui, top + 316 * ui, left - 24 * ui, 28 * ui,
+                             snapLabel, snapSize > 0.0f)) CycleSnap();
+
+        const float prefabHeaderY = top + 354 * ui;
+        const float prefabListY = top + 372 * ui;
+        const float prefabRowH = 24 * ui;
+        const float prefabListBottom = h - 112 * ui;
+        const int prefabRows = std::clamp(
+            static_cast<int>((prefabListBottom - prefabListY) / std::max(1.0f, prefabRowH)),
+            1, 6);
+        if (!popup && scroll != 0.0f && mouse.x >= 0 && mouse.x <= left &&
+            mouse.y >= prefabListY && mouse.y <= prefabListY + prefabRows * prefabRowH)
+            prefabScroll += scroll > 0 ? -1 : 1;
+        prefabScroll = std::clamp(prefabScroll, 0,
+            std::max(0, static_cast<int>(project.prefabs.size()) - prefabRows));
+        hud.DrawText("Prefabs", 14 * ui, prefabHeaderY, 11 * ui, ui::muted);
+        if (project.prefabs.empty())
+            hud.DrawText("Select parts and use Save prefab", 12 * ui, prefabListY + 4 * ui,
+                         10 * ui, ui::faint);
+        for (int i = 0; i < prefabRows; ++i)
+        {
+            const int index = prefabScroll + i;
+            if (index < 0 || index >= static_cast<int>(project.prefabs.size()))
+                break;
+            if (RowButton(hud, 12 * ui, prefabListY + i * prefabRowH, left - 24 * ui,
+                          prefabRowH - 4 * ui,
+                          project.prefabs[static_cast<size_t>(index)].name, false) && !popup)
+                InsertPrefab(project, index);
+        }
+        hud.DrawText("Shift/Ctrl click: multi-select", 12 * ui, h - 100 * ui, 10.5f * ui, ui::faint);
+        hud.DrawText("Right mouse: look", 12 * ui, h - 78 * ui, 10.5f * ui, ui::faint);
+        hud.DrawText("WASD fly, Q/E down/up", 12 * ui, h - 56 * ui, 10.5f * ui, ui::faint);
+        const std::string& shownStatus = noticeTimer > 0.0f ? notice : status;
+        if (!shownStatus.empty())
+            hud.DrawText(shownStatus.substr(0, 90), left + 12 * ui, h - 24 * ui, 12 * ui,
                          ui::textSoft);
 
         const float x = w - right + 12 * ui;
         hud.DrawText("Explorer", x, top + 14 * ui, 16 * ui, ui::text);
         ui::Divider(hud, x, top + 44 * ui, right - 24 * ui);
-        if (mouse.x > w - right && mouse.y < top + 196 * ui && scroll != 0)
+        if (mouse.x > w - right && mouse.y < top + 204 * ui && scroll != 0)
             first += scroll > 0 ? -1 : 1;
         first = std::clamp(first, 0, std::max(0, count() - 7));
         for (int i = first; i < count() && i < first + 7; ++i)
+        {
+            const StudioPart& part = project.parts[i];
+            std::string label = part.group.empty()
+                ? part.name
+                : "[" + part.group + "] " + part.name;
             if (RowButton(hud, x, top + (50 + (i - first) * 22) * ui, right - 24 * ui, 20 * ui,
-                          project.parts[i].name.substr(0, 30), i == selected) && !popup)
-                selected = i;
-        if (count() == 0)
-            hud.DrawText("No parts yet", x, top + 54 * ui, 12 * ui, ui::faint);
+                          label.substr(0, 34), IsSelected(i)) && !popup)
+                SelectPart(i, additiveSelect, project);
+        }
 
         float y = top + 214 * ui;
         hud.DrawText("Properties", x, y, 16 * ui, ui::text);
         ui::Divider(hud, x, y + 26 * ui, right - 24 * ui);
-        y += 38 * ui;
-        if (selected >= 0)
+        y += 34 * ui;
+        if (selected >= 0 && selected < count())
         {
             StudioPart& p = project.parts[selected];
-            hud.DrawText(p.kind, x, y, 11 * ui, ui::accent);
-            y += 20 * ui;
-            struct Group { const char* title; glm::vec3* v; float step, lo, hi; };
-            const Group groups[] = {{"Position", &p.position, .5f, -10000, 10000},
-                                    {"Size", &p.size, .5f, .05f, 1000},
-                                    {"Rotation", &p.rotation, 15, -360, 360},
-                                    {"Color", &p.color, .1f, 0, 1}};
+            std::string header = selection.size() > 1
+                ? std::to_string(selection.size()) + " parts selected"
+                : p.kind;
+            if (!p.group.empty())
+                header += "  [" + p.group + "]";
+            hud.DrawText(header.substr(0, 34), x, y, 11 * ui, ui::accent);
+            y += 18 * ui;
+            struct Group { const char* title; int field; float step, lo, hi; };
+            const Group groups[] = {{"Position", 0, .5f, -10000, 10000},
+                                    {"Size", 1, .5f, 0.05f, 1000},
+                                    {"Rotation", 2, 15, -360, 360},
+                                    {"Color", 3, .1f, 0, 1}};
+            auto valueOf = [](StudioPart& part, int field) -> glm::vec3&
+            {
+                if (field == 0) return part.position;
+                if (field == 1) return part.size;
+                if (field == 2) return part.rotation;
+                return part.color;
+            };
             for (const Group& g : groups)
             {
-                hud.DrawText(g.title, x, y, 11 * ui, ui::muted);
-                y += 18 * ui;
-                for (int a = 0; a < 3; ++a, y += 21 * ui)
+                hud.DrawText(g.title, x, y, 10.5f * ui, ui::muted);
+                y += 15 * ui;
+                for (int a = 0; a < 3; ++a, y += 17 * ui)
                 {
                     char text[32];
-                    std::snprintf(text, sizeof(text), "%c  %.2f", "XYZ"[a], (*g.v)[a]);
-                    hud.DrawText(text, x, y + 3 * ui, 12.5f * ui, ui::textSoft);
+                    const glm::vec3& primary = valueOf(p, g.field);
+                    std::snprintf(text, sizeof(text), "%c  %.2f", "XYZ"[a], primary[a]);
+                    hud.DrawText(text, x, y + 1 * ui, 12 * ui, ui::textSoft);
                     float change = 0;
-                    if (Button(hud, x + 150 * ui, y, 46 * ui, 19 * ui, "-")) change = -g.step;
-                    if (Button(hud, x + 200 * ui, y, 46 * ui, 19 * ui, "+")) change = g.step;
+                    if (Button(hud, x + 150 * ui, y, 46 * ui, 15 * ui, "-")) change = -g.step;
+                    if (Button(hud, x + 200 * ui, y, 46 * ui, 15 * ui, "+")) change = g.step;
                     if (!popup && change != 0)
                     {
                         history.Record(project);
-                        (*g.v)[a] = std::clamp((*g.v)[a] + change, g.lo, g.hi);
+                        for (int index : SelectedSorted(project))
+                        {
+                            StudioPart& target = project.parts[static_cast<size_t>(index)];
+                            glm::vec3& value = valueOf(target, g.field);
+                            value[a] = std::clamp(value[a] + change, g.lo, g.hi);
+                        }
                     }
                 }
+                y += 3 * ui;
             }
             if (p.kind == "Hazard")
             {
                 hud.DrawText("Hazard damage: " + std::to_string(p.damage),
-                             x, y + 3 * ui, 12.5f * ui, ui::textSoft);
+                             x, y, 12 * ui, ui::textSoft);
                 float change = 0.0f;
-                if (Button(hud, x + 150 * ui, y, 46 * ui, 19 * ui, "-"))
+                if (Button(hud, x + 150 * ui, y - 2 * ui, 46 * ui, 15 * ui, "-"))
                     change = -1.0f;
-                if (Button(hud, x + 200 * ui, y, 46 * ui, 19 * ui, "+"))
+                if (Button(hud, x + 200 * ui, y - 2 * ui, 46 * ui, 15 * ui, "+"))
                     change = 1.0f;
                 if (!popup && change != 0.0f)
                 {
                     history.Record(project);
-                    p.damage = std::clamp(p.damage + static_cast<int>(change), 1, 100);
+                    for (int index : SelectedSorted(project))
+                    {
+                        StudioPart& target = project.parts[static_cast<size_t>(index)];
+                        if (target.kind == "Hazard")
+                            target.damage = std::clamp(
+                                target.damage + static_cast<int>(change), 1, 100);
+                    }
                 }
+                y += 18 * ui;
             }
+            if (!popup && Button(hud, x, y, right - 24 * ui, 20 * ui, "Material: " + p.material))
+                CycleMaterial(project, 1);
+            y += 23 * ui;
+            if (!popup && Button(hud, x, y, right - 24 * ui, 20 * ui, "Texture: " + p.texture))
+                CycleTexture(project, 1);
+        }
+        else
+        {
+            hud.DrawText("Select a scene part", x, y + 8 * ui, 12 * ui, ui::muted);
         }
 
         // ---- Pop-ups (their click must not be the one that opened them) ----
@@ -441,14 +630,38 @@ struct StudioEditor
             }
             else if (popup == 4)
             {
-                if (choice(0, "Obby")) { project = CreateObbyTutorialProject(); selected = -1; popup = 0; }
-                if (choice(1, "Racing")) { project = CreateRacingTemplateProject(); selected = -1; popup = 0; }
-                if (choice(2, "Showcase")) { project = CreateShowcaseTemplateProject(); selected = -1; popup = 0; }
+                if (choice(0, "Obby"))
+                {
+                    history.Record(project);
+                    project = CreateObbyTutorialProject();
+                    ClearSelection(); prefabScroll = 0; first = 0; popup = 0;
+                    SetNotice("Loaded Obby template");
+                }
+                if (choice(1, "Racing"))
+                {
+                    history.Record(project);
+                    project = CreateRacingTemplateProject();
+                    ClearSelection(); prefabScroll = 0; first = 0; popup = 0;
+                    SetNotice("Loaded Racing template");
+                }
+                if (choice(2, "Showcase"))
+                {
+                    history.Record(project);
+                    project = CreateShowcaseTemplateProject();
+                    ClearSelection(); prefabScroll = 0; first = 0; popup = 0;
+                    SetNotice("Loaded Showcase template");
+                }
             }
             else
             {
                 if (choice(0, "Save changes", ui::Tone::Primary)) { action = Action::SaveAndExit; popup = 0; }
-                if (choice(1, "Leave, don't save", ui::Tone::Danger)) { project = saved; action = Action::Exit; popup = 0; }
+                if (choice(1, "Leave, don't save", ui::Tone::Danger))
+                {
+                    project = saved;
+                    ClearSelection();
+                    action = Action::Exit;
+                    popup = 0;
+                }
                 if (choice(2, "Cancel")) popup = 0;
             }
         }
@@ -459,17 +672,441 @@ struct StudioEditor
     }
 
 private:
-    int mode = 1, popup = 0, drag = -1, first = 0;
+    int mode = 1, popup = 0, drag = -1, first = 0, prefabScroll = 0;
     bool click = false, popupShown = false, delWasDown = false, wasLooking = false;
     bool undoWasDown = false, redoWasDown = false;
     bool copyWasDown = false, pasteWasDown = false, dragHistoryRecorded = false;
-    bool snapEnabled = false;
-    const float snapSize = 0.5f;
+    float snapSize = 0.5f;
     StudioHistory history;
+    std::vector<int> selection;
+    std::vector<int> dragIndices;
+    std::vector<glm::vec3> dragStartPositions;
+    std::vector<glm::vec3> dragStartRotations;
+    glm::vec3 dragPivot{0.0f};
+    std::string notice;
+    float noticeTimer = 0.0f;
     float loading = 0;
     float ui = 1, startValue = 0, startAngle = 0, turnSign = 1;
     glm::vec2 mouse{0}, startMouse{0}, screenAxis{0}, screen{1};
     glm::mat4 vp{1.0f};
+
+    void SetNotice(const std::string& text)
+    {
+        notice = text;
+        noticeTimer = 3.0f;
+    }
+
+    float Snap(float value) const
+    {
+        return snapSize > 0.0f ? std::round(value / snapSize) * snapSize : value;
+    }
+
+    void CycleSnap()
+    {
+        static const float sizes[] = {0.0f, 0.5f, 1.0f, 2.0f};
+        int current = 0;
+        for (int i = 0; i < 4; ++i)
+            if (sizes[i] == snapSize)
+                current = i;
+        snapSize = sizes[(current + 1) % 4];
+        if (snapSize <= 0.0f)
+            SetNotice("Grid snap off");
+        else
+        {
+            char text[32];
+            std::snprintf(text, sizeof(text), "Grid snap %.1f", snapSize);
+            SetNotice(text);
+        }
+    }
+
+    bool IsSelected(int index) const
+    {
+        return std::find(selection.begin(), selection.end(), index) != selection.end();
+    }
+
+    std::vector<int> SelectedSorted(const StudioProject& project) const
+    {
+        std::vector<int> result;
+        const int total = static_cast<int>(project.parts.size());
+        for (int index : selection)
+        {
+            if (index >= 0 && index < total &&
+                std::find(result.begin(), result.end(), index) == result.end())
+                result.push_back(index);
+        }
+        if (result.empty() && selected >= 0 && selected < total)
+            result.push_back(selected);
+        std::sort(result.begin(), result.end());
+        return result;
+    }
+
+    void NormalizeSelection(const StudioProject& project)
+    {
+        const int total = static_cast<int>(project.parts.size());
+        std::vector<int> valid;
+        for (int index : selection)
+        {
+            if (index >= 0 && index < total &&
+                std::find(valid.begin(), valid.end(), index) == valid.end())
+                valid.push_back(index);
+        }
+        std::sort(valid.begin(), valid.end());
+        selection = std::move(valid);
+        if (selected < 0 || selected >= total)
+            selected = selection.empty() ? -1 : selection.back();
+        else if (selection.empty())
+            selection.push_back(selected);
+        else if (!IsSelected(selected))
+        {
+            selection.push_back(selected);
+            std::sort(selection.begin(), selection.end());
+        }
+    }
+
+    void ToggleSelect(int index)
+    {
+        auto found = std::find(selection.begin(), selection.end(), index);
+        if (found != selection.end())
+        {
+            selection.erase(found);
+            if (selected == index)
+                selected = selection.empty() ? -1 : selection.back();
+        }
+        else
+        {
+            selection.push_back(index);
+            std::sort(selection.begin(), selection.end());
+            selected = index;
+        }
+        drag = -1;
+    }
+
+    void SelectPart(int index, bool additive, const StudioProject& project)
+    {
+        if (index < 0 || index >= static_cast<int>(project.parts.size()))
+        {
+            if (!additive)
+                ClearSelection();
+            else
+                selected = selection.empty() ? -1 : selection.back();
+            return;
+        }
+        if (additive)
+        {
+            ToggleSelect(index);
+            return;
+        }
+        const StudioPart& part = project.parts[static_cast<size_t>(index)];
+        std::vector<int> target;
+        if (!part.group.empty())
+        {
+            for (int i = 0; i < static_cast<int>(project.parts.size()); ++i)
+                if (project.parts[static_cast<size_t>(i)].group == part.group)
+                    target.push_back(i);
+        }
+        if (target.empty())
+            target.push_back(index);
+        selection = std::move(target);
+        selected = index;
+        drag = -1;
+    }
+
+    bool CopySelection(const StudioProject& project)
+    {
+        std::vector<int> indices = SelectedSorted(project);
+        return !indices.empty() && history.Copy(project, indices);
+    }
+
+    void SnapHorizontal(glm::vec3& position) const
+    {
+        position.x = Snap(position.x);
+        position.z = Snap(position.z);
+    }
+
+    void PasteClipboard(StudioProject& project)
+    {
+        if (!history.CanPaste(project))
+        {
+            SetNotice("There is no room for more parts");
+            return;
+        }
+        history.Record(project);
+        std::vector<int> pasted = history.Paste(project);
+        for (int index : pasted)
+        {
+            if (index < 0 || index >= static_cast<int>(project.parts.size()))
+                continue;
+            SnapHorizontal(project.parts[static_cast<size_t>(index)].position);
+        }
+        selection = pasted;
+        selected = pasted.empty() ? -1 : pasted.back();
+        drag = -1;
+        if (!pasted.empty())
+            SetNotice("Pasted " + std::to_string(pasted.size()) + " parts");
+    }
+
+    void DuplicateSelection(StudioProject& project)
+    {
+        if (SelectedSorted(project).empty())
+            return;
+        if (!CopySelection(project))
+            return;
+        PasteClipboard(project);
+    }
+
+    void DeleteSelection(StudioProject& project)
+    {
+        std::vector<int> indices = SelectedSorted(project);
+        if (indices.empty())
+            return;
+        history.Record(project);
+        for (auto it = indices.rbegin(); it != indices.rend(); ++it)
+        {
+            if (*it >= 0 && *it < static_cast<int>(project.parts.size()))
+                project.parts.erase(project.parts.begin() + *it);
+        }
+        ClearSelection();
+        SetNotice("Deleted selection");
+    }
+
+    static std::string UniqueGroupName(const StudioProject& project, const std::string& base,
+                                       bool allowExact = false)
+    {
+        auto inUse = [&](const std::string& name)
+        {
+            return std::any_of(project.parts.begin(), project.parts.end(),
+                               [&](const StudioPart& part) { return part.group == name; });
+        };
+        const std::string root = base.empty() ? "Group" : base;
+        const std::string trimmed = root.substr(0, 48);
+        if (allowExact && !trimmed.empty() && !inUse(trimmed))
+            return trimmed;
+        const int start = allowExact && !trimmed.empty() ? 2 : 1;
+        for (int number = start; number < 100000; ++number)
+        {
+            const std::string suffix = std::to_string(number);
+            const std::string candidate = root.substr(
+                0, suffix.size() < 48 ? 48 - suffix.size() : 40) + suffix;
+            if (!inUse(candidate))
+                return candidate;
+        }
+        return "Group";
+    }
+
+    static std::string PrefabUniqueName(const StudioProject& project,
+                                        const std::string& base, bool numbered)
+    {
+        auto inUse = [&](const std::string& name)
+        {
+            return std::any_of(project.prefabs.begin(), project.prefabs.end(),
+                               [&](const StudioPrefab& prefab) { return prefab.name == name; });
+        };
+        const std::string trimmed = base.substr(0, 48);
+        if (!numbered && !trimmed.empty() && !inUse(trimmed))
+            return trimmed;
+        const std::string root = base.empty() ? "Prefab" : base;
+        for (int number = 1; number < 100000; ++number)
+        {
+            const std::string suffix = std::to_string(number);
+            const std::string candidate = root.substr(
+                0, suffix.size() < 48 ? 48 - suffix.size() : 40) + suffix;
+            if (!inUse(candidate))
+                return candidate;
+        }
+        return "Prefab";
+    }
+
+    void GroupSelection(StudioProject& project, bool group)
+    {
+        std::vector<int> indices = SelectedSorted(project);
+        if (indices.empty())
+        {
+            SetNotice("Select parts first");
+            return;
+        }
+        if (group && indices.size() < 2)
+        {
+            SetNotice("Select at least two parts to group");
+            return;
+        }
+        if (!group)
+        {
+            const bool anyGrouped = std::any_of(indices.begin(), indices.end(),
+                [&](int index) { return !project.parts[static_cast<size_t>(index)].group.empty(); });
+            if (!anyGrouped)
+            {
+                SetNotice("Selection is not grouped");
+                return;
+            }
+            history.Record(project);
+            for (int index : indices)
+                project.parts[static_cast<size_t>(index)].group.clear();
+            SetNotice("Ungrouped selection");
+            return;
+        }
+        const std::string name = UniqueGroupName(project, "Group");
+        history.Record(project);
+        for (int index : indices)
+            project.parts[static_cast<size_t>(index)].group = name;
+        SetNotice("Grouped as " + name);
+    }
+
+    void SavePrefab(StudioProject& project)
+    {
+        std::vector<int> indices = SelectedSorted(project);
+        if (indices.empty())
+        {
+            SetNotice("Select parts to save as a prefab");
+            return;
+        }
+        if (indices.size() > 64)
+        {
+            SetNotice("A prefab can hold at most 64 parts");
+            return;
+        }
+        if (project.prefabs.size() >= 24)
+        {
+            SetNotice("The project has the maximum of 24 prefabs");
+            return;
+        }
+        std::string commonGroup = project.parts[static_cast<size_t>(indices[0])].group;
+        if (!commonGroup.empty())
+        {
+            for (int index : indices)
+                if (project.parts[static_cast<size_t>(index)].group != commonGroup)
+                {
+                    commonGroup.clear();
+                    break;
+                }
+        }
+        const std::string baseName = commonGroup.empty() ? "Prefab" : commonGroup;
+        const std::string name = PrefabUniqueName(project, baseName, commonGroup.empty());
+        StudioPrefab prefab;
+        prefab.name = name;
+        const glm::vec3 anchor = project.parts[static_cast<size_t>(indices[0])].position;
+        for (int index : indices)
+        {
+            StudioPart part = project.parts[static_cast<size_t>(index)];
+            part.position -= anchor;
+            prefab.parts.push_back(std::move(part));
+        }
+        history.Record(project);
+        project.prefabs.push_back(std::move(prefab));
+        SetNotice("Saved prefab " + name);
+    }
+
+    static std::string UniquePartName(const StudioProject& project, std::string base)
+    {
+        if (base.empty())
+            base = "Part";
+        base = base.substr(0, 40);
+        auto inUse = [&](const std::string& name)
+        {
+            return std::any_of(project.parts.begin(), project.parts.end(),
+                               [&](const StudioPart& part) { return part.name == name; });
+        };
+        if (base.size() <= 48 && !inUse(base))
+            return base;
+        for (int number = 2; number < 100000; ++number)
+        {
+            const std::string suffix = "_" + std::to_string(number);
+            const std::string candidate = base.substr(
+                0, suffix.size() < 48 ? 48 - suffix.size() : 40) + suffix;
+            if (!inUse(candidate))
+                return candidate;
+        }
+        return base;
+    }
+
+    void InsertPrefab(StudioProject& project, int prefabIndex)
+    {
+        if (prefabIndex < 0 || prefabIndex >= static_cast<int>(project.prefabs.size()))
+            return;
+        const StudioPrefab prefab = project.prefabs[static_cast<size_t>(prefabIndex)];
+        if (prefab.parts.empty())
+            return;
+        if (project.parts.size() + prefab.parts.size() > 256)
+        {
+            SetNotice("There is no room for this prefab (256-part limit)");
+            return;
+        }
+        history.Record(project);
+        glm::vec3 target = camera.position + camera.Forward() * 10.0f;
+        SnapHorizontal(target);
+        target.y = std::max(0.5f, target.y);
+        const std::string groupName = UniqueGroupName(project, prefab.name, true);
+        std::vector<int> inserted;
+        for (const StudioPart& source : prefab.parts)
+        {
+            StudioPart part = source;
+            part.name = UniquePartName(project, source.name);
+            part.position += target;
+            part.position.x = std::clamp(part.position.x, -10000.0f, 10000.0f);
+            part.position.y = std::clamp(part.position.y, -10000.0f, 10000.0f);
+            part.position.z = std::clamp(part.position.z, -10000.0f, 10000.0f);
+            part.group = groupName;
+            project.parts.push_back(std::move(part));
+            inserted.push_back(static_cast<int>(project.parts.size()) - 1);
+        }
+        selection = inserted;
+        selected = inserted.empty() ? -1 : inserted.back();
+        drag = -1;
+        SetNotice("Inserted prefab " + prefab.name);
+    }
+
+    static const std::vector<std::string>& Materials()
+    {
+        static const std::vector<std::string> materials = {
+            "Plastic", "Metal", "Neon", "Rubber", "Wood", "Stone"};
+        return materials;
+    }
+
+    static const std::vector<std::string>& Textures()
+    {
+        static const std::vector<std::string> textures = {
+            "None", "Checker", "Stripes", "Bricks", "Tiles", "Wood"};
+        return textures;
+    }
+
+    void CycleMaterial(StudioProject& project, int direction)
+    {
+        std::vector<int> indices = SelectedSorted(project);
+        if (indices.empty())
+            return;
+        const int primaryIndex = selected >= 0 && selected < static_cast<int>(project.parts.size())
+            ? selected : indices.back();
+        const StudioPart& primary = project.parts[static_cast<size_t>(primaryIndex)];
+        const std::vector<std::string>& values = Materials();
+        auto found = std::find(values.begin(), values.end(), primary.material);
+        const int current = found == values.end()
+            ? 0 : static_cast<int>(found - values.begin());
+        const int next = (current + direction + static_cast<int>(values.size())) %
+                         static_cast<int>(values.size());
+        history.Record(project);
+        for (int index : indices)
+            project.parts[static_cast<size_t>(index)].material = values[static_cast<size_t>(next)];
+        SetNotice("Material: " + values[static_cast<size_t>(next)]);
+    }
+
+    void CycleTexture(StudioProject& project, int direction)
+    {
+        std::vector<int> indices = SelectedSorted(project);
+        if (indices.empty())
+            return;
+        const int primaryIndex = selected >= 0 && selected < static_cast<int>(project.parts.size())
+            ? selected : indices.back();
+        const StudioPart& primary = project.parts[static_cast<size_t>(primaryIndex)];
+        const std::vector<std::string>& values = Textures();
+        auto found = std::find(values.begin(), values.end(), primary.texture);
+        const int current = found == values.end()
+            ? 0 : static_cast<int>(found - values.begin());
+        const int next = (current + direction + static_cast<int>(values.size())) %
+                         static_cast<int>(values.size());
+        history.Record(project);
+        for (int index : indices)
+            project.parts[static_cast<size_t>(index)].texture = values[static_cast<size_t>(next)];
+        SetNotice("Texture: " + values[static_cast<size_t>(next)]);
+    }
 
     bool Button(Hud& hud, float x, float y, float w, float h, const std::string& label,
                 bool on = false, ui::Tone tone = ui::Tone::Normal)
@@ -480,7 +1117,7 @@ private:
         return over && click;
     }
 
-    // Left-aligned row used by the Explorer list (keeps long part names readable).
+    // Left-aligned row used by the Explorer and Prefabs lists (keeps long names readable).
     bool RowButton(Hud& hud, float x, float y, float w, float h, const std::string& label, bool on)
     {
         const bool over = mouse.x >= x && mouse.x <= x + w && mouse.y >= y && mouse.y <= y + h;

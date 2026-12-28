@@ -188,6 +188,128 @@ with tempfile.TemporaryDirectory(prefix="klyro-logic-test-") as data_dir:
         assert status == 200 and joined4["sceneRevision"] == 6, (status, joined4)
         request(base, f"/api/v1/games/{game_id}/leave", "POST", {}, owner)
         request(base, f"/api/v1/games/{game_id}/leave", "POST", {}, guest)
+
+        # Player events, repeating timers, use events, and round resets.
+        status, game = request(base, "/api/v1/games", "POST",
+                               {"name": "Logic Events", "genre": "Studio", "maxPlayers": 4}, owner)
+        assert status == 201, (status, game)
+        event_game_id = game["id"]
+        event_script = "\n".join([
+            'function("joined")',
+            'giveCoins(5)',
+            'setTeam("Red")',
+            'print("joined")',
+            'end()',
+            'function("left")',
+            'print("left")',
+            'end()',
+            'function("loop")',
+            'giveCoins(1)',
+            'end()',
+            'function("pressed")',
+            'giveCoins(10)',
+            'setHealth(40)',
+            'teleport(1, 2, 3)',
+            'print("pressed")',
+            'end()',
+            'function("finish")',
+            'endRound()',
+            'end()',
+            'onJoin("joined")',
+            'onLeave("left")',
+            'every(0.2, "loop")',
+            'onUse("Button", "pressed")',
+            'onClick("Finish", "finish")',
+            'print("start")',
+        ])
+        def event_project(text):
+            return {
+                "version": 1, "name": "Logic Events", "description": "", "script": text,
+                "parts": [
+                    {"name": "Spawn", "position": [0, 0, 0], "size": [4, 1, 4],
+                     "rotation": [0, 0, 0], "color": [0.2, 0.7, 0.3], "kind": "Spawn",
+                     "damage": 0, "material": "Plastic", "texture": "None", "group": ""},
+                    {"name": "Button", "position": [3, 1, 0], "size": [2, 2, 2],
+                     "rotation": [0, 0, 0], "color": [0.8, 0.3, 0.2], "kind": "Part",
+                     "damage": 0, "material": "Neon", "texture": "Checker", "group": ""},
+                    {"name": "Finish", "position": [-3, 1, 0], "size": [2, 2, 2],
+                     "rotation": [0, 0, 0], "color": [0.9, 0.8, 0.2], "kind": "Part",
+                     "damage": 0, "material": "Metal", "texture": "None", "group": ""},
+                ],
+                "prefabs": [],
+            }
+        status, saved = request(base, f"/api/v1/games/{event_game_id}/project", "PUT",
+                                {"project": event_project(event_script)}, owner)
+        assert status == 200, (status, saved)
+        bad_event_script = 'function("bad")\nend()\nonClick("Missing", "bad")\n'
+        status, bad = request(base, f"/api/v1/games/{event_game_id}/project", "PUT",
+                              {"project": event_project(bad_event_script)}, owner)
+        assert status == 400 and "KlyroScript" in bad.get("error", ""), (status, bad)
+
+        status, event_join = request(base, f"/api/v1/games/{event_game_id}/join", "POST", {}, owner)
+        assert status == 200, (status, event_join)
+        assert event_join["playerState"] == {"coins": 5, "health": 100, "team": "Red"}, event_join
+        assert event_join["round"] == 1, event_join
+        assert "teleport" not in event_join, event_join
+        button = next(p for p in event_join["scene"]["parts"] if p["name"] == "Button")
+        assert button["material"] == "Neon" and button["texture"] == "Checker", button
+        assert button["group"] == "", button
+
+        event_conn, event_stream = open_stream(
+            port, f"/api/v1/games/{event_game_id}/events", owner)
+        assert event_stream.status == 200, event_stream.status
+        state = read_state(event_stream)
+        start_logs = [log["text"] for log in state.get("logs", [])]
+        assert start_logs == ["start", "joined"], (start_logs, state)
+        assert state["playerState"] == {"coins": 5, "health": 100, "team": "Red"}, state
+
+        # The repeating timer adds a coin to players in the room.
+        state = read_state(event_stream, lambda item: item.get("playerState", {}).get("coins", 0) >= 6)
+        assert state["playerState"]["team"] == "Red", state
+        assert state["sceneRevision"] == 2, state
+
+        status, guest_join = request(base, f"/api/v1/games/{event_game_id}/join", "POST", {}, guest)
+        assert status == 200, (status, guest_join)
+        assert guest_join["playerState"]["coins"] == 5, guest_join
+        state = read_state(event_stream, lambda item: len(item["players"]) == 2)
+        assert state["playerState"]["team"] == "Red", state
+
+        # Clicking the Button part runs onUse for the player and sends effects.
+        status, used = request(base, f"/api/v1/games/{event_game_id}/use", "POST",
+                               {"part": "Button"}, owner)
+        assert status == 200 and used.get("used") is True, (status, used)
+        state = read_state(event_stream, lambda item: any(
+            log["text"] == "pressed" for log in item.get("logs", [])))
+        assert state["playerState"]["health"] == 40, state
+        assert state["playerState"]["team"] == "Red", state
+        assert state["playerState"]["coins"] >= 16, state
+        assert state["teleport"] == [1, 2, 3], state
+        status, missing = request(base, f"/api/v1/games/{event_game_id}/use", "POST",
+                                  {"part": "Missing"}, owner)
+        assert status == 404, (status, missing)
+
+        # Leave events print for the remaining player.
+        status, _ = request(base, f"/api/v1/games/{event_game_id}/leave", "POST", {}, guest)
+        assert status == 200, status
+        state = read_state(event_stream, lambda item: len(item["players"]) == 1)
+        assert any(log["text"] == "left" for log in state.get("logs", [])), state
+
+        # onClick calls endRound(), which resets the scene, logs, and player state.
+        status, used = request(base, f"/api/v1/games/{event_game_id}/use", "POST",
+                               {"part": "Finish"}, owner)
+        assert status == 200 and used.get("used") is True, (status, used)
+        state = read_state(event_stream, lambda item: any(
+            log["text"] == "Round ended" for log in item.get("logs", [])))
+        texts = [log["text"] for log in state.get("logs", [])]
+        assert "Round ended" in texts and "start" in texts, (texts, state)
+        assert state["sceneRevision"] == 3, state
+        assert state["playerState"]["health"] == 100, state
+        assert state["playerState"]["team"] == "", state
+        assert state["playerState"]["coins"] <= 1, state
+        assert state["round"] == 2, state
+
+        request(base, f"/api/v1/games/{event_game_id}/leave", "POST", {}, owner)
+        event_conn.close()
         print("GAME_LOGIC_TEST_OK")
     finally:
         process.terminate()
