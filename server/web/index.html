@@ -163,6 +163,9 @@
     .game-dialog-cta h3 { margin: 0; font-size: 15px; letter-spacing: -.02em; }
     .game-dialog-cta p { margin: 6px 0 0; color: var(--muted); font-size: 12px; line-height: 1.65; }
     .game-dialog-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+    .game-share { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 14px; color: #c4c7bb; font-size: 12px; }
+    .game-share[hidden] { display: none; }
+    .game-share strong { color: var(--lime); font: 600 13px ui-monospace, SFMono-Regular, Consolas, monospace; letter-spacing: .08em; }
 
     .about { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; }
     .about-card { padding: 25px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
@@ -323,6 +326,10 @@
           <h3>Play in the Klyro app</h3>
           <p>Klyro worlds run in the desktop app for Windows. Download it, sign in, and open this world from Discover to play with friends.</p>
         </div>
+        <div class="game-share" id="game-share" hidden>
+          <span>Join code: <strong id="game-code"></strong></span>
+          <button class="button button-secondary" id="copy-game-code" type="button">Copy code</button>
+        </div>
         <div class="game-dialog-actions">
           <a class="button button-primary" href="https://github.com/klyroX101010/Klyro/releases" target="_blank" rel="noopener noreferrer">Download for desktop <span aria-hidden="true">↗</span></a>
           <button class="button button-secondary" id="game-dialog-done" type="button">Close</button>
@@ -350,6 +357,9 @@
     const gameDialogGenre = document.getElementById("game-dialog-genre");
     const gameDialogDescription = document.getElementById("game-dialog-description");
     const gameDialogStats = document.getElementById("game-dialog-stats");
+    const gameDialogShare = document.getElementById("game-share");
+    const gameDialogCode = document.getElementById("game-code");
+    const copyGameCodeButton = document.getElementById("copy-game-code");
     let gameDialogTrigger = null;
     let searchTimer;
     let requestId = 0;
@@ -395,6 +405,9 @@
       if (Number.isFinite(maxPlayers) && maxPlayers > 0) {
         addStat(gameDialogStats, "Up to " + formatCount(maxPlayers), "players per world");
       }
+      const shareCode = String(game.shareCode || "");
+      gameDialogCode.textContent = shareCode;
+      gameDialogShare.hidden = !shareCode;
       gameDialogTrigger = trigger || null;
       if (typeof gameDialog.showModal === "function") gameDialog.showModal();
       else gameDialog.setAttribute("open", "");
@@ -504,10 +517,52 @@
       if (gameDialogTrigger) gameDialogTrigger.focus();
       gameDialogTrigger = null;
     });
+    copyGameCodeButton.addEventListener("click", async () => {
+      const code = gameDialogCode.textContent || "";
+      if (!code) return;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(code);
+          copyGameCodeButton.textContent = "Copied";
+          window.setTimeout(() => { copyGameCodeButton.textContent = "Copy code"; }, 1500);
+        } else {
+          window.prompt("Copy join code", code);
+        }
+      } catch (error) {
+        window.prompt("Copy join code", code);
+      }
+    });
+
+    async function openSharedGame(rawCode) {
+      const code = String(rawCode || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+      if (!code) {
+        showState("That join code is invalid.", false);
+        return;
+      }
+      showState("Loading shared world…", false);
+      try {
+        const response = await fetch("/api/v1/games/code/" + encodeURIComponent(code), {
+          headers: { Accept: "application/json" },
+        });
+        if (!response.ok) throw new Error("Shared game request failed with status " + response.status);
+        const payload = await response.json();
+        const game = payload && payload.game;
+        if (!game || !game.id) throw new Error("Shared game response was invalid");
+        openGameDialog(game, null);
+        loadGames("");
+      } catch (error) {
+        showState("Could not find a world with that join code. Check the link and try again.", false);
+        console.error("Could not load shared Klyro game:", error);
+      }
+    }
+
     document.getElementById("game-dialog-close").addEventListener("click", closeGameDialog);
     document.getElementById("game-dialog-done").addEventListener("click", closeGameDialog);
     document.getElementById("refresh-games").addEventListener("click", () => loadGames(search.value.trim()));
-    loadGames("");
+    const sharedPath = window.location.pathname.match(/^\/game\/([A-Za-z0-9]+)\/?$/);
+    const sharedCode = sharedPath ? sharedPath[1] : new URLSearchParams(window.location.search).get("game");
+    if (sharedCode) openSharedGame(sharedCode);
+    else loadGames("");
   </script>
 </body>
 </html>

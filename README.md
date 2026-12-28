@@ -21,7 +21,7 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - KlyroScript, a bounded Lua-inspired language for building and changing scene parts, handling player events, and changing coins, health, teams, teleports, and rounds
 - Roblox-style Klyro homepage with navigation, sidebar, recommended game cards, search, genre filter, Popular/New/Top rated sorting, and click-to-launch games
 - Five-point game ratings, favorites, and report buttons on dashboard game rows, plus player and game reports for moderator review
-- Interactive desktop pages for messaging, friends, avatar colors, inventory and groups
+- Game sharing and social play: every game has an 8-character share code and a `/game/:code` web link, the Friends page shows friends who are in a game with a Join button, a join-code field opens shared or private games, and Studio, Create, and the pause menu copy the game link
 - Account system with login, signup, logout, profile, inventory, friends, groups, messages, economy, and game discovery API support
 - Coin economy: play rewards, a seeded Marketplace catalog with coin prices, and per-game passes that unlock speed and jump perks
 - Crash log upload: reports from a crash or error are sent on the next start, and admins can list them
@@ -233,7 +233,7 @@ release branch with pull requests and the validation check.
 | Browser accounts and captcha | `GET /login`, `GET /signup`, `GET /auth.js`, `GET /klyro-captcha.js`, `POST /api/v1/auth/web/signup`, `POST /api/v1/auth/web/login`, `GET /api/v1/captcha/config`, `GET /api/v1/captcha/challenge`, `POST /api/v1/captcha/verify`, `POST /api/v1/captcha/score`, `POST /api/v1/captcha/token/verify`, `POST /api/v1/captcha/siteverify`, `GET/PUT/POST/PATCH /api/v1/admin/captcha`, `GET /api/v1/admin/captcha/verdicts`, `POST /api/v1/admin/captcha/rotate-secret` |
 | Captcha compatibility | `GET /api/pow/challenge`, `POST /api/verify`, `POST /api/score`, `POST /api/token/verify`, `POST /siteverify`, `POST /turnstile/v0/siteverify`, `POST /recaptcha/api/siteverify`, widget script aliases `GET /turnstile/v0/api.js`, `GET /1/api.js`, `GET /recaptcha/api.js` |
 | Users | `GET /api/v1/users`, `GET/PATCH /api/v1/users/:id`, `GET /api/v1/users/me` |
-| Games | `GET/POST /api/v1/games`, `GET/PATCH/DELETE /api/v1/games/:id`, `POST /api/v1/games/:id/visit`, `POST /api/v1/games/:id/join`, `POST /api/v1/games/:id/sync`, `POST /api/v1/games/:id/use`, `POST /api/v1/games/:id/leave`, `GET /api/v1/games/:id/events` |
+| Games | `GET/POST /api/v1/games`, `GET/PATCH/DELETE /api/v1/games/:id`, `GET /api/v1/games/code/:code`, `GET /game/:code`, `POST /api/v1/games/:id/visit`, `POST /api/v1/games/:id/join`, `POST /api/v1/games/:id/sync`, `POST /api/v1/games/:id/use`, `POST /api/v1/games/:id/leave`, `GET /api/v1/games/:id/events` |
 | Studio projects | `GET/PUT /api/v1/games/:id/project` |
 | Assets | `GET/POST /api/v1/assets`, `POST /api/v1/assets/:id/upload`, `POST /api/v1/assets/:id/purchase`, `GET /assets/:key` |
 | Friends | `GET /api/v1/friends`, `GET /api/v1/friends/requests`, `POST /api/v1/friends/:id`, `POST /api/v1/friends/:id/accept` |
@@ -289,6 +289,14 @@ relies on an undocumented Windows stack offset.
 
 The C++ server preserves the existing API contracts, including the shared
 `join`, `sync`, and `leave` game-room endpoints used for multiplayer presence.
+Game listings include a `shareCode` and `shareLink`. `GET /api/v1/games/code/:code`
+looks up a game by its case-insensitive share code, and the web page at
+`/game/:code` opens that game. `POST /api/v1/games/:id/join` accepts `{"code"}` to
+join a private game from its share code. `GET /api/v1/friends` includes a
+`currentGame` object when a friend is active in a room, so the client can join
+the friend. The desktop client copies the full game link from Studio, Create, and
+the pause menu, and it shows a join-code field on the Friends page.
+
 `GET /api/v1/games/:id/events` is a Server-Sent Events stream for an active room
 member. It sends the current player list and nearby proximity messages, then
 sends a new `state` event when players join, move, leave, use a part, trigger a

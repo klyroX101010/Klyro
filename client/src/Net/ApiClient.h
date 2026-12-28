@@ -33,6 +33,8 @@ struct KlyroGame
     std::string creatorName;
     bool isFeatured = false;
     long long weeklyVisits = 0;
+    std::string shareCode;
+    std::string shareLink;
     std::string createdAt;
 };
 
@@ -57,6 +59,8 @@ public:
     ApiResult Logout();
     ApiResult FetchMe();
     ApiResult FetchGames();
+    ApiResult FetchGame(long long gameId);
+    ApiResult FetchGameByCode(const std::string& code);
     ApiResult RateGame(long long gameId, int rating);
     ApiResult ToggleGameFavorite(long long gameId);
     ApiResult SubmitReport(const std::string& targetType, long long targetId,
@@ -68,7 +72,7 @@ public:
     ApiResult FetchGameProject(long long gameId);
     ApiResult SaveGameProject(long long gameId, const nlohmann::json& project);
     ApiResult VisitGame(long long gameId);
-    ApiResult JoinGame(long long gameId);
+    ApiResult JoinGame(long long gameId, const std::string& shareCode = {});
     ApiResult SyncGame(long long gameId, float x, float y, float z, float yaw);
     ApiResult UseGamePart(long long gameId, const std::string& part);
     ApiResult StreamGameEvents(long long gameId, const std::atomic<bool>& stop,
@@ -104,6 +108,7 @@ public:
     ApiResult CreateGame(const std::string& name, const std::string& description,
                          const std::string& genre = "Custom");
 
+    std::string WebUrl(const std::string& url) const;
     bool IsLoggedIn() const { return !m_Token.empty(); }
     const std::string& Token() const { return m_Token; }
     void SetSessionToken(std::string token) { m_Token = std::move(token); }

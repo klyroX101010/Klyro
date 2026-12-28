@@ -74,6 +74,7 @@ with tempfile.TemporaryDirectory(prefix="klyro-logic-test-") as data_dir:
             raise RuntimeError("server not healthy")
 
         tokens = ["a" * 64, "b" * 64]
+        user_ids = []
         connection = sqlite3.connect(db_path)
         now = "2026-12-27T00:00:00.000Z"
         for index, (name, token) in enumerate(zip(("logic_owner", "logic_guest"), tokens)):
@@ -83,6 +84,7 @@ with tempfile.TemporaryDirectory(prefix="klyro-logic-test-") as data_dir:
                 (name, name, "admin" if index == 0 else "user", now),
             )
             uid = connection.execute("SELECT id FROM users WHERE username = ?", (name,)).fetchone()[0]
+            user_ids.append(uid)
             connection.execute(
                 "INSERT INTO sessions(token_hash, user_id, expires_at, created_at) VALUES(?, ?, ?, ?)",
                 (hashlib.sha256(token.encode()).hexdigest(), uid, "2099-01-01T00:00:00.000Z", now),
@@ -95,6 +97,27 @@ with tempfile.TemporaryDirectory(prefix="klyro-logic-test-") as data_dir:
                                {"name": "Logic Test", "genre": "Studio", "maxPlayers": 4}, owner)
         assert status == 201, (status, game)
         game_id = game["id"]
+        share_code = game.get("shareCode", "")
+        assert len(share_code) == 8 and share_code.isalnum(), game
+        assert share_code == share_code.upper(), game
+        assert game.get("shareLink") == "https://klyro.test/game/" + share_code, game
+
+        status, listing = request(base, "/api/v1/games")
+        assert status == 200, (status, listing)
+        listed = next(item for item in listing["games"] if item["id"] == game_id)
+        assert listed.get("shareCode") == share_code, listed
+        assert listed.get("shareLink") == game.get("shareLink"), listed
+
+        status, looked_up = request(base, "/api/v1/games/code/" + share_code.lower())
+        assert status == 200 and looked_up["game"]["id"] == game_id, (status, looked_up)
+        assert looked_up["game"]["shareLink"] == game.get("shareLink"), looked_up
+        status, missing_code = request(base, "/api/v1/games/code/ZZZZZZZZ")
+        assert status == 404, (status, missing_code)
+        with urllib.request.urlopen(base + "/game/" + share_code, timeout=5) as page:
+            shared_page = page.read().decode()
+            assert page.status == 200 and "game-code" in shared_page, page.status
+        status, api_index = request(base, "/api/v1")
+        assert api_index["gameShare"]["code"] == "/api/v1/games/code/:code", api_index
 
         script = "\n".join([
             'after(1, "moveDoor")',
@@ -310,6 +333,45 @@ with tempfile.TemporaryDirectory(prefix="klyro-logic-test-") as data_dir:
 
         request(base, f"/api/v1/games/{event_game_id}/leave", "POST", {}, owner)
         event_conn.close()
+
+        # Share codes open private games, and friends can see a joinable game.
+        owner_id, guest_id = user_ids
+        status, requested = request(base, f"/api/v1/friends/{guest_id}", "POST", {}, owner)
+        assert status in (200, 201), (status, requested)
+        status, accepted = request(base, f"/api/v1/friends/{owner_id}/accept", "POST", {}, guest)
+        assert status == 200, (status, accepted)
+        status, friends_before = request(base, "/api/v1/friends", token=owner)
+        assert status == 200, (status, friends_before)
+        guest_entry = next(item for item in friends_before["friends"] if item["id"] == guest_id)
+        assert guest_entry.get("currentGame") is None, guest_entry
+
+        status, private_game = request(
+            base, "/api/v1/games", "POST",
+            {"name": "Private Share", "genre": "Studio", "maxPlayers": 4, "isPrivate": True},
+            owner,
+        )
+        assert status == 201, (status, private_game)
+        private_id = private_game["id"]
+        private_code = private_game["shareCode"]
+        status, denied = request(base, f"/api/v1/games/{private_id}/join", "POST", {}, guest)
+        assert status == 404, (status, denied)
+        status, joined_private = request(
+            base, f"/api/v1/games/{private_id}/join", "POST",
+            {"code": private_code.lower()}, guest,
+        )
+        assert status == 200 and joined_private.get("shareCode") == private_code, (status, joined_private)
+        status, friends_playing = request(base, "/api/v1/friends", token=owner)
+        assert status == 200, (status, friends_playing)
+        guest_entry = next(item for item in friends_playing["friends"] if item["id"] == guest_id)
+        assert guest_entry["currentGame"]["id"] == private_id, guest_entry
+        assert guest_entry["currentGame"]["name"] == "Private Share", guest_entry
+        assert guest_entry["currentGame"]["shareCode"] == private_code, guest_entry
+        request(base, f"/api/v1/games/{private_id}/leave", "POST", {}, guest)
+        status, friends_after = request(base, "/api/v1/friends", token=owner)
+        assert status == 200, (status, friends_after)
+        guest_entry = next(item for item in friends_after["friends"] if item["id"] == guest_id)
+        assert guest_entry.get("currentGame") is None, guest_entry
+
         print("GAME_LOGIC_TEST_OK")
     finally:
         process.terminate()
