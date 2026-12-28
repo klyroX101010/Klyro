@@ -369,7 +369,7 @@ GameRealtimeState ReadGameRealtimeState(Database& db, GameLogic& gameLogic,
     Json payload = {{"gameId", gameId},
                     {"players", GamePlayers(db, gameId, since)},
                     {"messages", messages}};
-    gameLogic.FillRealtimeState(gameId, knownSceneRevision, afterLogId, payload);
+    gameLogic.FillRealtimeState(gameId, userId, knownSceneRevision, afterLogId, payload);
     return {true, std::move(payload)};
 }
 
@@ -1116,6 +1116,7 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             {"games", "/api/v1/games"},
             {"gameRooms", {{"join", "/api/v1/games/:id/join"},
                            {"sync", "/api/v1/games/:id/sync"},
+                           {"use", "/api/v1/games/:id/use"},
                            {"leave", "/api/v1/games/:id/leave"},
                            {"events", "/api/v1/games/:id/events"}}},
             {"assets", "/api/v1/assets"},
@@ -1812,9 +1813,9 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             return;
         }
         const std::string project = body["project"].dump();
-        if (project.size() > 262144)
+        if (project.size() > 524288)
         {
-            Error(response, 413, "Studio project exceeds the 256 KB limit");
+            Error(response, 413, "Studio project exceeds the 512 KB limit");
             return;
         }
         const std::string updatedAt = Now();
@@ -2006,7 +2007,7 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             Error(response, 409, "Game server is full");
             return;
         }
-        gameLogic.PlayerJoined(*id, auth.id);
+        (void)gameLogic.PlayerJoined(*id, auth.id);
         db.Execute("INSERT INTO game_visits(user_id, game_id, visited_at) VALUES(?, ?, ?) "
                    "ON CONFLICT(user_id, game_id) DO UPDATE SET visited_at = excluded.visited_at",
                    auth.id, *id, now);
@@ -2018,7 +2019,7 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
                                     {"maxPlayers", game.value("max_players", 50)},
                                     {"playerCount", players.size()}}},
                         {"players", players}};
-        gameLogic.FillJoinState(*id, payload);
+        gameLogic.FillJoinState(*id, auth.id, payload);
         Success(response, payload);
         return;
     }
@@ -2057,7 +2058,7 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
         if (IsRestricted(db, auth.id, "game_restriction"))
         {
             db.Execute("DELETE FROM game_players WHERE game_id = ? AND user_id = ?", *id, auth.id);
-            gameLogic.PlayerLeft(*id, auth.id);
+            (void)gameLogic.PlayerLeft(*id, auth.id);
             realtime.Notify(*id);
             Error(response, 403, "Game access is restricted");
             return;
@@ -2072,7 +2073,58 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
         }
         gameLogic.PlayerMoved(*id, auth.id, x, y, z);
         realtime.Notify(*id);
-        Success(response, {{"gameId", *id}, {"players", GamePlayers(db, *id, ActiveSince())}});
+        Json syncPayload = {{"gameId", *id},
+                            {"players", GamePlayers(db, *id, ActiveSince())}};
+        gameLogic.FillPlayerState(*id, auth.id, syncPayload);
+        Success(response, syncPayload);
+        return;
+    }
+
+    if (const auto id = PathId(path, R"(/api/v1/games/([0-9]+)/use)");
+        id && method == "POST")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!RateLimit(db, "game_use:" + std::to_string(auth.id), 600, 60))
+        {
+            Error(response, 429, "Too many game use actions");
+            return;
+        }
+        if (IsRestricted(db, auth.id, "game_restriction"))
+        {
+            Error(response, 403, "Game access is restricted");
+            return;
+        }
+        const Json body = ReadBody(request);
+        if (!body.is_object() || !body.contains("part") ||
+            !body["part"].is_string())
+        {
+            Error(response, 400, "A part name is required");
+            return;
+        }
+        const std::string part = body["part"].get<std::string>();
+        if (part.empty() || part.size() > 48)
+        {
+            Error(response, 400, "The part name is invalid");
+            return;
+        }
+        if (db.One("SELECT 1 FROM game_players WHERE game_id = ? AND user_id = ? "
+                   "AND last_seen_at >= ?", *id, auth.id, ActiveSince()).is_null())
+        {
+            Error(response, 409, "Join the game server before using a part");
+            return;
+        }
+        bool handled = false;
+        const bool changed = gameLogic.UsePart(*id, auth.id, part, handled);
+        if (!handled)
+        {
+            Error(response, 404, "No use event for that part");
+            return;
+        }
+        if (changed)
+            realtime.Notify(*id);
+        Success(response, {{"gameId", *id}, {"used", handled}});
         return;
     }
 
@@ -2083,7 +2135,7 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
         if (!RequireAuth(db, request, response, auth))
             return;
         db.Execute("DELETE FROM game_players WHERE game_id = ? AND user_id = ?", *id, auth.id);
-        gameLogic.PlayerLeft(*id, auth.id);
+        (void)gameLogic.PlayerLeft(*id, auth.id);
         realtime.Notify(*id);
         Success(response, {{"gameId", *id}});
         return;

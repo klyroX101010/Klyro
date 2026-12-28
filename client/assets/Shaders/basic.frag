@@ -23,6 +23,8 @@ uniform float specStrength;
 uniform float shininess;
 uniform float checker;
 uniform float alphaCutoff;
+uniform int pattern;
+uniform float emissive;
 
 uniform sampler2D baseColorMap;
 uniform sampler2D normalMap;
@@ -105,6 +107,40 @@ void main()
         vec3 inside = vWorldPosition - normal * 0.01;
         albedo *= 1.0 + 0.14 * speckle(inside, 6.0) + 0.08 * speckle(inside, 2.0);
     }
+    // Studio textures: simple repeatable patterns drawn from the cube UVs.
+    if (pattern == 1)
+    {
+        vec2 cell = floor(vUv * 4.0);
+        albedo *= 1.0 - 0.42 * mod(cell.x + cell.y, 2.0);
+    }
+    else if (pattern == 2)
+    {
+        float stripe = step(0.5, fract(vUv.x * 6.0));
+        albedo *= 1.0 - 0.35 * stripe;
+    }
+    else if (pattern == 3)
+    {
+        float row = floor(vUv.y * 4.0);
+        float bx = fract(vUv.x * 3.0 + mod(row, 2.0) * 0.5);
+        float by = fract(vUv.y * 4.0);
+        float mortar = max(
+            max(step(bx, 0.06), step(0.94, bx)),
+            max(step(by, 0.08), step(0.92, by)));
+        albedo *= 1.0 - 0.45 * mortar;
+    }
+    else if (pattern == 4)
+    {
+        vec2 tile = fract(vUv * 5.0);
+        float grout = max(
+            max(step(tile.x, 0.07), step(0.93, tile.x)),
+            max(step(tile.y, 0.07), step(0.93, tile.y)));
+        albedo *= 1.0 - 0.5 * grout;
+    }
+    else if (pattern == 5)
+    {
+        float grain = 0.5 + 0.5 * sin(vUv.x * 26.0 + sin(vUv.y * 9.0) * 2.2);
+        albedo *= 0.78 + 0.22 * grain;
+    }
 
     // lightDir points from the surface towards the sun.
     vec3 light = normalize(lightDir);
@@ -122,7 +158,7 @@ void main()
     // Soft ambient occlusion where the sides of blocks and characters meet the ground.
     float side = 1.0 - abs(normal.y);
     ambient *= 1.0 - 0.25 * side * (1.0 - smoothstep(0.0, 0.7, vWorldPosition.y));
-    vec3 lit = albedo * (ambient + sunColor * direct) + sunColor * specular;
+    vec3 lit = albedo * (ambient + sunColor * direct) + sunColor * specular + albedo * emissive;
 
     // Roll off the brightest tones so sunlit faces keep their colour.
     vec3 over = max(lit - 0.8, 0.0);

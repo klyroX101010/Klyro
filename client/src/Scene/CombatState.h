@@ -23,6 +23,20 @@ public:
             m_RespawnTimer = RespawnDelay;
     }
 
+    void SetHealth(int health)
+    {
+        m_Health = std::clamp(health, 0, MaxHealth);
+        if (m_Health == 0)
+        {
+            if (m_RespawnTimer <= 0.0f)
+                m_RespawnTimer = RespawnDelay;
+        }
+        else
+        {
+            m_RespawnTimer = 0.0f;
+        }
+    }
+
     void Update(float deltaTime)
     {
         if (m_Health > 0)

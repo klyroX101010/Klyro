@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -19,6 +20,7 @@ namespace
 constexpr std::size_t kMaxLogs = 100;
 constexpr float kPlayerRadius = 0.4f;
 constexpr float kPlayerHeight = 1.8f;
+constexpr int kMaxCoins = 1000000;
 
 struct LogEntry
 {
@@ -26,16 +28,34 @@ struct LogEntry
     std::string text;
 };
 
+struct PlayerState
+{
+    int coins = 0;
+    int health = 100;
+    std::string team;
+    bool hasTeleport = false;
+    glm::vec3 teleport{0.0f};
+};
+
 struct Room
 {
+    StudioProject baseProject;
     StudioProject project;
     KlyroScriptRuntime runtime;
     std::uint64_t sceneRevision = 0;
+    std::uint64_t round = 0;
     std::vector<LogEntry> logs;
     std::uint64_t nextLogId = 1;
     std::chrono::steady_clock::time_point lastTick{};
     // One entry per touch event, for each player in the room.
     std::map<std::int64_t, std::vector<bool>> touching;
+    std::map<std::int64_t, PlayerState> players;
+};
+
+struct RunOutcome
+{
+    bool changed = false;
+    bool roundEnded = false;
 };
 
 glm::vec3 ComputeSpawn(const StudioProject& project)
@@ -110,6 +130,41 @@ void AppendLog(Room& room, const std::string& text)
         start = end + 1;
     }
 }
+
+nlohmann::json PlayerStateJson(const PlayerState& state)
+{
+    return {
+        {"coins", state.coins},
+        {"health", state.health},
+        {"team", state.team},
+    };
+}
+
+void ApplyEffects(PlayerState& state, const KlyroScriptResult& result,
+                  bool& playerChanged)
+{
+    if (result.coinsDelta != 0)
+    {
+        state.coins = std::clamp(state.coins + result.coinsDelta, 0, kMaxCoins);
+        playerChanged = true;
+    }
+    if (result.hasHealth)
+    {
+        state.health = std::clamp(result.health, 0, 100);
+        playerChanged = true;
+    }
+    if (result.hasTeam)
+    {
+        state.team = result.team;
+        playerChanged = true;
+    }
+    if (result.hasTeleport)
+    {
+        state.hasTeleport = true;
+        state.teleport = result.teleport;
+        playerChanged = true;
+    }
+}
 }
 
 struct GameLogic::Impl
@@ -133,10 +188,41 @@ struct GameLogic::Impl
         return StudioProject::FromJson(normalized, project, error);
     }
 
-    // Runs one named script function and records its output or error.
-    // Returns true when the scene or script logs changed.
-    static bool RunFunction(Room& room, const std::string& functionName)
+    // Starts a new round from the original saved project. Keeps room log IDs
+    // increasing and resets player gameplay state.
+    static bool StartRound(Room& room, bool resetPlayers, bool announceRoundEnd,
+                           std::string& error)
     {
+        StudioProject project = room.baseProject;
+        KlyroScriptRuntime runtime;
+        const KlyroScriptResult result = RunKlyroScript(project, &runtime);
+        if (!result.ok)
+        {
+            error = "KlyroScript error: " + result.error;
+            return false;
+        }
+        room.project = std::move(project);
+        room.runtime = std::move(runtime);
+        ++room.round;
+        room.touching.clear();
+        if (resetPlayers)
+        {
+            for (auto& entry : room.players)
+                entry.second = PlayerState{};
+        }
+        if (announceRoundEnd)
+            AppendLog(room, "Round ended");
+        if (!result.output.empty())
+            AppendLog(room, result.output);
+        return true;
+    }
+
+    // Runs one named script function, applies its gameplay effects, and records
+    // its output or error. Runs a fresh round when the script calls endRound().
+    static RunOutcome RunFunction(Room& room, const std::string& functionName,
+                                  std::optional<std::int64_t> playerId)
+    {
+        RunOutcome outcome;
         const nlohmann::json beforeParts = room.project.ToJson()["parts"];
         const std::uint64_t beforeLogId = room.nextLogId;
         const KlyroScriptResult result =
@@ -144,24 +230,57 @@ struct GameLogic::Impl
         if (!result.ok)
         {
             AppendLog(room, "KlyroScript error: " + result.error);
-            return true;
+            outcome.changed = true;
+            return outcome;
         }
         if (!result.output.empty())
             AppendLog(room, result.output);
+
+        bool playerChanged = false;
+        if (result.coinsDelta != 0 || result.hasHealth || result.hasTeam ||
+            result.hasTeleport)
+        {
+            if (playerId)
+            {
+                auto found = room.players.find(*playerId);
+                if (found == room.players.end())
+                    found = room.players.emplace(*playerId, PlayerState{}).first;
+                ApplyEffects(found->second, result, playerChanged);
+            }
+            else
+            {
+                for (auto& entry : room.players)
+                    ApplyEffects(entry.second, result, playerChanged);
+            }
+        }
+
         const bool sceneChanged = room.project.ToJson()["parts"] != beforeParts;
         if (sceneChanged)
             ++room.sceneRevision;
-        return sceneChanged || room.nextLogId != beforeLogId;
+        outcome.changed =
+            sceneChanged || room.nextLogId != beforeLogId || playerChanged;
+        if (result.roundEnded)
+        {
+            std::string error;
+            if (StartRound(room, true, true, error))
+                ++room.sceneRevision;
+            else
+                AppendLog(room, error);
+            room.lastTick = std::chrono::steady_clock::now();
+            outcome.changed = true;
+            outcome.roundEnded = true;
+        }
+        return outcome;
     }
 
-    static bool EvaluateTouches(Room& room, std::int64_t userId, double x, double y,
-                                double z)
+    static RunOutcome EvaluateTouches(Room& room, std::int64_t userId, double x,
+                                      double y, double z)
     {
-        bool changed = false;
+        RunOutcome outcome;
         if (room.runtime.touchEvents.empty())
         {
             room.touching.erase(userId);
-            return false;
+            return outcome;
         }
         std::vector<bool>& touching = room.touching[userId];
         if (touching.size() != room.runtime.touchEvents.size())
@@ -174,15 +293,37 @@ struct GameLogic::Impl
             const bool entered = isTouching && !touching[index];
             touching[index] = isTouching;
             if (entered)
-                changed = RunFunction(room, event.functionName) || changed;
+            {
+                const RunOutcome result = RunFunction(room, event.functionName, userId);
+                outcome.changed = outcome.changed || result.changed;
+                if (result.roundEnded)
+                {
+                    outcome.roundEnded = true;
+                    break;
+                }
+            }
         }
-        return changed;
+        return outcome;
     }
 
-    static void AddOutput(Room& room, const std::string& output)
+    static void FillPlayerState(Room& room, std::int64_t userId,
+                                nlohmann::json& payload, bool consumeTeleport)
     {
-        if (!output.empty())
-            AppendLog(room, output);
+        payload["round"] = room.round;
+        const glm::vec3 spawn = ComputeSpawn(room.project);
+        payload["spawn"] = {spawn.x, spawn.y, spawn.z};
+        const auto found = room.players.find(userId);
+        if (found == room.players.end())
+            return;
+        payload["playerState"] = PlayerStateJson(found->second);
+        if (found->second.hasTeleport)
+        {
+            payload["teleport"] = {found->second.teleport.x,
+                                   found->second.teleport.y,
+                                   found->second.teleport.z};
+            if (consumeTeleport)
+                found->second.hasTeleport = false;
+        }
     }
 };
 
@@ -211,20 +352,10 @@ bool GameLogic::ResetRoom(std::int64_t gameId, const nlohmann::json& project,
     StudioProject parsed;
     if (!Impl::ParseProject(project, parsed, error))
         return false;
-    KlyroScriptRuntime runtime;
-    KlyroScriptResult result = RunKlyroScript(parsed, &runtime);
-    if (!result.ok)
-    {
-        error = "KlyroScript error: " + result.error;
-        return false;
-    }
-
-    Room room;
-    room.project = std::move(parsed);
-    room.runtime = std::move(runtime);
-    room.lastTick = std::chrono::steady_clock::now();
 
     std::lock_guard<std::mutex> lock(m_mutex);
+    Room room;
+    room.baseProject = parsed;
     const auto previous = m_impl->rooms.find(gameId);
     if (previous != m_impl->rooms.end())
     {
@@ -237,7 +368,13 @@ bool GameLogic::ResetRoom(std::int64_t gameId, const nlohmann::json& project,
     {
         room.sceneRevision = 1;
     }
-    Impl::AddOutput(room, result.output);
+    std::string roundError;
+    if (!Impl::StartRound(room, true, false, roundError))
+    {
+        error = roundError;
+        return false;
+    }
+    room.lastTick = std::chrono::steady_clock::now();
     m_impl->rooms[gameId] = std::move(room);
     return true;
 }
@@ -254,20 +391,44 @@ bool GameLogic::HasRoom(std::int64_t gameId)
     return m_impl->rooms.find(gameId) != m_impl->rooms.end();
 }
 
-void GameLogic::PlayerJoined(std::int64_t gameId, std::int64_t userId)
+bool GameLogic::PlayerJoined(std::int64_t gameId, std::int64_t userId)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     const auto room = m_impl->rooms.find(gameId);
-    if (room != m_impl->rooms.end())
-        room->second.touching.erase(userId);
+    if (room == m_impl->rooms.end())
+        return false;
+    room->second.players[userId] = PlayerState{};
+    room->second.touching.erase(userId);
+    const std::vector<std::string> functions = room->second.runtime.joinFunctions;
+    RunOutcome outcome;
+    for (const std::string& functionName : functions)
+    {
+        const RunOutcome result = Impl::RunFunction(room->second, functionName, userId);
+        outcome.changed = outcome.changed || result.changed;
+        if (result.roundEnded)
+            break;
+    }
+    return outcome.changed;
 }
 
-void GameLogic::PlayerLeft(std::int64_t gameId, std::int64_t userId)
+bool GameLogic::PlayerLeft(std::int64_t gameId, std::int64_t userId)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     const auto room = m_impl->rooms.find(gameId);
-    if (room != m_impl->rooms.end())
-        room->second.touching.erase(userId);
+    if (room == m_impl->rooms.end())
+        return false;
+    const std::vector<std::string> functions = room->second.runtime.leaveFunctions;
+    RunOutcome outcome;
+    for (const std::string& functionName : functions)
+    {
+        const RunOutcome result = Impl::RunFunction(room->second, functionName, userId);
+        outcome.changed = outcome.changed || result.changed;
+        if (result.roundEnded)
+            break;
+    }
+    room->second.players.erase(userId);
+    room->second.touching.erase(userId);
+    return outcome.changed;
 }
 
 bool GameLogic::PlayerMoved(std::int64_t gameId, std::int64_t userId, double x,
@@ -277,7 +438,35 @@ bool GameLogic::PlayerMoved(std::int64_t gameId, std::int64_t userId, double x,
     const auto room = m_impl->rooms.find(gameId);
     if (room == m_impl->rooms.end())
         return false;
-    return Impl::EvaluateTouches(room->second, userId, x, y, z);
+    return Impl::EvaluateTouches(room->second, userId, x, y, z).changed;
+}
+
+bool GameLogic::UsePart(std::int64_t gameId, std::int64_t userId,
+                        const std::string& partName, bool& handled)
+{
+    handled = false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto room = m_impl->rooms.find(gameId);
+    if (room == m_impl->rooms.end())
+        return false;
+    std::vector<std::string> functions;
+    for (const KlyroScriptUseEvent& event : room->second.runtime.useEvents)
+    {
+        if (event.partName == partName)
+            functions.push_back(event.functionName);
+    }
+    if (functions.empty())
+        return false;
+    handled = true;
+    RunOutcome outcome;
+    for (const std::string& functionName : functions)
+    {
+        const RunOutcome result = Impl::RunFunction(room->second, functionName, userId);
+        outcome.changed = outcome.changed || result.changed;
+        if (result.roundEnded)
+            break;
+    }
+    return outcome.changed;
 }
 
 std::vector<std::int64_t> GameLogic::Tick(
@@ -300,6 +489,8 @@ std::vector<std::int64_t> GameLogic::Tick(
         elapsed = std::clamp(elapsed, 0.0f, 5.0f);
 
         bool changed = false;
+        bool stop = false;
+
         if (!room.runtime.timers.empty())
         {
             std::vector<std::string> due;
@@ -318,19 +509,60 @@ std::vector<std::int64_t> GameLogic::Tick(
                 }
             }
             for (const std::string& functionName : due)
-                changed = Impl::RunFunction(room, functionName) || changed;
+            {
+                const RunOutcome result = Impl::RunFunction(room, functionName, std::nullopt);
+                changed = changed || result.changed;
+                if (result.roundEnded)
+                {
+                    stop = true;
+                    break;
+                }
+            }
         }
-        for (const RoomPlayerPosition& player : found->second)
-            changed = Impl::EvaluateTouches(room, player.userId, player.x,
-                                            player.y, player.z) ||
-                      changed;
+
+        if (!stop && !room.runtime.loops.empty())
+        {
+            std::vector<std::string> due;
+            for (KlyroScriptLoop& loop : room.runtime.loops)
+            {
+                loop.remainingSeconds -= elapsed;
+                if (loop.remainingSeconds <= 0.0f)
+                {
+                    due.push_back(loop.functionName);
+                    loop.remainingSeconds = loop.intervalSeconds;
+                }
+            }
+            for (const std::string& functionName : due)
+            {
+                const RunOutcome result = Impl::RunFunction(room, functionName, std::nullopt);
+                changed = changed || result.changed;
+                if (result.roundEnded)
+                {
+                    stop = true;
+                    break;
+                }
+            }
+        }
+
+        if (!stop)
+        {
+            for (const RoomPlayerPosition& player : found->second)
+            {
+                const RunOutcome result = Impl::EvaluateTouches(
+                    room, player.userId, player.x, player.y, player.z);
+                changed = changed || result.changed;
+                if (result.roundEnded)
+                    break;
+            }
+        }
+
         if (changed)
             changedGames.push_back(gameId);
     }
     return changedGames;
 }
 
-void GameLogic::FillRealtimeState(std::int64_t gameId,
+void GameLogic::FillRealtimeState(std::int64_t gameId, std::int64_t userId,
                                   std::uint64_t knownSceneRevision,
                                   std::uint64_t afterLogId,
                                   nlohmann::json& payload)
@@ -355,19 +587,32 @@ void GameLogic::FillRealtimeState(std::int64_t gameId,
     }
     if (!logs.empty())
         payload["logs"] = std::move(logs);
+    Impl::FillPlayerState(room, userId, payload, true);
 }
 
-void GameLogic::FillJoinState(std::int64_t gameId, nlohmann::json& payload)
+void GameLogic::FillJoinState(std::int64_t gameId, std::int64_t userId,
+                              nlohmann::json& payload)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     const auto found = m_impl->rooms.find(gameId);
     if (found == m_impl->rooms.end())
         return;
-    const Room& room = found->second;
+    Room& room = found->second;
     payload["scene"] = room.project.ToJson();
     payload["sceneRevision"] = room.sceneRevision;
     const glm::vec3 spawn = ComputeSpawn(room.project);
     payload["spawn"] = {spawn.x, spawn.y, spawn.z};
+    Impl::FillPlayerState(room, userId, payload, true);
+}
+
+void GameLogic::FillPlayerState(std::int64_t gameId, std::int64_t userId,
+                                nlohmann::json& payload)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto found = m_impl->rooms.find(gameId);
+    if (found == m_impl->rooms.end())
+        return;
+    Impl::FillPlayerState(found->second, userId, payload, true);
 }
 
 bool GameLogic::SpawnPoint(std::int64_t gameId, double& x, double& y, double& z)

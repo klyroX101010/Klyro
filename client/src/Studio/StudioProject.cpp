@@ -11,8 +11,10 @@
 namespace {
 
 constexpr size_t MaxParts = 256;
+constexpr size_t MaxPrefabs = 24;
+constexpr size_t MaxPrefabParts = 64;
 constexpr size_t MaxScriptLength = 16384;
-constexpr size_t MaxProjectFileLength = 262144;
+constexpr size_t MaxProjectFileLength = 524288;
 
 bool ValidText(const std::string& value, size_t maxLength, bool allowEmpty)
 {
@@ -130,12 +132,103 @@ bool ProjectPath(const std::string& name, std::filesystem::path& path,
     return true;
 }
 
+bool ValidPart(const StudioPart& part)
+{
+    return ValidSingleLineText(part.name, 48, false) &&
+           ValidVector(part.position, -10000.0f, 10000.0f) &&
+           ValidVector(part.size, 0.05f, 1000.0f) &&
+           ValidVector(part.rotation, -36000.0f, 36000.0f) &&
+           ValidVector(part.color, 0.0f, 1.0f) &&
+           (part.kind == "Part" || part.kind == "Spawn" || part.kind == "Hazard") &&
+           part.damage >= 0 && part.damage <= 100 &&
+           !(part.kind == "Hazard" && part.damage == 0) &&
+           IsStudioMaterial(part.material) && IsStudioTexture(part.texture) &&
+           ValidSingleLineText(part.group, 48, true);
+}
+
+bool ParsePart(const nlohmann::json& item, StudioPart& part, std::string& error)
+{
+    if (!item.is_object() || !item.contains("name") || !item["name"].is_string())
+    {
+        error = "Project contains an invalid scene part";
+        return false;
+    }
+    part = StudioPart{};
+    part.name = item["name"].get<std::string>();
+    if (item.contains("kind"))
+    {
+        if (!item["kind"].is_string())
+        {
+            error = "Project scene part kind must be text";
+            return false;
+        }
+        part.kind = item["kind"].get<std::string>();
+    }
+    if (item.contains("damage"))
+    {
+        if (!item["damage"].is_number_integer())
+        {
+            error = "Project scene part damage must be an integer";
+            return false;
+        }
+        const long long damage = item["damage"].get<long long>();
+        if (damage < 0 || damage > 100)
+        {
+            error = "Project scene part damage is out of range";
+            return false;
+        }
+        part.damage = static_cast<int>(damage);
+    }
+    if (item.contains("material"))
+    {
+        if (!item["material"].is_string())
+        {
+            error = "Project scene part material must be text";
+            return false;
+        }
+        part.material = item["material"].get<std::string>();
+    }
+    if (item.contains("texture"))
+    {
+        if (!item["texture"].is_string())
+        {
+            error = "Project scene part texture must be text";
+            return false;
+        }
+        part.texture = item["texture"].get<std::string>();
+    }
+    if (item.contains("group"))
+    {
+        if (!item["group"].is_string())
+        {
+            error = "Project scene part group must be text";
+            return false;
+        }
+        part.group = item["group"].get<std::string>();
+    }
+    if (!ReadVector(item, "position", part.position) ||
+        !ReadVector(item, "size", part.size) ||
+        !ReadVector(item, "rotation", part.rotation) ||
+        !ReadVector(item, "color", part.color))
+    {
+        error = "Project contains a scene part with invalid transforms or color";
+        return false;
+    }
+    if (!ValidPart(part))
+    {
+        error = "A scene part has invalid values";
+        return false;
+    }
+    return true;
+}
+
 bool ValidateProject(const StudioProject& project, std::string& error)
 {
     if (!ValidSingleLineText(project.name, 80, false) ||
         !ValidText(project.description, 2000, true) ||
         !ValidText(project.script, MaxScriptLength, true) ||
-        project.publishedGameId < 0 || project.parts.size() > MaxParts)
+        project.publishedGameId < 0 || project.parts.size() > MaxParts ||
+        project.prefabs.size() > MaxPrefabs)
     {
         error = "Project fields are invalid or exceed their size limits";
         return false;
@@ -144,14 +237,7 @@ bool ValidateProject(const StudioProject& project, std::string& error)
     for (size_t i = 0; i < project.parts.size(); ++i)
     {
         const StudioPart& part = project.parts[i];
-        if (!ValidSingleLineText(part.name, 48, false) ||
-            !ValidVector(part.position, -10000.0f, 10000.0f) ||
-            !ValidVector(part.size, 0.05f, 1000.0f) ||
-            !ValidVector(part.rotation, -36000.0f, 36000.0f) ||
-            !ValidVector(part.color, 0.0f, 1.0f) ||
-            (part.kind != "Part" && part.kind != "Spawn" && part.kind != "Hazard") ||
-            part.damage < 0 || part.damage > 100 ||
-            (part.kind == "Hazard" && part.damage == 0))
+        if (!ValidPart(part))
         {
             error = "A scene part has invalid values";
             return false;
@@ -165,24 +251,96 @@ bool ValidateProject(const StudioProject& project, std::string& error)
             }
         }
     }
+    for (size_t i = 0; i < project.prefabs.size(); ++i)
+    {
+        const StudioPrefab& prefab = project.prefabs[i];
+        if (!ValidSingleLineText(prefab.name, 48, false) ||
+            prefab.parts.empty() || prefab.parts.size() > MaxPrefabParts)
+        {
+            error = "A prefab has invalid values or too many parts";
+            return false;
+        }
+        for (size_t previous = 0; previous < i; ++previous)
+        {
+            if (project.prefabs[previous].name == prefab.name)
+            {
+                error = "Prefab names must be unique";
+                return false;
+            }
+        }
+        for (size_t partIndex = 0; partIndex < prefab.parts.size(); ++partIndex)
+        {
+            const StudioPart& part = prefab.parts[partIndex];
+            if (!ValidPart(part))
+            {
+                error = "A prefab part has invalid values";
+                return false;
+            }
+            for (size_t previous = 0; previous < partIndex; ++previous)
+            {
+                if (prefab.parts[previous].name == part.name)
+                {
+                    error = "Prefab part names must be unique";
+                    return false;
+                }
+            }
+        }
+    }
     return true;
+}
+
+}
+
+bool IsStudioMaterial(const std::string& material)
+{
+    return material == "Plastic" || material == "Metal" ||
+           material == "Neon" || material == "Rubber" ||
+           material == "Wood" || material == "Stone";
+}
+
+bool IsStudioTexture(const std::string& texture)
+{
+    return texture == "None" || texture == "Checker" ||
+           texture == "Stripes" || texture == "Bricks" ||
+           texture == "Tiles" || texture == "Wood";
+}
+
+namespace {
+
+nlohmann::json PartToJson(const StudioPart& part)
+{
+    return {
+        {"name", part.name},
+        {"position", {part.position.x, part.position.y, part.position.z}},
+        {"size", {part.size.x, part.size.y, part.size.z}},
+        {"rotation", {part.rotation.x, part.rotation.y, part.rotation.z}},
+        {"color", {part.color.x, part.color.y, part.color.z}},
+        {"kind", part.kind},
+        {"damage", part.damage},
+        {"material", part.material},
+        {"texture", part.texture},
+        {"group", part.group},
+    };
+}
+
+nlohmann::json PartsToJson(const std::vector<StudioPart>& parts)
+{
+    nlohmann::json serialized = nlohmann::json::array();
+    for (const StudioPart& part : parts)
+        serialized.push_back(PartToJson(part));
+    return serialized;
 }
 
 }
 
 nlohmann::json StudioProject::ToJson() const
 {
-    nlohmann::json serializedParts = nlohmann::json::array();
-    for (const StudioPart& part : parts)
+    nlohmann::json serializedPrefabs = nlohmann::json::array();
+    for (const StudioPrefab& prefab : prefabs)
     {
-        serializedParts.push_back({
-            {"name", part.name},
-            {"position", {part.position.x, part.position.y, part.position.z}},
-            {"size", {part.size.x, part.size.y, part.size.z}},
-            {"rotation", {part.rotation.x, part.rotation.y, part.rotation.z}},
-            {"color", {part.color.x, part.color.y, part.color.z}},
-            {"kind", part.kind},
-            {"damage", part.damage},
+        serializedPrefabs.push_back({
+            {"name", prefab.name},
+            {"parts", PartsToJson(prefab.parts)},
         });
     }
 
@@ -191,7 +349,8 @@ nlohmann::json StudioProject::ToJson() const
         {"name", name},
         {"description", description},
         {"script", script},
-        {"parts", std::move(serializedParts)},
+        {"parts", PartsToJson(parts)},
+        {"prefabs", std::move(serializedPrefabs)},
     };
 }
 
@@ -228,47 +387,43 @@ bool StudioProject::FromJson(const nlohmann::json& data, StudioProject& project,
 
     for (const nlohmann::json& item : data["parts"])
     {
-        if (!item.is_object() || !item.contains("name") ||
-            !item["name"].is_string())
-        {
-            error = "Project contains an invalid scene part";
-            return false;
-        }
         StudioPart part;
-        part.name = item["name"].get<std::string>();
-        if (item.contains("kind"))
+        if (!ParsePart(item, part, error))
+            return false;
+        parsed.parts.push_back(std::move(part));
+    }
+
+    if (data.contains("prefabs"))
+    {
+        if (!data["prefabs"].is_array() || data["prefabs"].size() > MaxPrefabs)
         {
-            if (!item["kind"].is_string())
-            {
-                error = "Project scene part kind must be text";
-                return false;
-            }
-            part.kind = item["kind"].get<std::string>();
-        }
-        if (item.contains("damage"))
-        {
-            if (!item["damage"].is_number_integer())
-            {
-                error = "Project scene part damage must be an integer";
-                return false;
-            }
-            const long long damage = item["damage"].get<long long>();
-            if (damage < 0 || damage > 100)
-            {
-                error = "Project scene part damage is out of range";
-                return false;
-            }
-            part.damage = static_cast<int>(damage);
-        }
-        if (!ReadVector(item, "position", part.position) ||
-            !ReadVector(item, "size", part.size) ||
-            !ReadVector(item, "rotation", part.rotation) ||
-            !ReadVector(item, "color", part.color))
-        {
-            error = "Project contains a scene part with invalid transforms or color";
+            error = "Project prefabs must be a valid list";
             return false;
         }
-        parsed.parts.push_back(std::move(part));
+        for (const nlohmann::json& item : data["prefabs"])
+        {
+            if (!item.is_object() || !item.contains("name") ||
+                !item["name"].is_string() || !item.contains("parts") ||
+                !item["parts"].is_array() || item["parts"].empty() ||
+                item["parts"].size() > MaxPrefabParts)
+            {
+                error = "Project contains an invalid prefab";
+                return false;
+            }
+            StudioPrefab prefab;
+            prefab.name = item["name"].get<std::string>();
+            for (const nlohmann::json& partItem : item["parts"])
+            {
+                StudioPart part;
+                if (!ParsePart(partItem, part, error))
+                {
+                    error = "Project prefab: " + error;
+                    return false;
+                }
+                prefab.parts.push_back(std::move(part));
+            }
+            parsed.prefabs.push_back(std::move(prefab));
+        }
     }
 
     if (!ValidateProject(parsed, error))

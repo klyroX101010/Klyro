@@ -9,6 +9,8 @@ void Material::Apply(const Shader& shader) const
     shader.SetFloat("shininess", shininess);
     shader.SetFloat("checker", checker);
     shader.SetFloat("alphaCutoff", alphaCutoff);
+    shader.SetInt("pattern", pattern);
+    shader.SetFloat("emissive", emissive);
 
     // Texture units: 0 = base colour, 1 = normal map, 2 = metal/roughness
     shader.SetInt("baseColorMap", 0);
