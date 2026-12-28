@@ -16,6 +16,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: client-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   windows-client:
     name: Build Windows client
@@ -31,9 +35,25 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}\vcpkg-binary-cache
-          key: ${{ runner.os }}-vcpkg-x64-windows-static-${{ hashFiles('.github/workflows/client.yml', 'client/CMakeLists.txt') }}
+          key: ${{ runner.os }}-vcpkg-x64-windows-static-${{ hashFiles('client/CMakeLists.txt') }}
           restore-keys: |
             ${{ runner.os }}-vcpkg-x64-windows-static-
+
+      - name: Cache vcpkg downloads
+        uses: actions/cache@v4
+        with:
+          path: C:\vcpkg\downloads
+          key: ${{ runner.os }}-vcpkg-downloads-${{ hashFiles('client/CMakeLists.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-vcpkg-downloads-
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\ccache
+          key: ${{ runner.os }}-ccache-client-${{ hashFiles('client/src/**', 'client/tests/**', 'client/CMakeLists.txt', 'debugger/**', 'installer/**') }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-client-
 
       - name: Install client dependencies
         shell: pwsh
@@ -62,7 +82,15 @@ jobs:
           }
 
           $vsDevCmd = Join-Path $vsPath "Common7\Tools\VsDevCmd.bat"
-          $configure = "cmake -S client -B build/client -G `"NMake Makefiles`" -DCMAKE_BUILD_TYPE=Release -DKLYRO_CLIENT_VERSION=$clientVersion -DVCPKG_TARGET_TRIPLET=x64-windows-static -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake"
+          New-Item -ItemType Directory -Force $env:CCACHE_DIR | Out-Null
+          $ccacheArgs = ""
+          if (Get-Command ccache -ErrorAction SilentlyContinue) {
+            Write-Host "Using ccache compiler cache"
+            $ccacheArgs = "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_C_COMPILER_LAUNCHER=ccache"
+          } else {
+            Write-Host "ccache not found; building without compiler cache"
+          }
+          $configure = "cmake -S client -B build/client -G `"NMake Makefiles`" -DCMAKE_BUILD_TYPE=Release -DKLYRO_CLIENT_VERSION=$clientVersion -DVCPKG_TARGET_TRIPLET=x64-windows-static -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake $ccacheArgs"
           $build = 'cmake --build build/client --config Release'
           cmd.exe /d /c "`"$vsDevCmd`" -arch=x64 -host_arch=x64 && $configure && $build"
           if ($LASTEXITCODE -ne 0) {
@@ -70,6 +98,7 @@ jobs:
           }
         env:
           KLYRO_CLIENT_VERSION: ${{ inputs.client-version }}
+          CCACHE_DIR: ${{ runner.temp }}\ccache
 
       - name: Run focused client tests
         run: ctest --test-dir build/client --output-on-failure
