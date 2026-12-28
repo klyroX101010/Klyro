@@ -3724,6 +3724,7 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         player = next(player for player in snapshot["players"]
                       if player["userId"] == user_ids[0])
         assert player["x"] == 12.5 and player["y"] == 2, player
+        assert player.get("onGround") is False, player
         state = read_event_stream_state(
             event_response,
             lambda item: any(entry["userId"] == user_ids[0] and entry["x"] == 12.5
@@ -3731,16 +3732,22 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         )
         assert state["gameId"] == game_id, state
 
-        status, _ = request(
+        status, guest_snapshot = request(
             base, f"/api/v1/games/{game_id}/sync", "POST",
-            {"x": 6, "y": 2, "z": -4, "yaw": 0}, tokens[1],
+            {"x": 6, "y": 2, "z": -4, "yaw": 0, "onGround": True}, tokens[1],
         )
         assert status == 200, status
-        read_event_stream_state(
+        guest_player = next(player for player in guest_snapshot["players"]
+                            if player["userId"] == user_ids[1])
+        assert guest_player.get("onGround") is True, guest_player
+        guest_state = read_event_stream_state(
             event_response,
             lambda item: any(entry["userId"] == user_ids[1] and entry["x"] == 6
                              for entry in item["players"]),
         )
+        guest_entry = next(entry for entry in guest_state["players"]
+                           if entry["userId"] == user_ids[1])
+        assert guest_entry.get("onGround") is True, guest_entry
 
         message_body = "hello from the realtime room"
         status, sent = request(

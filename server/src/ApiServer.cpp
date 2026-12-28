@@ -307,12 +307,22 @@ std::string ActiveSince()
 
 Json GamePlayers(Database& db, std::int64_t gameId, const std::string& since)
 {
-    return db.Rows(
+    Json players = db.Rows(
         "SELECT gp.user_id AS userId, u.display_name AS displayName, "
-        "u.avatar_color AS avatarColor, gp.x, gp.y, gp.z, gp.yaw "
+        "u.avatar_color AS avatarColor, gp.x, gp.y, gp.z, gp.yaw, gp.on_ground AS onGround "
         "FROM game_players gp JOIN users u ON u.id = gp.user_id "
         "WHERE gp.game_id = ? AND gp.last_seen_at >= ? ORDER BY gp.user_id",
         gameId, since);
+    for (Json& player : players)
+    {
+        if (!player.is_object() || !player.contains("onGround"))
+            continue;
+        if (player["onGround"].is_boolean())
+            continue;
+        player["onGround"] = player["onGround"].is_number()
+            ? player["onGround"].get<double>() != 0.0 : true;
+    }
+    return players;
 }
 
 Json NearbyMessages(Database& db, std::int64_t gameId, std::int64_t userId,
@@ -2101,12 +2111,12 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             gameLogic.RemoveRoom(*id);
         }
         const int joined = db.Execute(
-            "INSERT INTO game_players(game_id, user_id, x, y, z, yaw, last_seen_at) "
-            "SELECT ?, ?, ?, ?, ?, 0, ? WHERE "
+            "INSERT INTO game_players(game_id, user_id, x, y, z, yaw, on_ground, last_seen_at) "
+            "SELECT ?, ?, ?, ?, ?, 0, 1, ? WHERE "
             "EXISTS (SELECT 1 FROM game_players WHERE game_id = ? AND user_id = ?) OR "
             "(SELECT COUNT(*) FROM game_players WHERE game_id = ? AND last_seen_at >= ?) < ? "
             "ON CONFLICT(game_id, user_id) DO UPDATE SET x = excluded.x, y = excluded.y, "
-            "z = excluded.z, yaw = 0, last_seen_at = excluded.last_seen_at",
+            "z = excluded.z, yaw = 0, on_ground = 1, last_seen_at = excluded.last_seen_at",
             *id, auth.id, spawnX, spawnY, spawnZ, now, *id, auth.id, *id, since,
             game.value("max_players", 50));
         if (!joined)
@@ -2139,7 +2149,7 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!RateLimit(db, "game_sync:" + std::to_string(auth.id), 1200, 60))
+        if (!RateLimit(db, "game_sync:" + std::to_string(auth.id), 2400, 60))
         {
             Error(response, 429, "Too many game updates");
             return;
@@ -2164,6 +2174,16 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             Error(response, 400, "Player position is out of range");
             return;
         }
+        bool onGround = y <= 0.01;
+        if (body.contains("onGround"))
+        {
+            if (!body["onGround"].is_boolean())
+            {
+                Error(response, 400, "onGround must be true or false");
+                return;
+            }
+            onGround = body["onGround"].get<bool>();
+        }
         if (IsRestricted(db, auth.id, "game_restriction"))
         {
             db.Execute("DELETE FROM game_players WHERE game_id = ? AND user_id = ?", *id, auth.id);
@@ -2173,8 +2193,9 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             return;
         }
         const int changed = db.Execute(
-            "UPDATE game_players SET x = ?, y = ?, z = ?, yaw = ?, last_seen_at = ? "
-            "WHERE game_id = ? AND user_id = ?", x, y, z, yaw, Now(), *id, auth.id);
+            "UPDATE game_players SET x = ?, y = ?, z = ?, yaw = ?, on_ground = ?, "
+            "last_seen_at = ? WHERE game_id = ? AND user_id = ?",
+            x, y, z, yaw, onGround ? 1 : 0, Now(), *id, auth.id);
         if (!changed)
         {
             Error(response, 409, "Join the game server before syncing");
@@ -2256,9 +2277,8 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        const Json game = db.One("SELECT owner_id, is_private FROM games WHERE id = ?", *id);
-        if (game.is_null() ||
-            (game.value("is_private", 0) != 0 && game.value("owner_id", 0LL) != auth.id))
+        const Json game = db.One("SELECT id FROM games WHERE id = ?", *id);
+        if (game.is_null())
         {
             Error(response, 404, "Game not found");
             return;

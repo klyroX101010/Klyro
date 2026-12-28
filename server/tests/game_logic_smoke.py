@@ -360,6 +360,21 @@ with tempfile.TemporaryDirectory(prefix="klyro-logic-test-") as data_dir:
             {"code": private_code.lower()}, guest,
         )
         assert status == 200 and joined_private.get("shareCode") == private_code, (status, joined_private)
+        status, private_sync = request(
+            base, f"/api/v1/games/{private_id}/sync", "POST",
+            {"x": 1, "y": 0.5, "z": 2, "yaw": 0.25, "onGround": True}, guest,
+        )
+        assert status == 200, (status, private_sync)
+        private_player = next(p for p in private_sync["players"] if p["userId"] == guest_id)
+        assert private_player.get("onGround") is True, private_player
+        private_conn, private_stream = open_stream(
+            port, f"/api/v1/games/{private_id}/events", guest)
+        assert private_stream.status == 200, private_stream.status
+        private_state = read_state(private_stream, lambda item: any(
+            entry["userId"] == guest_id and entry.get("onGround") is True
+            for entry in item.get("players", [])))
+        assert private_state["gameId"] == private_id, private_state
+        private_conn.close()
         status, friends_playing = request(base, "/api/v1/friends", token=owner)
         assert status == 200, (status, friends_playing)
         guest_entry = next(item for item in friends_playing["friends"] if item["id"] == guest_id)

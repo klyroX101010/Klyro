@@ -298,17 +298,22 @@ the friend. The desktop client copies the full game link from Studio, Create, an
 the pause menu, and it shows a join-code field on the Friends page.
 
 `GET /api/v1/games/:id/events` is a Server-Sent Events stream for an active room
-member. It sends the current player list and nearby proximity messages, then
-sends a new `state` event when players join, move, leave, use a part, trigger a
-script change, or send a nearby message. For a Studio game, `join` returns the
-server-run `scene`, its `sceneRevision`, the `spawn` point, and the player's
+member, including a player who joined a private game with its share code. It
+sends the current player list and nearby proximity messages, then sends a new
+`state` event when players join, move, leave, use a part, trigger a script
+change, or send a nearby message. Each player entry includes `onGround`, and
+`POST /api/v1/games/:id/sync` accepts an optional boolean `onGround` so remote
+avatars keep their standing or falling pose on raised floors. For a Studio
+game, `join` returns the server-run `scene`, its `sceneRevision`, the `spawn`
+point, and the player's
 script state (`playerState`: coins, health, team). A `state` event includes
 `scene` when its revision changed, `logs` for new server-side script output, and
 `playerState`/`teleport` for the receiving player. `POST /api/v1/games/:id/use`
 with a `part` name runs that part's `onUse`/`onClick` callbacks. Streams send a
 heartbeat every 10 seconds and close after two minutes; the client reconnects as
-needed. The desktop client sends positions about ten times per second and reads
-room updates from this stream instead of polling.
+needed. The desktop client sends positions twenty times per second over a
+kept-alive connection, and it reads room updates from both this stream and sync
+replies.
 Admin routes check a permission instead of the role name alone. The seeded
 `admin` role has every permission, `moderator` reads admin pages and manages
 moderation, and `user` and `shop` have none. `GET /api/v1/admin/roles` lists the

@@ -1,0 +1,1 @@
+ALTER TABLE game_players ADD COLUMN on_ground INTEGER NOT NULL DEFAULT 1;

@@ -73,7 +73,8 @@ public:
     ApiResult SaveGameProject(long long gameId, const nlohmann::json& project);
     ApiResult VisitGame(long long gameId);
     ApiResult JoinGame(long long gameId, const std::string& shareCode = {});
-    ApiResult SyncGame(long long gameId, float x, float y, float z, float yaw);
+    ApiResult SyncGame(long long gameId, float x, float y, float z, float yaw,
+                       bool onGround = false);
     ApiResult UseGamePart(long long gameId, const std::string& part);
     ApiResult StreamGameEvents(long long gameId, const std::atomic<bool>& stop,
                                const std::function<void(const nlohmann::json&)>& onState);

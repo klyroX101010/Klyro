@@ -67,6 +67,37 @@ std::string EncodeQueryParameter(const std::string& value)
     return encoded.str();
 }
 
+struct PersistentHttpCache
+{
+    std::string host;
+    int port = 0;
+    bool ssl = false;
+    std::unique_ptr<httplib::Client> plain;
+    std::unique_ptr<httplib::SSLClient> tls;
+
+    void Reset()
+    {
+        plain.reset();
+        tls.reset();
+    }
+};
+
+template <typename HttpClient>
+httplib::Result SendHttpRequest(HttpClient& http, const std::string& method,
+                                const std::string& path, const httplib::Headers& headers,
+                                const std::string& payload)
+{
+    if (method == "GET")
+        return http.Get(path, headers);
+    if (method == "POST")
+        return http.Post(path, headers, payload, "application/json");
+    if (method == "PATCH")
+        return http.Patch(path, headers, payload, "application/json");
+    if (method == "PUT")
+        return http.Put(path, headers, payload, "application/json");
+    return http.Delete(path, headers);
+}
+
 }
 
 ApiClient::ApiClient(std::string host, int port, std::string configurationError)
@@ -166,6 +197,10 @@ ApiResult ApiClient::Request(const char* method, const std::string& path,
         return {false, 0, m_ConfigurationError, nlohmann::json::object()};
     if (m_Host.empty())
         return {false, 0, "The configured API URL is empty", nlohmann::json::object()};
+    const std::string methodName(method);
+    if (methodName != "GET" && methodName != "POST" && methodName != "PATCH" &&
+        methodName != "PUT" && methodName != "DELETE")
+        return {false, 0, "Unsupported request", nlohmann::json::object()};
 
     httplib::Headers headers;
     headers.emplace("Content-Type", "application/json");
@@ -175,45 +210,43 @@ ApiResult ApiClient::Request(const char* method, const std::string& path,
         headers.emplace("Authorization", "Bearer " + m_Token);
 
     std::string payload = body.dump();
-    httplib::Result result;
-    if (m_SSL) {
-        httplib::SSLClient http(m_Host, m_Port);
-        http.enable_server_certificate_verification(true);
-        http.set_connection_timeout(connectionTimeoutMs / 1000,
-                                    (connectionTimeoutMs % 1000) * 1000);
-        http.set_read_timeout(readTimeoutMs / 1000,
-                              (readTimeoutMs % 1000) * 1000);
-        if (std::string(method) == "GET")
-            result = http.Get(path, headers);
-        else if (std::string(method) == "POST")
-            result = http.Post(path, headers, payload, "application/json");
-        else if (std::string(method) == "PATCH")
-            result = http.Patch(path, headers, payload, "application/json");
-        else if (std::string(method) == "PUT")
-            result = http.Put(path, headers, payload, "application/json");
-        else if (std::string(method) == "DELETE")
-            result = http.Delete(path, headers);
-        else
-            return {false, 0, "Unsupported request", nlohmann::json::object()};
-    } else {
-        httplib::Client http(m_Host, m_Port);
-        http.set_connection_timeout(connectionTimeoutMs / 1000,
-                                    (connectionTimeoutMs % 1000) * 1000);
-        http.set_read_timeout(readTimeoutMs / 1000,
-                              (readTimeoutMs % 1000) * 1000);
-        if (std::string(method) == "GET")
-            result = http.Get(path, headers);
-        else if (std::string(method) == "POST")
-            result = http.Post(path, headers, payload, "application/json");
-        else if (std::string(method) == "PATCH")
-            result = http.Patch(path, headers, payload, "application/json");
-        else if (std::string(method) == "PUT")
-            result = http.Put(path, headers, payload, "application/json");
-        else if (std::string(method) == "DELETE")
-            result = http.Delete(path, headers);
-        else
-            return {false, 0, "Unsupported request", nlohmann::json::object()};
+    thread_local PersistentHttpCache cache;
+    if (cache.host != m_Host || cache.port != m_Port || cache.ssl != m_SSL)
+    {
+        cache.Reset();
+        cache.host = m_Host;
+        cache.port = m_Port;
+        cache.ssl = m_SSL;
     }
+    const auto configure = [&](auto& http)
+    {
+        http.set_connection_timeout(connectionTimeoutMs / 1000,
+                                    (connectionTimeoutMs % 1000) * 1000);
+        http.set_read_timeout(readTimeoutMs / 1000,
+                              (readTimeoutMs % 1000) * 1000);
+        http.set_keep_alive(true);
+        http.set_tcp_nodelay(true);
+    };
+    httplib::Result result;
+    if (m_SSL)
+    {
+        if (!cache.tls)
+        {
+            cache.tls = std::make_unique<httplib::SSLClient>(m_Host, m_Port);
+            cache.tls->enable_server_certificate_verification(true);
+        }
+        configure(*cache.tls);
+        result = SendHttpRequest(*cache.tls, methodName, path, headers, payload);
+    }
+    else
+    {
+        if (!cache.plain)
+            cache.plain = std::make_unique<httplib::Client>(m_Host, m_Port);
+        configure(*cache.plain);
+        result = SendHttpRequest(*cache.plain, methodName, path, headers, payload);
+    }
+    if (!result)
+        cache.Reset();
 
     if (!result)
         return {false, 0, "Cannot connect to the configured API", nlohmann::json::object()};
@@ -578,10 +611,12 @@ ApiResult ApiClient::JoinGame(long long gameId, const std::string& shareCode)
                    payload, true, 1500, 2000);
 }
 
-ApiResult ApiClient::SyncGame(long long gameId, float x, float y, float z, float yaw)
+ApiResult ApiClient::SyncGame(long long gameId, float x, float y, float z, float yaw,
+                              bool onGround)
 {
     return Request("POST", "/api/v1/games/" + std::to_string(gameId) + "/sync",
-                   {{"x", x}, {"y", y}, {"z", z}, {"yaw", yaw}}, true, 1000, 1000);
+                   {{"x", x}, {"y", y}, {"z", z}, {"yaw", yaw},
+                    {"onGround", onGround}}, true, 1000, 1000);
 }
 
 ApiResult ApiClient::UseGamePart(long long gameId, const std::string& part)
@@ -693,8 +728,8 @@ ApiResult ApiClient::StreamGameEvents(
             return {true, 200, "Stopped", nlohmann::json::object()};
         if (receivedStream)
         {
-            for (int wait = 0; wait < 5 && !stop.load(); ++wait)
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (!stop.load())
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
             continue;
         }
         if (statusCode == 401 || statusCode == 403 || statusCode == 404)
