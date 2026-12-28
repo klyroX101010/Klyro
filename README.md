@@ -311,9 +311,11 @@ script state (`playerState`: coins, health, team). A `state` event includes
 `playerState`/`teleport` for the receiving player. `POST /api/v1/games/:id/use`
 with a `part` name runs that part's `onUse`/`onClick` callbacks. Streams send a
 heartbeat every 10 seconds and close after two minutes; the client reconnects as
-needed. The desktop client sends positions twenty times per second over a
-kept-alive connection, and it reads room updates from both this stream and sync
-replies.
+needed. The desktop client sends positions ten times per second over a
+kept-alive connection and applies player positions from sync replies. Remote
+avatars move smoothly between updates. The event stream carries room state,
+chat, logs, and script changes, and it acts as a player-position fallback if
+sync stalls.
 Admin routes check a permission instead of the role name alone. The seeded
 `admin` role has every permission, `moderator` reads admin pages and manages
 moderation, and `user` and `shop` have none. `GET /api/v1/admin/roles` lists the
