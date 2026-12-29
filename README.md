@@ -315,7 +315,13 @@ needed. The desktop client sends positions ten times per second over a
 kept-alive connection and applies player positions from sync replies. Remote
 avatars move smoothly between updates. The event stream carries room state,
 chat, logs, and script changes, and it acts as a player-position fallback if
-sync stalls.
+sync stalls. Each sync position is checked on the server. A move faster than
+the normal sprint speed with the speed pass, an upward move faster than a jump,
+or a path through a solid Studio part is rejected with `movement_rejected`.
+The response includes the last valid `position` so the client can correct
+itself. Script teleports, new-round spawns, and fall respawns are allowed.
+Rejected moves are saved as `suspicious_movement` anti-cheat events for admin
+review, with at most one new event per player and game every 30 seconds.
 Admin routes check a permission instead of the role name alone. The seeded
 `admin` role has every permission, `moderator` reads admin pages and manages
 moderation, and `user` and `shop` have none. `GET /api/v1/admin/roles` lists the

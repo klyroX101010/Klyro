@@ -51,6 +51,17 @@ public:
     bool PlayerMoved(std::int64_t gameId, std::int64_t userId, double x, double y,
                      double z);
 
+    // Returns true when the player is allowed to move to a server-sent
+    // relocation target (a script teleport or a new-round spawn), and consumes
+    // that allowance.
+    bool ConsumeRelocation(std::int64_t gameId, std::int64_t userId, double x,
+                           double y, double z);
+
+    // Returns the name of the solid part that the straight path crosses, or an
+    // empty string when the path is clear.
+    std::string BlockingPart(std::int64_t gameId, double fromX, double fromY,
+                             double fromZ, double toX, double toY, double toZ);
+
     // Runs onUse callbacks for a part. handled is true when at least one onUse
     // event matched the part. Returns true when the scene, logs, or player state
     // changed.

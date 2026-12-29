@@ -123,7 +123,7 @@ with tempfile.TemporaryDirectory(prefix="klyro-logic-test-") as data_dir:
             'after(1, "moveDoor")',
             'onTouch("Door", "openDoor")',
             'function("moveDoor")',
-            'move("Door", 3, 3, 0)',
+            'move("Door", 3, 0, 0)',
             'print("door moved")',
             'end()',
             'function("openDoor")',
@@ -172,17 +172,46 @@ with tempfile.TemporaryDirectory(prefix="klyro-logic-test-") as data_dir:
                            any(log["text"] == "door moved" for log in item["logs"]))
         assert state["sceneRevision"] == 3, state
         door = next(p for p in state["scene"]["parts"] if p["name"] == "Door")
-        assert door["position"] == [3, 3, 0], door
+        assert door["position"] == [3, 0, 0], door
 
         status, joined2 = request(base, f"/api/v1/games/{game_id}/join", "POST", {}, guest)
         assert status == 200 and joined2["sceneRevision"] == 3, (status, joined2)
-        assert next(p for p in joined2["scene"]["parts"] if p["name"] == "Door")["position"] == [3, 3, 0]
+        assert next(p for p in joined2["scene"]["parts"] if p["name"] == "Door")["position"] == [3, 0, 0]
         state = read_state(stream, lambda item: len(item["players"]) == 2)
         assert state["sceneRevision"] == 3, state
 
-        status, _ = request(base, f"/api/v1/games/{game_id}/sync", "POST",
-                            {"x": 3, "y": 2, "z": 0, "yaw": 0}, guest)
-        assert status == 200, status
+        # Walk next to the Door, then check that a direct path across it is
+        # rejected by the server wall check.
+        time.sleep(0.2)
+        status, walked = request(base, f"/api/v1/games/{game_id}/sync", "POST",
+                                 {"x": 1.5, "y": 0.5, "z": 0, "yaw": 0}, guest)
+        assert status == 200, (status, walked)
+        time.sleep(0.5)
+        status, blocked = request(base, f"/api/v1/games/{game_id}/sync", "POST",
+                                  {"x": 4.5, "y": 0.5, "z": 0, "yaw": 0}, guest)
+        assert status == 400 and blocked.get("code") == "movement_rejected", (status, blocked)
+        assert blocked.get("error") == "Player movement passed through a wall", blocked
+        assert blocked.get("position") == [1.5, 0.5, 0], blocked
+        status, anticheat = request(base, "/api/v1/admin/anticheat/events", token=owner)
+        assert status == 200, (status, anticheat)
+        movement_events = [event for event in anticheat["events"]
+                           if event["eventType"] == "suspicious_movement"
+                           and event["userId"] == user_ids[1]
+                           and event["gameId"] == game_id]
+        assert len(movement_events) == 1, movement_events
+        assert "Door" in movement_events[0]["details"], movement_events[0]
+        assert movement_events[0]["status"] == "open", movement_events[0]
+
+        # Jump onto the top of the Door to trigger its touch event.
+        time.sleep(0.15)
+        status, jumped = request(base, f"/api/v1/games/{game_id}/sync", "POST",
+                                 {"x": 1.5, "y": 1.2, "z": 0, "yaw": 0,
+                                  "onGround": False}, guest)
+        assert status == 200, (status, jumped)
+        time.sleep(0.1)
+        status, touched = request(base, f"/api/v1/games/{game_id}/sync", "POST",
+                                  {"x": 2.5, "y": 1.0, "z": 0, "yaw": 0}, guest)
+        assert status == 200, (status, touched)
         state = read_state(stream, lambda item: "logs" in item and
                            any(log["text"] == "opened" for log in item["logs"]))
         assert state["sceneRevision"] == 4, state
@@ -307,6 +336,17 @@ with tempfile.TemporaryDirectory(prefix="klyro-logic-test-") as data_dir:
         assert state["playerState"]["team"] == "Red", state
         assert state["playerState"]["coins"] >= 16, state
         assert state["teleport"] == [1, 2, 3], state
+        status, teleported = request(base, f"/api/v1/games/{event_game_id}/sync", "POST",
+                                     {"x": 1, "y": 2, "z": 3, "yaw": 0}, owner)
+        assert status == 200, (status, teleported)
+        teleported_player = next(player for player in teleported["players"]
+                                 if player["userId"] == user_ids[0])
+        assert teleported_player["x"] == 1 and teleported_player["y"] == 2 and teleported_player["z"] == 3, teleported_player
+        status, too_fast = request(base, f"/api/v1/games/{event_game_id}/sync", "POST",
+                                   {"x": 50, "y": 2, "z": 3, "yaw": 0}, owner)
+        assert status == 400 and too_fast.get("code") == "movement_rejected", (status, too_fast)
+        assert too_fast.get("error") == "Player movement is too fast", too_fast
+        assert too_fast.get("position") == [1, 2, 3], too_fast
         status, missing = request(base, f"/api/v1/games/{event_game_id}/use", "POST",
                                   {"part": "Missing"}, owner)
         assert status == 404, (status, missing)
@@ -360,9 +400,10 @@ with tempfile.TemporaryDirectory(prefix="klyro-logic-test-") as data_dir:
             {"code": private_code.lower()}, guest,
         )
         assert status == 200 and joined_private.get("shareCode") == private_code, (status, joined_private)
+        time.sleep(0.1)
         status, private_sync = request(
             base, f"/api/v1/games/{private_id}/sync", "POST",
-            {"x": 1, "y": 0.5, "z": 2, "yaw": 0.25, "onGround": True}, guest,
+            {"x": 1, "y": 0.5, "z": 8, "yaw": 0.25, "onGround": True}, guest,
         )
         assert status == 200, (status, private_sync)
         private_player = next(p for p in private_sync["players"] if p["userId"] == guest_id)

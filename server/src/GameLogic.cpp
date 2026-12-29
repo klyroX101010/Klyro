@@ -35,6 +35,9 @@ struct PlayerState
     std::string team;
     bool hasTeleport = false;
     glm::vec3 teleport{0.0f};
+    bool hasRelocation = false;
+    glm::vec3 relocation{0.0f};
+    std::chrono::steady_clock::time_point relocationSet{};
 };
 
 struct Room
@@ -94,6 +97,58 @@ bool PlayerTouchesPart(const StudioPart& part, double x, double y, double z)
     return x - kPlayerRadius < maxX && x + kPlayerRadius > minX &&
            y <= maxY && y + kPlayerHeight > minY &&
            z - kPlayerRadius < maxZ && z + kPlayerRadius > minZ;
+}
+
+bool SegmentHitsPart(const StudioPart& part, double fromX, double fromY,
+                     double fromZ, double toX, double toY, double toZ)
+{
+    const double halfX = static_cast<double>(part.size.x) * 0.5;
+    const double halfY = static_cast<double>(part.size.y) * 0.5;
+    const double halfZ = static_cast<double>(part.size.z) * 0.5;
+    const double minX = static_cast<double>(part.position.x) - halfX;
+    const double maxX = static_cast<double>(part.position.x) + halfX;
+    const double minZ = static_cast<double>(part.position.z) - halfZ;
+    const double maxZ = static_cast<double>(part.position.z) + halfZ;
+    const double boxMinY = static_cast<double>(part.position.y) - halfY;
+    const double boxMaxY = static_cast<double>(part.position.y) + halfY;
+    constexpr double eps = 0.05;
+    const bool startInsideX = fromX > minX + eps && fromX < maxX - eps;
+    const bool startInsideZ = fromZ > minZ + eps && fromZ < maxZ - eps;
+    const bool startInsideY =
+        fromY < boxMaxY - eps && fromY + kPlayerHeight > boxMinY + eps;
+    if (startInsideX && startInsideZ && startInsideY)
+        return false;
+    const double deltaX = toX - fromX;
+    const double deltaZ = toZ - fromZ;
+    if (std::abs(deltaX) < 1e-6 && std::abs(deltaZ) < 1e-6)
+        return false;
+    double tMin = 0.0;
+    double tMax = 1.0;
+    const auto clip = [&](double origin, double delta, double low,
+                          double high) -> bool
+    {
+        if (std::abs(delta) < 1e-6)
+            return origin > low + 1e-6 && origin < high - 1e-6;
+        double t1 = (low - origin) / delta;
+        double t2 = (high - origin) / delta;
+        if (t1 > t2)
+            std::swap(t1, t2);
+        tMin = std::max(tMin, t1);
+        tMax = std::min(tMax, t2);
+        return tMin <= tMax;
+    };
+    if (!clip(fromX, deltaX, minX, maxX) ||
+        !clip(fromZ, deltaZ, minZ, maxZ))
+        return false;
+    const double tEnter = std::clamp(tMin, 0.0, 1.0);
+    const double tExit = std::clamp(tMax, 0.0, 1.0);
+    if (tExit <= 1e-6 || tExit - tEnter <= 1e-6)
+        return false;
+    const double yEnter = fromY + (toY - fromY) * tEnter;
+    const double yExit = fromY + (toY - fromY) * tExit;
+    const double lowY = std::min(yEnter, yExit);
+    const double highY = std::max(yEnter, yExit);
+    return highY + kPlayerHeight > boxMinY + eps && lowY < boxMaxY - eps;
 }
 
 bool ValidLogText(const std::string& text)
@@ -207,8 +262,15 @@ struct GameLogic::Impl
         room.touching.clear();
         if (resetPlayers)
         {
+            const glm::vec3 spawn = ComputeSpawn(room.project);
+            const auto now = std::chrono::steady_clock::now();
             for (auto& entry : room.players)
+            {
                 entry.second = PlayerState{};
+                entry.second.hasRelocation = true;
+                entry.second.relocation = spawn;
+                entry.second.relocationSet = now;
+            }
         }
         if (announceRoundEnd)
             AppendLog(room, "Round ended");
@@ -322,7 +384,12 @@ struct GameLogic::Impl
                                    found->second.teleport.y,
                                    found->second.teleport.z};
             if (consumeTeleport)
+            {
                 found->second.hasTeleport = false;
+                found->second.hasRelocation = true;
+                found->second.relocation = found->second.teleport;
+                found->second.relocationSet = std::chrono::steady_clock::now();
+            }
         }
     }
 };
@@ -409,6 +476,56 @@ bool GameLogic::PlayerJoined(std::int64_t gameId, std::int64_t userId)
             break;
     }
     return outcome.changed;
+}
+
+bool GameLogic::ConsumeRelocation(std::int64_t gameId, std::int64_t userId,
+                                  double x, double y, double z)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto room = m_impl->rooms.find(gameId);
+    if (room == m_impl->rooms.end())
+        return false;
+    const auto player = room->second.players.find(userId);
+    if (player == room->second.players.end() || !player->second.hasRelocation)
+        return false;
+    PlayerState& state = player->second;
+    const double elapsed = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - state.relocationSet).count();
+    if (elapsed < 0.0 || elapsed > 15.0)
+    {
+        state.hasRelocation = false;
+        return false;
+    }
+    const double horizontal =
+        std::hypot(x - state.relocation.x, z - state.relocation.z);
+    const double upward = y - state.relocation.y;
+    const double downward = state.relocation.y - y;
+    if (horizontal > 1.0 + 15.0 * elapsed ||
+        upward > 1.0 + 20.0 * elapsed ||
+        downward > 2.0 + 40.0 * elapsed + 12.0 * elapsed * elapsed)
+        return false;
+    state.hasRelocation = false;
+    return true;
+}
+
+std::string GameLogic::BlockingPart(std::int64_t gameId, double fromX,
+                                    double fromY, double fromZ, double toX,
+                                    double toY, double toZ)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto room = m_impl->rooms.find(gameId);
+    if (room == m_impl->rooms.end())
+        return {};
+    for (const StudioPart& part : room->second.project.parts)
+    {
+        if (std::abs(part.rotation.x) > 0.01f ||
+            std::abs(part.rotation.y) > 0.01f ||
+            std::abs(part.rotation.z) > 0.01f)
+            continue;
+        if (SegmentHitsPart(part, fromX, fromY, fromZ, toX, toY, toZ))
+            return part.name;
+    }
+    return {};
 }
 
 bool GameLogic::PlayerLeft(std::int64_t gameId, std::int64_t userId)

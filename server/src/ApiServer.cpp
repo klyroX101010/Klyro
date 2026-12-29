@@ -305,6 +305,27 @@ std::string ActiveSince()
     return AfterSeconds(-15);
 }
 
+constexpr double kMaxPlayerSpeed = 13.5;
+constexpr double kMaxPlayerJumpSpeed = 14.0;
+constexpr double kMovementSlack = 0.75;
+constexpr double kJumpSlack = 1.0;
+constexpr double kMaxMovementGapSeconds = 1.5;
+
+void RecordSuspiciousMovement(Database& db, std::int64_t userId,
+                              std::int64_t gameId, const std::string& details)
+{
+    const Json recent = db.One(
+        "SELECT 1 FROM anticheat_events WHERE user_id = ? AND game_id = ? "
+        "AND event_type = 'suspicious_movement' AND created_at >= ? LIMIT 1",
+        userId, gameId, AfterSeconds(-30));
+    if (!recent.is_null())
+        return;
+    db.Execute(
+        "INSERT INTO anticheat_events(user_id, event_type, details, game_id, created_at) "
+        "VALUES(?, 'suspicious_movement', ?, ?, ?)",
+        userId, details, gameId, Now());
+}
+
 Json GamePlayers(Database& db, std::int64_t gameId, const std::string& since)
 {
     Json players = db.Rows(
@@ -2192,10 +2213,98 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             Error(response, 403, "Game access is restricted");
             return;
         }
+        const std::string now = Now();
+        const Json previous = db.One(
+            "SELECT x, y, z, (julianday(?) - julianday(last_seen_at)) * 86400.0 AS elapsed "
+            "FROM game_players WHERE game_id = ? AND user_id = ?",
+            now, *id, auth.id);
+        if (previous.is_null())
+        {
+            Error(response, 409, "Join the game server before syncing");
+            return;
+        }
+        const double fromX = previous.value("x", 0.0);
+        const double fromY = previous.value("y", 0.0);
+        const double fromZ = previous.value("z", 0.0);
+        double elapsed = 0.0;
+        if (previous.contains("elapsed") && previous["elapsed"].is_number())
+            elapsed = previous["elapsed"].get<double>();
+        elapsed = std::clamp(elapsed, 0.0, kMaxMovementGapSeconds);
+        // Script teleports, new-round spawns, and fall respawns can move a
+        // player farther than normal running speed allows.
+        bool relocated = gameLogic.ConsumeRelocation(*id, auth.id, x, y, z);
+        if (!relocated && fromY < -20.0)
+        {
+            double spawnX = 0.0;
+            double spawnY = 0.0;
+            double spawnZ = 9.0;
+            (void)gameLogic.SpawnPoint(*id, spawnX, spawnY, spawnZ);
+            const double spawnDistanceX = x - spawnX;
+            const double spawnDistanceZ = z - spawnZ;
+            relocated =
+                spawnDistanceX * spawnDistanceX +
+                    spawnDistanceZ * spawnDistanceZ <= 25.0 &&
+                std::abs(y - spawnY) <= 5.0;
+        }
+        if (!relocated)
+        {
+            const double horizontal = std::hypot(x - fromX, z - fromZ);
+            const double horizontalAllowance =
+                kMaxPlayerSpeed * elapsed + kMovementSlack;
+            const double upward = y - fromY;
+            const double upwardAllowance =
+                kMaxPlayerJumpSpeed * elapsed + kJumpSlack;
+            std::string blockingPart;
+            std::string rejectedDetail;
+            if (horizontal > horizontalAllowance)
+            {
+                std::ostringstream detail;
+                detail << std::fixed << std::setprecision(2)
+                       << "Server sync check: horizontal move " << horizontal
+                       << " units in " << elapsed << " s (limit "
+                       << horizontalAllowance << ")";
+                rejectedDetail = detail.str();
+            }
+            else if (upward > upwardAllowance)
+            {
+                std::ostringstream detail;
+                detail << std::fixed << std::setprecision(2)
+                       << "Server sync check: upward move " << upward
+                       << " units in " << elapsed << " s (limit "
+                       << upwardAllowance << ")";
+                rejectedDetail = detail.str();
+            }
+            else
+            {
+                blockingPart = gameLogic.BlockingPart(
+                    *id, fromX, fromY, fromZ, x, y, z);
+                if (!blockingPart.empty())
+                {
+                    std::ostringstream detail;
+                    detail << std::fixed << std::setprecision(2)
+                           << "Server sync check: path crosses solid part "
+                           << blockingPart << " from (" << fromX << ", "
+                           << fromY << ", " << fromZ << ") to (" << x << ", "
+                           << y << ", " << z << ")";
+                    rejectedDetail = detail.str();
+                }
+            }
+            if (!rejectedDetail.empty())
+            {
+                RecordSuspiciousMovement(db, auth.id, *id, rejectedDetail);
+                Respond(response, 400,
+                        {{"error", blockingPart.empty()
+                            ? "Player movement is too fast"
+                            : "Player movement passed through a wall"},
+                         {"code", "movement_rejected"},
+                         {"position", Json::array({fromX, fromY, fromZ})}});
+                return;
+            }
+        }
         const int changed = db.Execute(
             "UPDATE game_players SET x = ?, y = ?, z = ?, yaw = ?, on_ground = ?, "
             "last_seen_at = ? WHERE game_id = ? AND user_id = ?",
-            x, y, z, yaw, onGround ? 1 : 0, Now(), *id, auth.id);
+            x, y, z, yaw, onGround ? 1 : 0, now, *id, auth.id);
         if (!changed)
         {
             Error(response, 409, "Join the game server before syncing");
