@@ -678,6 +678,7 @@ static int RunApp()
     nlohmann::json multiplayerScene = nlohmann::json::object();
     nlohmann::json multiplayerPlayerState = nlohmann::json::object();
     nlohmann::json multiplayerTeleport;
+    nlohmann::json multiplayerCorrection;
     nlohmann::json multiplayerSpawn;
     long long multiplayerRound = 0;
     int lastServerHealth = -1;
@@ -762,6 +763,7 @@ static int RunApp()
             multiplayerScene = nlohmann::json::object();
             multiplayerPlayerState = nlohmann::json::object();
             multiplayerTeleport = nlohmann::json();
+            multiplayerCorrection = nlohmann::json();
             multiplayerSpawn = nlohmann::json();
             multiplayerRound = 0;
             multiplayerOnGround = false;
@@ -847,6 +849,24 @@ static int RunApp()
                     }
                     const ApiResult result = api.SyncGame(
                         gameId, position.x, position.y, position.z, yaw, onGround);
+                    if (!result.ok && result.data.is_object() &&
+                        result.data.contains("code") && result.data["code"].is_string() &&
+                        result.data["code"].get<std::string>() == "movement_rejected" &&
+                        result.data.contains("position") &&
+                        result.data["position"].is_array() &&
+                        result.data["position"].size() == 3 &&
+                        result.data["position"][0].is_number() &&
+                        result.data["position"][1].is_number() &&
+                        result.data["position"][2].is_number())
+                    {
+                        {
+                            std::lock_guard<std::mutex> lock(multiplayerMutex);
+                            multiplayerCorrection = result.data["position"];
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                        nextSync = std::chrono::steady_clock::now();
+                        continue;
+                    }
                     if (!result.ok || !result.data.is_object() ||
                         !result.data.contains("players") ||
                         !result.data["players"].is_array())
@@ -1790,6 +1810,7 @@ static int RunApp()
                         multiplayerScene = nlohmann::json::object();
                         multiplayerPlayerState = nlohmann::json::object();
                         multiplayerTeleport = nlohmann::json();
+                        multiplayerCorrection = nlohmann::json();
                         multiplayerSpawn = nlohmann::json();
                         multiplayerRound = 0;
                         if (launchResponse.contains("playerState") &&
@@ -3008,6 +3029,7 @@ static int RunApp()
         nlohmann::json incomingScene = nlohmann::json::object();
         nlohmann::json incomingPlayerState = nlohmann::json::object();
         nlohmann::json incomingTeleport;
+        nlohmann::json incomingCorrection;
         nlohmann::json incomingSpawn;
         long long incomingRound = 0;
         {
@@ -3028,6 +3050,11 @@ static int RunApp()
             {
                 incomingTeleport = multiplayerTeleport;
                 multiplayerTeleport = nlohmann::json();
+            }
+            if (!multiplayerCorrection.is_null())
+            {
+                incomingCorrection = multiplayerCorrection;
+                multiplayerCorrection = nlohmann::json();
             }
             if (!multiplayerSpawn.is_null())
                 incomingSpawn = multiplayerSpawn;
@@ -3159,6 +3186,19 @@ static int RunApp()
             player.position = glm::vec3(
                 incomingTeleport[0].get<float>(), incomingTeleport[1].get<float>(),
                 incomingTeleport[2].get<float>());
+            player.velocity = glm::vec3(0.0f);
+            player.onGround = false;
+            std::lock_guard<std::mutex> lock(multiplayerMutex);
+            multiplayerPosition = player.position;
+            multiplayerOnGround = false;
+        }
+        if (incomingCorrection.is_array() && incomingCorrection.size() == 3 &&
+            incomingCorrection[0].is_number() && incomingCorrection[1].is_number() &&
+            incomingCorrection[2].is_number())
+        {
+            player.position = glm::vec3(
+                incomingCorrection[0].get<float>(), incomingCorrection[1].get<float>(),
+                incomingCorrection[2].get<float>());
             player.velocity = glm::vec3(0.0f);
             player.onGround = false;
             std::lock_guard<std::mutex> lock(multiplayerMutex);
