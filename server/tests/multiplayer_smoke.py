@@ -3716,25 +3716,26 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         initial_state = read_event_stream_state(event_response)
         assert len(initial_state["players"]) == 2, initial_state
 
+        time.sleep(0.1)
         status, snapshot = request(
             base, f"/api/v1/games/{game_id}/sync", "POST",
-            {"x": 12.5, "y": 2, "z": -4, "yaw": 1.25}, tokens[0],
+            {"x": 1, "y": 0.5, "z": 8, "yaw": 1.25}, tokens[0],
         )
         assert status == 200, (status, snapshot)
         player = next(player for player in snapshot["players"]
                       if player["userId"] == user_ids[0])
-        assert player["x"] == 12.5 and player["y"] == 2, player
+        assert player["x"] == 1 and player["y"] == 0.5, player
         assert player.get("onGround") is False, player
         state = read_event_stream_state(
             event_response,
-            lambda item: any(entry["userId"] == user_ids[0] and entry["x"] == 12.5
+            lambda item: any(entry["userId"] == user_ids[0] and entry["x"] == 1
                              for entry in item["players"]),
         )
         assert state["gameId"] == game_id, state
 
         status, guest_snapshot = request(
             base, f"/api/v1/games/{game_id}/sync", "POST",
-            {"x": 6, "y": 2, "z": -4, "yaw": 0, "onGround": True}, tokens[1],
+            {"x": 0.5, "y": 0.5, "z": 8.5, "yaw": 0, "onGround": True}, tokens[1],
         )
         assert status == 200, status
         guest_player = next(player for player in guest_snapshot["players"]
@@ -3742,7 +3743,7 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         assert guest_player.get("onGround") is True, guest_player
         guest_state = read_event_stream_state(
             event_response,
-            lambda item: any(entry["userId"] == user_ids[1] and entry["x"] == 6
+            lambda item: any(entry["userId"] == user_ids[1] and entry["x"] == 0.5
                              for entry in item["players"]),
         )
         guest_entry = next(entry for entry in guest_state["players"]
@@ -3771,11 +3772,27 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         state = read_event_stream_state(event_response, lambda item: len(item["players"]) == 1)
         assert state["players"][0]["userId"] == user_ids[0], state
 
+        time.sleep(0.1)
         status, snapshot = request(
             base, f"/api/v1/games/{game_id}/sync", "POST",
-            {"x": 13, "y": 2, "z": -4, "yaw": 1.25}, tokens[0],
+            {"x": 1.5, "y": 0.5, "z": 8, "yaw": 1.25}, tokens[0],
         )
         assert status == 200 and len(snapshot["players"]) == 1, (status, snapshot)
+        status, rejected = request(
+            base, f"/api/v1/games/{game_id}/sync", "POST",
+            {"x": 500, "y": 2, "z": -500, "yaw": 0}, tokens[0],
+        )
+        assert status == 400 and rejected.get("code") == "movement_rejected", (status, rejected)
+        assert rejected.get("error") == "Player movement is too fast", rejected
+        assert rejected.get("position") == [1.5, 0.5, 8], rejected
+        status, snapshot = request(
+            base, f"/api/v1/games/{game_id}/sync", "POST",
+            {"x": 1.5, "y": 0.5, "z": 8, "yaw": 1.25}, tokens[0],
+        )
+        assert status == 200 and len(snapshot["players"]) == 1, (status, snapshot)
+        stopped_player = next(player for player in snapshot["players"]
+                              if player["userId"] == user_ids[0])
+        assert stopped_player["x"] == 1.5, stopped_player
 
         status, _ = request(
             base, f"/api/v1/games/{game_id}/leave", "POST", {}, tokens[0]

@@ -114,9 +114,13 @@ struct RemoteAvatar
 {
     Character character;
     glm::vec3 position{0.0f};
+    glm::vec3 fromPosition{0.0f};
     glm::vec3 targetPosition{0.0f};
     glm::vec3 velocity{0.0f};
     float yaw = 0.0f;
+    float interpolationElapsed = 0.0f;
+    float interpolationDuration = 0.0f;
+    unsigned long long seenSnapshot = 0;
     std::chrono::steady_clock::time_point lastUpdate{};
 };
 
@@ -669,9 +673,12 @@ static int RunApp()
     float multiplayerYaw = 0.0f;
     bool multiplayerOnGround = false;
     nlohmann::json multiplayerSnapshot = nlohmann::json::array();
+    unsigned long long multiplayerSnapshotVersion = 0;
+    std::chrono::steady_clock::time_point multiplayerLastSync{};
     nlohmann::json multiplayerScene = nlohmann::json::object();
     nlohmann::json multiplayerPlayerState = nlohmann::json::object();
     nlohmann::json multiplayerTeleport;
+    nlohmann::json multiplayerCorrection;
     nlohmann::json multiplayerSpawn;
     long long multiplayerRound = 0;
     int lastServerHealth = -1;
@@ -751,9 +758,12 @@ static int RunApp()
         {
             std::lock_guard<std::mutex> lock(multiplayerMutex);
             multiplayerSnapshot = nlohmann::json::array();
+            ++multiplayerSnapshotVersion;
+            multiplayerLastSync = {};
             multiplayerScene = nlohmann::json::object();
             multiplayerPlayerState = nlohmann::json::object();
             multiplayerTeleport = nlohmann::json();
+            multiplayerCorrection = nlohmann::json();
             multiplayerSpawn = nlohmann::json();
             multiplayerRound = 0;
             multiplayerOnGround = false;
@@ -781,7 +791,17 @@ static int RunApp()
                     {
                         std::lock_guard<std::mutex> lock(multiplayerMutex);
                         if (state.contains("players") && state["players"].is_array())
-                            multiplayerSnapshot = state["players"];
+                        {
+                            // Sync replies are the main position source. Use the
+                            // event stream only as a fallback when sync stalls.
+                            const auto now = std::chrono::steady_clock::now();
+                            if (multiplayerLastSync.time_since_epoch().count() == 0 ||
+                                now - multiplayerLastSync > std::chrono::milliseconds(600))
+                            {
+                                multiplayerSnapshot = state["players"];
+                                ++multiplayerSnapshotVersion;
+                            }
+                        }
                         if (state.contains("messages") && state["messages"].is_array())
                             proximityMessages = state["messages"];
                         if (state.contains("scene") && state["scene"].is_object())
@@ -814,7 +834,7 @@ static int RunApp()
             multiplayerThread = std::thread([&, gameId]()
             {
                 bool connectionErrorReported = false;
-                const auto syncInterval = std::chrono::milliseconds(50);
+                const auto syncInterval = std::chrono::milliseconds(100);
                 auto nextSync = std::chrono::steady_clock::now();
                 while (!multiplayerStop.load())
                 {
@@ -829,6 +849,24 @@ static int RunApp()
                     }
                     const ApiResult result = api.SyncGame(
                         gameId, position.x, position.y, position.z, yaw, onGround);
+                    if (!result.ok && result.data.is_object() &&
+                        result.data.contains("code") && result.data["code"].is_string() &&
+                        result.data["code"].get<std::string>() == "movement_rejected" &&
+                        result.data.contains("position") &&
+                        result.data["position"].is_array() &&
+                        result.data["position"].size() == 3 &&
+                        result.data["position"][0].is_number() &&
+                        result.data["position"][1].is_number() &&
+                        result.data["position"][2].is_number())
+                    {
+                        {
+                            std::lock_guard<std::mutex> lock(multiplayerMutex);
+                            multiplayerCorrection = result.data["position"];
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                        nextSync = std::chrono::steady_clock::now();
+                        continue;
+                    }
                     if (!result.ok || !result.data.is_object() ||
                         !result.data.contains("players") ||
                         !result.data["players"].is_array())
@@ -841,7 +879,9 @@ static int RunApp()
                                     : result.message;
                         }
                         connectionErrorReported = true;
-                        for (int i = 0; i < 10 && !multiplayerStop.load(); ++i)
+                        // Retry quickly so a short network error does not freeze
+                        // remote movement for a full second.
+                        for (int i = 0; i < 2 && !multiplayerStop.load(); ++i)
                             std::this_thread::sleep_for(std::chrono::milliseconds(100));
                         nextSync = std::chrono::steady_clock::now();
                         continue;
@@ -849,6 +889,8 @@ static int RunApp()
                     {
                         std::lock_guard<std::mutex> lock(multiplayerMutex);
                         multiplayerSnapshot = result.data["players"];
+                        ++multiplayerSnapshotVersion;
+                        multiplayerLastSync = std::chrono::steady_clock::now();
                         if (result.data.contains("playerState") &&
                             result.data["playerState"].is_object())
                             multiplayerPlayerState = result.data["playerState"];
@@ -1763,9 +1805,12 @@ static int RunApp()
                         multiplayerYaw = 0.0f;
                         multiplayerOnGround = false;
                         multiplayerSnapshot = launchResponse["players"];
+                        ++multiplayerSnapshotVersion;
+                        multiplayerLastSync = {};
                         multiplayerScene = nlohmann::json::object();
                         multiplayerPlayerState = nlohmann::json::object();
                         multiplayerTeleport = nlohmann::json();
+                        multiplayerCorrection = nlohmann::json();
                         multiplayerSpawn = nlohmann::json();
                         multiplayerRound = 0;
                         if (launchResponse.contains("playerState") &&
@@ -2874,9 +2919,11 @@ static int RunApp()
             }
 
             nlohmann::json snapshot;
+            unsigned long long snapshotVersion = 0;
             {
                 std::lock_guard<std::mutex> lock(multiplayerMutex);
                 snapshot = multiplayerSnapshot;
+                snapshotVersion = multiplayerSnapshotVersion;
             }
             const auto updateTime = std::chrono::steady_clock::now();
             std::vector<long long> activeRemoteIds;
@@ -2901,27 +2948,59 @@ static int RunApp()
                 if (inserted)
                 {
                     avatar.position = nextPosition;
+                    avatar.fromPosition = nextPosition;
                     avatar.targetPosition = nextPosition;
                     avatar.lastUpdate = updateTime;
+                    avatar.interpolationElapsed = 0.0f;
+                    avatar.interpolationDuration = 0.0f;
+                    avatar.seenSnapshot = snapshotVersion;
                     avatar.character.SetShirtColor(AvatarColor(
                         entry.value("avatarColor", std::string("blue"))));
                 }
-                else if (glm::length(nextPosition - avatar.targetPosition) > 0.01f)
+                else if (avatar.seenSnapshot != snapshotVersion)
                 {
-                    const float elapsed = std::max(
+                    const float elapsed = std::clamp(
                         std::chrono::duration<float>(updateTime - avatar.lastUpdate).count(),
-                        0.1f);
-                    avatar.velocity = (nextPosition - avatar.targetPosition) / elapsed;
-                    const float speed = glm::length(avatar.velocity);
-                    if (speed > 20.0f)
-                        avatar.velocity *= 20.0f / speed;
+                        0.05f, 1.0f);
+                    const glm::vec3 delta = nextPosition - avatar.targetPosition;
+                    avatar.fromPosition = avatar.position;
                     avatar.targetPosition = nextPosition;
+                    avatar.interpolationElapsed = 0.0f;
+                    avatar.interpolationDuration = elapsed;
                     avatar.lastUpdate = updateTime;
+                    avatar.seenSnapshot = snapshotVersion;
+                    if (glm::length(delta) > 0.01f)
+                    {
+                        avatar.velocity = delta / std::max(elapsed, 0.05f);
+                        const float speed = glm::length(avatar.velocity);
+                        if (speed > 20.0f)
+                            avatar.velocity *= 20.0f / speed;
+                    }
+                    else
+                    {
+                        avatar.velocity = glm::vec3(0.0f);
+                    }
                 }
                 avatar.yaw = entry["yaw"].get<float>();
-                avatar.position += (avatar.targetPosition - avatar.position) *
-                    std::clamp(deltaTime * 18.0f, 0.0f, 1.0f);
-                avatar.velocity *= std::exp(-4.0f * std::max(deltaTime, 0.0f));
+                if (avatar.interpolationDuration > 0.0f)
+                {
+                    avatar.interpolationElapsed = std::min(
+                        avatar.interpolationElapsed + std::max(deltaTime, 0.0f),
+                        avatar.interpolationDuration);
+                    const float progress =
+                        avatar.interpolationElapsed / avatar.interpolationDuration;
+                    avatar.position = glm::mix(
+                        avatar.fromPosition, avatar.targetPosition, progress);
+                    if (progress >= 1.0f)
+                    {
+                        avatar.position = avatar.targetPosition;
+                        avatar.velocity = glm::vec3(0.0f);
+                    }
+                }
+                else
+                {
+                    avatar.position = avatar.targetPosition;
+                }
                 bool onGround = std::abs(avatar.velocity.y) < 0.75f;
                 if (entry.contains("onGround"))
                 {
@@ -2950,6 +3029,7 @@ static int RunApp()
         nlohmann::json incomingScene = nlohmann::json::object();
         nlohmann::json incomingPlayerState = nlohmann::json::object();
         nlohmann::json incomingTeleport;
+        nlohmann::json incomingCorrection;
         nlohmann::json incomingSpawn;
         long long incomingRound = 0;
         {
@@ -2970,6 +3050,11 @@ static int RunApp()
             {
                 incomingTeleport = multiplayerTeleport;
                 multiplayerTeleport = nlohmann::json();
+            }
+            if (!multiplayerCorrection.is_null())
+            {
+                incomingCorrection = multiplayerCorrection;
+                multiplayerCorrection = nlohmann::json();
             }
             if (!multiplayerSpawn.is_null())
                 incomingSpawn = multiplayerSpawn;
@@ -3101,6 +3186,19 @@ static int RunApp()
             player.position = glm::vec3(
                 incomingTeleport[0].get<float>(), incomingTeleport[1].get<float>(),
                 incomingTeleport[2].get<float>());
+            player.velocity = glm::vec3(0.0f);
+            player.onGround = false;
+            std::lock_guard<std::mutex> lock(multiplayerMutex);
+            multiplayerPosition = player.position;
+            multiplayerOnGround = false;
+        }
+        if (incomingCorrection.is_array() && incomingCorrection.size() == 3 &&
+            incomingCorrection[0].is_number() && incomingCorrection[1].is_number() &&
+            incomingCorrection[2].is_number())
+        {
+            player.position = glm::vec3(
+                incomingCorrection[0].get<float>(), incomingCorrection[1].get<float>(),
+                incomingCorrection[2].get<float>());
             player.velocity = glm::vec3(0.0f);
             player.onGround = false;
             std::lock_guard<std::mutex> lock(multiplayerMutex);
