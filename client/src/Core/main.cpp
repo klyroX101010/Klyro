@@ -39,6 +39,7 @@
 #include "Rendering/Hud.h"
 #include "UI/UiKit.h"
 #include "UI/MarketPlace.h"
+#include "UI/WelcomeAnimation.h"
 #include "Scene/Player.h"
 #include "Scene/Character.h"
 #include "Scene/Raycast.h"
@@ -1640,6 +1641,7 @@ static int RunApp()
     const glm::vec3 sunDirection = glm::normalize(glm::vec3(-0.45f, 0.36f, -0.82f));
 
     double lastTime = glfwGetTime();
+    WelcomeAnimation welcomeAnimation;
 #ifdef _WIN32
     std::chrono::steady_clock::time_point lastDebuggerCheck = std::chrono::steady_clock::now();
 #endif
@@ -1937,6 +1939,35 @@ static int RunApp()
             mousePressed = false;
             mouseDown = false;
         }
+
+        // --- Welcome intro: plays once on launch, skippable with a click or any key ---
+        if (welcomeAnimation.Active())
+        {
+            bool skip = mousePressed;
+            for (int button = GLFW_MOUSE_BUTTON_1; button <= GLFW_MOUSE_BUTTON_LAST && !skip; ++button)
+                skip = window.IsMouseButtonDown(button);
+            for (int key = GLFW_KEY_SPACE; key <= GLFW_KEY_LAST && !skip; ++key)
+                skip = window.IsKeyDown(key);
+            if (welcomeAnimation.Update(now, skip))
+            {
+                glClearColor(ui::bg.r, ui::bg.g, ui::bg.b, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                hud.SetVerticalOffset(0.0f);
+                hud.Begin(screenWidth, screenHeight);
+                welcomeAnimation.Draw(hud, screenWidth, screenHeight, KLYRO_CLIENT_VERSION);
+#ifdef _WIN32
+                DrawWindowChrome(hud, chromeMousePosition, screenWidth, screenHeight);
+#endif
+                hud.End();
+                window.SwapBuffers();
+                continue;
+            }
+            // The intro just ended this frame: do not let its skip input click the UI underneath.
+            mousePressed = false;
+            mouseDown = false;
+            mouseWasDown = true;
+        }
+
         if (homeScreen)
             mousePosition.y -= chromeHeight;
         if (gameLaunchPending)
