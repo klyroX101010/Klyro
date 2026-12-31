@@ -31,12 +31,6 @@ jobs:
         with:
           ref: ${{ inputs.source-ref || github.sha }}
 
-      - name: Install Rust toolchain
-        shell: pwsh
-        run: |
-          rustup toolchain install 1.97.1 --profile minimal
-          rustup default 1.97.1
-
       - name: Cache vcpkg binary packages
         uses: actions/cache@v6
         with:

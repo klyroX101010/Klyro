@@ -102,13 +102,6 @@ joining the game server, or starting anti-cheat protection. If a stage takes lon
 than 30 seconds, the status warns that launch remains blocked; protected games do
 not start until anti-cheat initialization succeeds.
 
-On the `test/rook-engine` branch the client's 3D renderer and characters come
-from [Rook](https://github.com/AsyncFinn/rook), vendored under `third_party/rook`.
-The CMake build runs `cargo build -p klyro-rook-bridge --lib`, so install Rust
-1.97.1 or later and keep `cargo` on `PATH`. See `third_party/rook/KLYRO_BRIDGE.md`
-for the bridge API and the preview command that renders a sample world with two
-R6 avatars to a PNG.
-
 Install CMake, Visual C++, and vcpkg. With vcpkg as an environment-wide toolchain:
 
 ```powershell

@@ -30,8 +30,13 @@
 #endif
 
 #include "Window/Window.h"
+#include "Rendering/Shader.h"
+#include "Rendering/Mesh.h"
+#include "Rendering/Material.h"
+#include "Rendering/Model.h"
+#include "Rendering/ShadowMap.h"
+#include "Rendering/Sky.h"
 #include "Rendering/Hud.h"
-#include "Rendering/RookRenderer.h"
 #include "UI/UiKit.h"
 #include "UI/MarketPlace.h"
 #include "Scene/Player.h"
@@ -52,6 +57,7 @@
 #include "Studio/StudioProject.h"
 #include "Studio/KlyroScript.h"
 #include "Studio/StudioEditor.h"
+#include "Studio/StudioSurface.h"
 
 #ifndef KLYRO_CLIENT_VERSION
 #define KLYRO_CLIENT_VERSION "0.0.0"
@@ -87,27 +93,14 @@ struct WorldBlock
     std::string texture = "None";
 };
 
-// Klyro Studio rotation: degrees around X, then Y, then Z (the order Rook's
-// bridge applies too).
-static RookBlock MakeRookBlock(const glm::vec3& center, const glm::vec3& size,
-                               const glm::vec3& rotationDegrees, const glm::vec3& color,
-                               const std::string& material)
+static glm::mat4 BlockMatrix(const WorldBlock& block)
 {
-    RookBlock block;
-    block.position = center;
-    block.size = size;
-    block.rotationDegrees = rotationDegrees;
-    block.color = color;
-    block.material = RookRenderer::MaterialFromName(material);
-    block.shape = 0;
-    return block;
-}
-
-static RookBlock MakeRookBlock(const WorldBlock& block)
-{
-    // WorldBlock::position is the bottom-center; a Rook part's position is its center.
-    return MakeRookBlock(block.position + glm::vec3(0.0f, block.size.y * 0.5f, 0.0f),
-                         block.size, block.rotation, block.color, block.material);
+    glm::mat4 matrix = glm::translate(
+        glm::mat4(1.0f), block.position + glm::vec3(0.0f, block.size.y * 0.5f, 0.0f));
+    matrix = glm::rotate(matrix, glm::radians(block.rotation.x), glm::vec3(1.0f, 0.0f, 0.0f));
+    matrix = glm::rotate(matrix, glm::radians(block.rotation.y), glm::vec3(0.0f, 1.0f, 0.0f));
+    matrix = glm::rotate(matrix, glm::radians(block.rotation.z), glm::vec3(0.0f, 0.0f, 1.0f));
+    return glm::scale(matrix, block.size);
 }
 
 static int BlockTerrainHeight(int x, int z)
@@ -165,8 +158,8 @@ static std::string ResolveAssetDir()
 
     for (const auto& candidate : candidates)
     {
-        if (std::filesystem::exists(candidate / "Shaders" / "hud.vert") &&
-            std::filesystem::exists(candidate / "Shaders" / "hud.frag"))
+        if (std::filesystem::exists(candidate / "Shaders" / "basic.vert") &&
+            std::filesystem::exists(candidate / "Shaders" / "basic.frag"))
         {
             return candidate.string();
         }
@@ -261,23 +254,59 @@ static int RunApp()
         return -1;
     }
 
+    Shader shader(assetDir + "/Shaders/basic.vert", assetDir + "/Shaders/basic.frag");
+    if (!shader.IsValid())
+    {
+        return -1;
+    }
+
+    Shader shadowShader(assetDir + "/Shaders/shadow.vert", assetDir + "/Shaders/shadow.frag");
+    if (!shadowShader.IsValid())
+    {
+        return -1;
+    }
+
+    Sky sky(assetDir);
+    if (!sky.IsValid())
+    {
+        return -1;
+    }
+
     Hud hud(assetDir);
     if (!hud.IsValid())
     {
         return -1;
     }
 
-    // Rook's wgpu renderer draws the 3D world (ground, blocks) and every
-    // character with Rook's R6 rig; the HUD stays on OpenGL.
-    RookRenderer rookRenderer;
-    if (!rookRenderer.Initialize())
+    // 4096 x 4096 depth texture covering 100 x 100 units around the player.
+    // On a weaker graphics card, try 2048.
+    ShadowMap sunShadow(4096, 50.0f, 100.0f);
+    if (!sunShadow.IsValid())
     {
-        std::cerr << "Could not start the Rook renderer: " << rookRenderer.LastError() << "\n";
         return -1;
     }
-    if (!rookRenderer.IsAvailable())
+
+    // --- Ground: our own big plane, with the asset's textures tiled over it ---
+    const float groundHalfSize = 300.0f;
+    const float groundTileSize = 6.0f;   // world units covered by one repeat of the texture
+    auto ground = Mesh::CreatePlane(groundHalfSize, groundHalfSize * 2.0f / groundTileSize);
+    auto cube = Mesh::CreateCube();
+
+    Material groundMaterial;
+    std::cout << "Loading ground textures (this can take a few seconds)...\n";
     {
-        std::cerr << "Rook renderer unavailable: " << rookRenderer.LastError() << "\n";
+        auto groundAsset = Model::Load(assetDir + "/Models/ground.glb", true);
+        if (groundAsset && groundAsset->GetPart(0))
+        {
+            groundMaterial = groundAsset->GetPart(0)->material;
+        }
+        else
+        {
+            groundMaterial.color = glm::vec3(0.40f, 0.55f, 0.30f);
+            groundMaterial.specStrength = 0.02f;
+            groundMaterial.shininess = 8.0f;
+            groundMaterial.checker = 1.0f;
+        }
     }
 
     std::vector<Box> colliders;
@@ -1602,6 +1631,14 @@ static int RunApp()
         pageTextField = -1;
     };
 
+    // Sky / lighting settings
+    const glm::vec3 ambientSky(0.54f, 0.58f, 0.74f);     // colour of the light coming from above
+    const glm::vec3 groundBounce(0.42f, 0.38f, 0.31f);   // colour of light bounced up from the ground
+    const float fogDensity = 0.009f;
+
+    // Direction TOWARDS the sun: in front of you and to the left, fairly low.
+    const glm::vec3 sunDirection = glm::normalize(glm::vec3(-0.45f, 0.36f, -0.82f));
+
     double lastTime = glfwGetTime();
 #ifdef _WIN32
     std::chrono::steady_clock::time_point lastDebuggerCheck = std::chrono::steady_clock::now();
@@ -1909,20 +1946,42 @@ static int RunApp()
         {
             auto drawScene = [&](const Camera& cam)
             {
-                std::vector<RookBlock> studioBlocks;
-                studioBlocks.reserve(studioProject.parts.size());
+                const glm::mat4 view = cam.GetView();
+                const glm::mat4 projection = cam.GetProjection(window.GetAspect());
+                glViewport(0, 0, screenWidth, screenHeight);
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                sky.Draw(view, projection, sunDirection, static_cast<float>(now));
+                shader.Bind();
+                shader.SetMat4("view", view);
+                shader.SetMat4("projection", projection);
+                shader.SetVec3("viewPos", cam.position);
+                shader.SetVec3("lightDir", sunDirection);
+                shader.SetVec3("sunColor", sky.sunColor);
+                shader.SetVec3("skyColor", ambientSky);
+                shader.SetVec3("groundColor", groundBounce);
+                shader.SetVec3("fogColor", sky.horizonColor);
+                shader.SetFloat("fogDensity", fogDensity);
+                shader.SetFloat("fill", 0.0f);
+                glm::mat4 noShadow(0.0f);
+                noShadow[3] = glm::vec4(0.0f, 0.0f, 2.0f, 1.0f);
+                shader.SetMat4("lightSpaceMatrix", noShadow);
+                shader.SetInt("shadowMap", 3);
+                sunShadow.BindTexture(3);
+                groundMaterial.Apply(shader);
+                shader.SetMat4("model", glm::mat4(1.0f));
+                ground->Draw();
+                shader.SetFloat("detail", 1.0f);
                 for (const StudioPart& part : studioProject.parts)
                 {
-                    // StudioPart::position is the part's center.
-                    studioBlocks.push_back(MakeRookBlock(part.position, part.size,
-                                                         part.rotation, part.color, part.material));
+                    Material material;
+                    ApplyStudioSurface(material, part);
+                    material.Apply(shader);
+                    shader.SetMat4("model", BlockMatrix(
+                        {part.position - glm::vec3(0.0f, part.size.y * 0.5f, 0.0f),
+                         part.size, part.color, part.rotation}));
+                    cube->Draw();
                 }
-                glViewport(0, 0, screenWidth, screenHeight);
-                glClearColor(0.76f, 0.61f, 0.66f, 1.0f);
-                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-                rookRenderer.RenderFrame(cam, studioBlocks, {}, now, 0, 0,
-                                         screenWidth, screenHeight);
-                glViewport(0, 0, screenWidth, screenHeight);
+                shader.SetFloat("detail", 0.0f);
             };
             using Action = StudioEditor::Action;
             const Action action = studioEditor.Frame(window, hud, studioProject, pageStatus,
@@ -4690,27 +4749,76 @@ static int RunApp()
         if (!mouseDown)
             studioDraggingPart = false;
 
-        // --- Rook renders the world and the R6 avatars for this frame ---
+        // --- Pass 1: draw the world from the sun's point of view (depth only) ---
+        glm::mat4 lightSpace = sunShadow.Update(player.position, sunDirection);
         const float headAlpha = glm::smoothstep(
             0.2f, 1.25f, player.camera.CurrentZoomDistance());
-        std::vector<RookBlock> rookBlocks;
-        rookBlocks.reserve(gameBlocks.size());
-        for (const WorldBlock& block : gameBlocks)
-            rookBlocks.push_back(MakeRookBlock(block));
-        std::vector<RookAvatar> rookAvatars;
-        rookAvatars.reserve(remoteAvatars.size() + 1);
-        for (const auto& entry : remoteAvatars)
-            rookAvatars.push_back(MakeRookAvatar(entry.second.character,
-                                                 entry.second.position, headAlpha));
-        if (!homeScreen)
-            rookAvatars.push_back(MakeRookAvatar(character, player.position, headAlpha));
 
-        glViewport(0, 0, screenWidth, screenHeight);
-        glClearColor(0.76f, 0.61f, 0.66f, 1.0f);
+        shadowShader.Bind();
+        shadowShader.SetMat4("lightSpaceMatrix", lightSpace);
+        sunShadow.BeginPass();
+        for (const WorldBlock& block : gameBlocks)
+        {
+            shadowShader.SetMat4("model", BlockMatrix(block));
+            cube->Draw();
+        }
+        for (const auto& entry : remoteAvatars)
+            entry.second.character.DrawDepth(
+                shadowShader, *cube, entry.second.position, headAlpha);
+        if (!homeScreen)
+        {
+            character.DrawDepth(shadowShader, *cube, player.position, headAlpha);
+        }
+        sunShadow.EndPass(screenWidth, screenHeight);
+
+        // --- Pass 2: the sky first, then the world on top ---
+        glm::mat4 view = player.camera.GetView();
+        glm::mat4 projection = player.camera.GetProjection(window.GetAspect());
+
+        glClearColor(sky.horizonColor.r, sky.horizonColor.g, sky.horizonColor.b, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        rookRenderer.RenderFrame(player.camera, rookBlocks, rookAvatars, now,
-                                 0, 0, screenWidth, screenHeight);
-        glViewport(0, 0, screenWidth, screenHeight);
+
+        sky.Draw(view, projection, sunDirection, static_cast<float>(now));
+
+        shader.Bind();
+        shader.SetMat4("view", view);
+        shader.SetMat4("projection", projection);
+        shader.SetVec3("viewPos", player.camera.position);
+        shader.SetVec3("lightDir", sunDirection);
+        shader.SetVec3("sunColor", sky.sunColor);
+        shader.SetVec3("skyColor", ambientSky);
+        shader.SetVec3("groundColor", groundBounce);
+        shader.SetVec3("fogColor", sky.horizonColor);
+        shader.SetFloat("fogDensity", fogDensity);
+        shader.SetFloat("fill", 0.0f);               // no extra self-lighting for the world
+
+        shader.SetMat4("lightSpaceMatrix", lightSpace);
+        shader.SetInt("shadowMap", 3);
+        sunShadow.BindTexture(3);
+
+        // Ground
+        groundMaterial.Apply(shader);
+        shader.SetMat4("model", glm::mat4(1.0f));
+        ground->Draw();
+
+        shader.SetFloat("detail", 1.0f);
+        for (const WorldBlock& block : gameBlocks)
+        {
+            Material material;
+            ApplyStudioSurface(material, block.material, block.texture, block.color);
+            material.Apply(shader);
+            shader.SetMat4("model", BlockMatrix(block));
+            cube->Draw();
+        }
+        shader.SetFloat("detail", 0.0f);
+
+        for (const auto& entry : remoteAvatars)
+            entry.second.character.Draw(
+                shader, *cube, entry.second.position, headAlpha);
+        if (!homeScreen)
+        {
+            character.Draw(shader, *cube, player.position, headAlpha);
+        }
 
         // --- The in-game overlay, on top of everything ---
         hud.SetVerticalOffset(homeScreen ? chromeHeight : 0.0f);
@@ -7148,24 +7256,29 @@ static int RunApp()
             previewCharacter.Update(glm::vec3(0.0f), deltaTime, true);
 
             const glm::vec3 eye(0.0f, 1.3f, 4.6f);
-            const glm::vec3 lookAt(0.0f, 1.0f, 0.0f);
-            const glm::vec3 toTarget = glm::normalize(lookAt - eye);
-            Camera previewCamera;
-            previewCamera.position = eye;
-            previewCamera.fov = 35.0f;
-            previewCamera.pitch = glm::degrees(std::asin(toTarget.y));
-            previewCamera.yaw = glm::degrees(std::atan2(toTarget.z, toTarget.x));
-            const int viewX = static_cast<int>(panelX);
-            const int viewY = static_cast<int>(screenHeight - (148.0f + chromeHeight + viewH));
-            const int viewWidth = std::max(1, static_cast<int>(panelW));
-            const int viewHeight = std::max(1, static_cast<int>(viewH));
-            std::vector<RookAvatar> previewAvatars;
-            previewAvatars.push_back(MakeRookAvatar(previewCharacter, glm::vec3(0.0f)));
-            glViewport(viewX, viewY, viewWidth, viewHeight);
+            glViewport(static_cast<int>(panelX),
+                       static_cast<int>(screenHeight - (148.0f + chromeHeight + viewH)),
+                       static_cast<int>(panelW), static_cast<int>(viewH));
             glEnable(GL_DEPTH_TEST);
             glClear(GL_DEPTH_BUFFER_BIT);
-            rookRenderer.RenderFrame(previewCamera, {}, previewAvatars, now,
-                                     viewX, viewY, viewWidth, viewHeight);
+            shader.Bind();
+            shader.SetMat4("view", glm::lookAt(eye, glm::vec3(0.0f, 1.0f, 0.0f),
+                                               glm::vec3(0.0f, 1.0f, 0.0f)));
+            shader.SetMat4("projection", glm::perspective(glm::radians(35.0f),
+                                                          panelW / viewH, 0.1f, 50.0f));
+            shader.SetVec3("viewPos", eye);
+            shader.SetVec3("lightDir", glm::normalize(glm::vec3(0.4f, 0.8f, 0.6f)));
+            shader.SetVec3("sunColor", glm::vec3(1.0f, 0.96f, 0.9f));
+            shader.SetVec3("skyColor", glm::vec3(0.45f, 0.5f, 0.6f));
+            shader.SetVec3("groundColor", glm::vec3(0.25f, 0.22f, 0.2f));
+            shader.SetFloat("fogDensity", 0.0f);
+            shader.SetFloat("fill", 0.15f);
+            glm::mat4 noShadow(0.0f);
+            noShadow[3] = glm::vec4(0.0f, 0.0f, 2.0f, 1.0f);
+            shader.SetMat4("lightSpaceMatrix", noShadow);
+            shader.SetInt("shadowMap", 3);
+            sunShadow.BindTexture(3);
+            previewCharacter.Draw(shader, *cube, glm::vec3(0.0f));
             glViewport(0, 0, screenWidth, screenHeight);
         }
 
