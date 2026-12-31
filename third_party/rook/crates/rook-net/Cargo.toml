@@ -1,0 +1,21 @@
+[package]
+name = "rook-net"
+description = "Replication between Rook DataModels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tracing.workspace = true
+rook-types.workspace = true
+rook-reflection.workspace = true
+rook-dom.workspace = true
+rook-terrain.workspace = true
+profiling.workspace = true
+rustc-hash.workspace = true
+
+[lints]
+workspace = true

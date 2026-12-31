@@ -1,0 +1,38 @@
+[package]
+name = "rook-cli"
+description = "Opens places in the player, and inspects places and Rook's own files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+# Embeds the app icon and manifest (resources/README.md)
+build = "../build.rs"
+
+[[bin]]
+name = "rook"
+path = "src/main.rs"
+
+[dependencies]
+rook-engine.workspace = true
+rook-platform = { workspace = true, features = ["native"] }
+rook-content.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+rfd.workspace = true
+rpassword.workspace = true
+
+[features]
+default = ["developer-overrides"]
+# Developer settings (rook-engine's feature of the same name).
+developer-overrides = ["rook-engine/developer-overrides"]
+# A build for other people: `cargo dist`.
+published = ["rook-engine/published"]
+
+[build-dependencies]
+resvg.workspace = true
+embed-resource.workspace = true
+
+[lints]
+workspace = true

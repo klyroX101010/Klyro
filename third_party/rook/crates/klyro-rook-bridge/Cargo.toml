@@ -1,0 +1,27 @@
+[package]
+name = "klyro-rook-bridge"
+description = "C ABI bridge that lets the Klyro client render worlds and avatars with Rook"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "klyro_rook_bridge"
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "klyro-rook-preview"
+path = "src/bin/klyro-rook-preview.rs"
+
+[dependencies]
+rook-render.workspace = true
+rook-platform = { workspace = true, features = ["native"] }
+rook-types.workspace = true
+glam.workspace = true
+image.workspace = true
+
+[lints.rust]
+unsafe_code = "allow"

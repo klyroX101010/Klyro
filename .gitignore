@@ -1,5 +1,6 @@
 build/
 data/
+.rook-target/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal

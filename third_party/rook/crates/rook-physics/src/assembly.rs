@@ -1,0 +1,310 @@
+//! Assemblies: parts joined by rigid joints, which move as one body.
+//!
+//! Like [`crate::joints`], this reads the DOM alone. The root part stays
+//! where it is and the others are placed from it through the joints, so
+//! a joint that becomes active snaps its non-root side into place.
+//!
+//! Anchored parts split assemblies (observed in Studio 0.741): each
+//! anchored part is the root of its own assembly, so two anchored parts
+//! welded together don't move together. Unanchored parts joined to each
+//! other form a cluster; a cluster joined to anchored parts belongs to the
+//! assembly of one of them, the one whose joint is newest in Studio.
+
+pub(crate) mod bodies;
+mod clusters;
+mod moves;
+
+pub use clusters::Clusters;
+use clusters::{Joints, anchored_members};
+pub use moves::{move_part, move_parts, part_velocity, set_velocity};
+
+use std::collections::VecDeque;
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::rc::Rc;
+
+use rook_dom::{Dom, DomError, InstanceId};
+use rook_types::{CFrame, Value};
+
+use crate::joints::{Joint, part_joints};
+use crate::shape::is_part;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Member {
+    pub part: InstanceId,
+    /// The part's pose relative to the root.
+    pub offset: CFrame,
+    /// The joint placing it, and the index of the member on its other side
+    /// (`None` for the root).
+    link: Option<(Joint, usize)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Assembly {
+    /// Root first, then the others in breadth-first order from it.
+    pub members: Vec<Member>,
+    /// Whether the root is Anchored, which anchors the whole assembly.
+    pub anchored: bool,
+    /// Non-rigid joints (hinges) attached to a member.
+    pub hinges: Vec<Joint>,
+}
+
+impl Assembly {
+    /// The assembly `part` belongs to. Parts outside Workspace's world
+    /// have none.
+    pub fn of(dom: &Dom, part: InstanceId) -> Option<Self> {
+        Self::of_with(dom, part, &mut Clusters::default())
+    }
+
+    /// [`Assembly::of`], reusing clusters found for earlier parts.
+    pub fn of_with(dom: &Dom, part: InstanceId, clusters: &mut Clusters) -> Option<Self> {
+        let ws = dom.find_service("Workspace")?;
+        if !is_part(dom, part) || !crate::shape::in_workspace_world(dom, ws, part) {
+            return None;
+        }
+        let (root, parts) = if is_anchored(dom, part) {
+            (part, anchored_members(dom, part, clusters))
+        } else {
+            let cluster = clusters.get(dom, part);
+            match cluster.anchor(dom) {
+                Some(anchor) => (anchor, anchored_members(dom, anchor, clusters)),
+                None => (root_of(dom, &cluster.parts), cluster.parts.clone()),
+            }
+        };
+        Some(Self::build(dom, root, &parts, &mut clusters.joints))
+    }
+
+    /// Lay out `parts` from `root` through the rigid joints between them.
+    fn build(dom: &Dom, root: InstanceId, parts: &[InstanceId], joints: &mut Joints) -> Self {
+        let inside: FxHashSet<InstanceId> = parts.iter().copied().collect();
+        let mut members = vec![Member {
+            part: root,
+            offset: CFrame::IDENTITY,
+            link: None,
+        }];
+        let mut placed = FxHashMap::from_iter([(root, 0)]);
+        let mut queue = VecDeque::from([root]);
+        let mut hinges: Vec<Joint> = Vec::new();
+        while let Some(p) = queue.pop_front() {
+            let from = placed[&p];
+            for &j in joints.of(dom, p).iter() {
+                if !j.kind.is_rigid() {
+                    if !hinges.iter().any(|h| h.id == j.id) {
+                        hinges.push(j);
+                    }
+                    continue;
+                }
+                let other = j.other(p);
+                if !inside.contains(&other) || placed.contains_key(&other) {
+                    continue;
+                }
+                placed.insert(other, members.len());
+                members.push(Member {
+                    part: other,
+                    offset: CFrame::IDENTITY,
+                    link: Some((j, from)),
+                });
+                queue.push_back(other);
+            }
+        }
+        let mut asm = Self {
+            members,
+            anchored: is_anchored(dom, root),
+            hinges,
+        };
+        asm.refresh_offsets(dom);
+        asm
+    }
+
+    pub fn root(&self) -> InstanceId {
+        self.members[0].part
+    }
+
+    pub fn offset_of(&self, part: InstanceId) -> Option<CFrame> {
+        self.members
+            .iter()
+            .find(|m| m.part == part)
+            .map(|m| m.offset)
+    }
+
+    pub fn joints(&self) -> impl Iterator<Item = &Joint> {
+        self.members
+            .iter()
+            .filter_map(|m| m.link.as_ref().map(|(j, _)| j))
+    }
+
+    /// Recompute offsets from the joints (after a C0, C1, Transform or
+    /// motor angle changed).
+    pub fn refresh_offsets(&mut self, dom: &Dom) {
+        for i in 1..self.members.len() {
+            let Some((j, from)) = self.members[i].link else {
+                continue;
+            };
+            let rel = crate::joints::offset(dom, &j);
+            let rel = if j.part0 == self.members[from].part {
+                rel
+            } else {
+                rel.inverse()
+            };
+            self.members[i].offset = self.members[from].offset * rel;
+        }
+    }
+
+    /// Write every member's CFrame from the root's.
+    pub fn place(&self, dom: &mut Dom, root: CFrame) -> Result<(), DomError> {
+        for m in &self.members {
+            let cf = (root * m.offset).orthonormalize();
+            write_cframe(dom, m.part, cf)?;
+        }
+        Ok(())
+    }
+
+    /// Put `part` at `cf` (orthonormal already) and the other members
+    /// where that puts them. Placing the assembly again around the same
+    /// part's CFrame writes the same values, so it changes nothing: a
+    /// move physics takes up after a script or a client made it isn't
+    /// journaled a second time, rounded differently. Such a second entry
+    /// was sent back to the client that owned the assembly as a move of
+    /// the server's, a frame stale, snapping its character back.
+    pub fn place_around(
+        &self,
+        dom: &mut Dom,
+        part: InstanceId,
+        cf: CFrame,
+    ) -> Result<(), DomError> {
+        let root = cf * self.offset_of(part).unwrap_or(CFrame::IDENTITY).inverse();
+        for m in &self.members {
+            let at = if m.part == part {
+                cf
+            } else {
+                (root * m.offset).orthonormalize()
+            };
+            write_cframe(dom, m.part, at)?;
+        }
+        Ok(())
+    }
+
+    /// `AssemblyMass`: the members' masses, except Massless ones that
+    /// aren't the root; infinite when anchored.
+    pub fn mass(&self, dom: &Dom, physics: &crate::Physics) -> f32 {
+        if self.anchored {
+            return f32::INFINITY;
+        }
+        self.members
+            .iter()
+            .enumerate()
+            .filter(|(i, m)| *i == 0 || !is_massless(dom, m.part))
+            .map(|(_, m)| physics.part_mass(dom, m.part))
+            .sum()
+    }
+
+    /// `AssemblyCenterOfMass`, in the world: each member's own center by its
+    /// mass.
+    pub fn center_of_mass(&self, dom: &Dom, physics: &crate::Physics) -> glam::Vec3 {
+        let root = dom
+            .cframe_property(self.root(), "CFrame")
+            .unwrap_or(CFrame::IDENTITY);
+        let (mut sum, mut mass) = (glam::Vec3::ZERO, 0.0);
+        for (i, m) in self.members.iter().enumerate() {
+            if i == 0 || !is_massless(dom, m.part) {
+                let w = physics.part_mass(dom, m.part);
+                sum += physics.part_center(dom, m.part, root * m.offset) * w;
+                mass += w;
+            }
+        }
+        if mass > 0.0 {
+            sum / mass
+        } else {
+            physics.part_center(dom, self.root(), root)
+        }
+    }
+}
+
+/// Set a part's `CFrame`, found by its id: moves write one per part.
+fn write_cframe(dom: &mut Dom, part: InstanceId, cf: CFrame) -> Result<(), DomError> {
+    static CFRAME: std::sync::OnceLock<Option<rook_reflection::PropertyId>> =
+        std::sync::OnceLock::new();
+    let cframe = *CFRAME.get_or_init(|| {
+        let db = dom.database();
+        let part = db.class_by_name("BasePart")?;
+        Some(db.find_canonical_property(part.id, "CFrame")?.id)
+    });
+    match cframe.filter(|_| is_part(dom, part)) {
+        Some(p) => dom.set_property(part, p, Value::CFrame(cf)),
+        // Not a part: whatever a `CFrame` by name does there.
+        None => dom.set_property_by_name(part, "CFrame", Value::CFrame(cf)),
+    }
+}
+
+/// `GetConnectedParts`: the part and the parts rigidly joined to it; with
+/// `recursive`, everything reachable through rigid joints, past anchored
+/// parts too (observed), so it can be more than the assembly.
+pub fn connected_parts(dom: &Dom, part: InstanceId, recursive: bool) -> Vec<InstanceId> {
+    let mut parts = vec![part];
+    let mut seen = FxHashSet::from_iter([part]);
+    let mut next = 0;
+    while next < parts.len() && (recursive || next == 0) {
+        let p = parts[next];
+        for j in part_joints(dom, p) {
+            if j.kind.is_rigid() && seen.insert(j.other(p)) {
+                parts.push(j.other(p));
+            }
+        }
+        next += 1;
+    }
+    parts
+}
+
+fn is_anchored(dom: &Dom, part: InstanceId) -> bool {
+    dom.bool_property(part, "Anchored") == Some(true)
+}
+
+pub(crate) fn is_massless(dom: &Dom, part: InstanceId) -> bool {
+    dom.bool_property(part, "Massless") == Some(true)
+}
+
+/// The root of an unanchored cluster (creator-docs "Assemblies"; order
+/// measured in Studio, docs/behavior/physics/joints.md#the-root-part):
+/// non-Massless parts, then the highest RootPriority, then the largest
+/// [`root_size`], then the part made last (clones count as made when
+/// cloned), whatever order they were parented in.
+fn root_of(dom: &Dom, parts: &[InstanceId]) -> InstanceId {
+    let key = |p: InstanceId| {
+        (
+            !is_massless(dom, p),
+            root_priority(dom, p),
+            root_size(dom, p),
+            dom.creation_order(p),
+        )
+    };
+    parts
+        .iter()
+        .copied()
+        .max_by(|a, b| {
+            key(*a)
+                .partial_cmp(&key(*b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .expect("an assembly has a part")
+}
+
+fn root_priority(dom: &Dom, part: InstanceId) -> i32 {
+    dom.number_property(part, "RootPriority").unwrap_or(0.0) as i32
+}
+
+/// How large `part` counts as when choosing a root (measured): the area of
+/// its largest face, ten times over for a part named `HumanoidRootPart`
+/// and five for `Torso`, so a character stays the root of what it holds.
+fn root_size(dom: &Dom, part: InstanceId) -> f32 {
+    let Some(size) = dom.vector3_property(part, "Size") else {
+        return 0.0;
+    };
+    // The two longest sides.
+    let face = (size.x * size.y).max(size.y * size.z).max(size.z * size.x);
+    let weight = match dom.name(part) {
+        "HumanoidRootPart" => 10.0,
+        "Torso" => 5.0,
+        _ => 1.0,
+    };
+    face * weight
+}

@@ -99,6 +99,42 @@ else()
     set(KLYRO_HTTP_TARGET KlyroHttplib)
 endif()
 
+# --- Rook engine bridge -----------------------------------------------------
+# Rook's wgpu renderer and R6 characters live in third_party/rook behind the
+# klyro-rook-bridge crate's C ABI (src/Rendering/rook_bridge.h).
+set(KLYRO_ROOK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/rook")
+find_program(CARGO_EXECUTABLE cargo REQUIRED)
+set(KLYRO_ROOK_TARGET_DIR "${CMAKE_BINARY_DIR}/rook-target")
+if(WIN32)
+    set(KLYRO_ROOK_LIBRARY "${KLYRO_ROOK_TARGET_DIR}/debug/klyro_rook_bridge.lib")
+    set(KLYRO_ROOK_CARGO_ENV
+        "CARGO_TARGET_DIR=${KLYRO_ROOK_TARGET_DIR}"
+        "RUSTFLAGS=-C target-feature=+crt-static")
+else()
+    set(KLYRO_ROOK_LIBRARY "${KLYRO_ROOK_TARGET_DIR}/debug/libklyro_rook_bridge.a")
+    set(KLYRO_ROOK_CARGO_ENV
+        "CARGO_TARGET_DIR=${KLYRO_ROOK_TARGET_DIR}")
+endif()
+file(GLOB_RECURSE KLYRO_ROOK_BRIDGE_SOURCES CONFIGURE_DEPENDS
+    "${KLYRO_ROOK_ROOT}/crates/klyro-rook-bridge/src/*.rs"
+)
+list(APPEND KLYRO_ROOK_BRIDGE_SOURCES
+    "${KLYRO_ROOK_ROOT}/crates/klyro-rook-bridge/Cargo.toml"
+    "${KLYRO_ROOK_ROOT}/crates/klyro-rook-bridge/build.rs"
+)
+add_custom_command(
+    OUTPUT "${KLYRO_ROOK_LIBRARY}"
+    COMMAND ${CMAKE_COMMAND} -E env ${KLYRO_ROOK_CARGO_ENV}
+            "${CARGO_EXECUTABLE}" build
+            --manifest-path "${KLYRO_ROOK_ROOT}/Cargo.toml"
+            -p klyro-rook-bridge --lib
+    WORKING_DIRECTORY "${KLYRO_ROOK_ROOT}"
+    DEPENDS ${KLYRO_ROOK_BRIDGE_SOURCES}
+    COMMENT "Building the Rook renderer bridge (Rust)"
+    VERBATIM
+)
+add_custom_target(klyro-rook-bridge DEPENDS "${KLYRO_ROOK_LIBRARY}")
+
 file(GLOB_RECURSE KLYRO_CLIENT_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
 )
@@ -128,6 +164,7 @@ target_include_directories(klyro-client PRIVATE
     "${CGLTF_INCLUDE_DIR}"
     "${STB_INCLUDE_DIR}"
 )
+add_dependencies(klyro-client klyro-rook-bridge)
 target_link_libraries(klyro-client PRIVATE
     OpenGL::GL
     glfw
@@ -136,13 +173,18 @@ target_link_libraries(klyro-client PRIVATE
     nlohmann_json::nlohmann_json
     OpenSSL::SSL
     OpenSSL::Crypto
+    "${KLYRO_ROOK_LIBRARY}"
 )
 if(KLYRO_ULTIMATE_ANTICHEAT_ENABLED)
     target_compile_definitions(klyro-client PRIVATE KLYRO_HAS_ULTIMATE_ANTICHEAT=1)
     target_link_libraries(klyro-client PRIVATE klyro-ultimate-anticheat)
 endif()
 if(WIN32)
-    target_link_libraries(klyro-client PRIVATE Bcrypt Crypt32 Comctl32 Dwmapi Ole32)
+    target_link_libraries(klyro-client PRIVATE
+        Bcrypt Crypt32 Comctl32 Dwmapi Ole32 Shell32 Secur32 Iphlpapi
+        User32 Advapi32 Ws2_32)
+else()
+    target_link_libraries(klyro-client PRIVATE dl pthread m)
 endif()
 
 add_custom_command(TARGET klyro-client POST_BUILD

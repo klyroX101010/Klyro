@@ -1,0 +1,28 @@
+# `cargo deny check bans` (scripts/check): which crates may depend on the
+# host-specific ones, so desktop-only code can't spread into the portable
+# crates (docs/design/architecture.md#crate-layout). Each crate below may be a direct
+# dependency only of its wrappers; anything else depending on it fails.
+
+[graph]
+# Optional dependencies (cpal, and rook-platform's `native` ones) count.
+all-features = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+deny = [
+    { crate = "winit", wrappers = ["rook-client"], reason = "windows go through rook-client's `window` module, which every app that opens one shares" },
+    { crate = "gilrs", wrappers = ["rook-client"], reason = "gamepads are read beside the window, in rook-client's `window` module" },
+    { crate = "wgpu", wrappers = ["rook-render"], reason = "the GPU is rook-render's: an app hands it a window (rook_render::WindowSurface)" },
+    { crate = "rfd", wrappers = ["rook-player", "rook-cli"], reason = "dialogs belong to the apps" },
+    { crate = "cpal", wrappers = ["rook-audio"], reason = "the audio device, behind rook-audio's `output` feature" },
+    { crate = "ureq", wrappers = ["rook-platform"], reason = "the network goes through rook-platform" },
+    # keyring's per-system stores build on its core.
+    { crate = "keyring-core", wrappers = ["rook-platform", "windows-native-keyring-store", "apple-native-keyring-store", "zbus-secret-service-keyring-store"], reason = "the OS credential store goes through rook-platform" },
+    { crate = "windows-native-keyring-store", wrappers = ["rook-platform"], reason = "the OS credential store goes through rook-platform" },
+    { crate = "apple-native-keyring-store", wrappers = ["rook-platform"], reason = "the OS credential store goes through rook-platform" },
+    { crate = "zbus-secret-service-keyring-store", wrappers = ["rook-platform"], reason = "the OS credential store goes through rook-platform" },
+    # Rapier and Parry run their own parallel steps (rook-physics' known
+    # exception); rook-cli and xtask are apps.
+    { crate = "rayon", wrappers = ["rook-platform", "xtask", "rapier3d", "parry3d"], reason = "parallel work goes through rook-platform" },
+]

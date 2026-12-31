@@ -1,0 +1,224 @@
+//! Per-VM context and the calling convention for engine functions: a raw
+//! Rust function behind a small Luau shim, returning a value and a [`Code`]
+//! the shim acts on (docs/design/architecture/scripting.md#luau-bridge-rook-lua).
+
+pub(crate) mod args;
+pub(crate) mod convert;
+mod errors;
+
+pub(crate) use errors::ScriptError;
+pub(crate) use errors::lua_error_message;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table, Value as LuaValue};
+
+use rook_dom::InstanceId;
+use rook_reflection::{ClassId, EnumId, PropertyId};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::api::instance::MemberTable;
+use crate::runtime::world::World;
+
+/// A plain stored property read: the property and its enum, if any.
+pub(crate) type FastRead = (PropertyId, Option<EnumId>);
+
+#[derive(Debug)]
+pub(crate) struct Ctx {
+    pub(crate) world: Rc<RefCell<World>>,
+    /// Results or call arguments the shim fetches after seeing a code.
+    pending: RefCell<MultiValue>,
+    /// Wraps a raw function in the shim.
+    pub(crate) wrap: Function,
+    /// Instance userdata by ID (weak values): one userdata per instance.
+    pub(crate) instances: Table,
+    /// The reverse (weak keys): each instance userdata's light userdata key.
+    pub(crate) instance_keys: Table,
+    /// Method functions by `(owning class, name)`, so `a.Destroy == b.Destroy`.
+    pub(crate) methods: RefCell<FxHashMap<(&'static str, &'static str), Function>>,
+    /// Member tables by class, whether the class is known, and who looks.
+    pub(crate) member_tables:
+        RefCell<FxHashMap<(ClassId, bool, crate::api::instance::Identity), MemberTable>>,
+    /// Each instance userdata's method cache (weak keys): a table shared by
+    /// every instance of its class (and whether the class is known), which
+    /// `__index` fills with the class's methods as scripts look them up.
+    pub(crate) method_caches: Table,
+    /// The shared method cache tables, by class.
+    pub(crate) class_method_caches: RefCell<FxHashMap<(ClassId, bool), Table>>,
+    /// Runtime-only property values by instance key, created when engine
+    /// Luau code first sets one.
+    pub(crate) runtime_props: RefCell<Option<Table>>,
+    /// The instances that have runtime-only values, so reads of every
+    /// other instance skip the table above.
+    pub(crate) runtime_prop_ids: RefCell<FxHashSet<InstanceId>>,
+    /// EnumItem userdata by `(enum, value)`.
+    pub(crate) enum_items: Table,
+    /// Small ids for member names that are plain stored properties on
+    /// some class, which the `inst.Key` shim passes instead of the name.
+    pub(crate) member_ids: RefCell<FxHashMap<&'static str, u32>>,
+    /// For each class and member id read so far: the stored property it
+    /// reads (and its enum), when reading it is a plain DOM read.
+    pub(crate) fast_reads: RefCell<FxHashMap<(ClassId, u32), FastRead>>,
+    /// Each instance userdata's `Name` as the `inst.Key` shim last read it
+    /// (weak keys), dropped as the instance is renamed.
+    pub(crate) names: Table,
+    /// Each instance userdata's children array as `GetChildren` last filled
+    /// it (weak keys), dropped as a child is added or removed.
+    pub(crate) kept_children: Table,
+}
+
+pub(crate) fn ctx(lua: &Lua) -> Rc<Ctx> {
+    lua.app_data_ref::<Rc<Ctx>>()
+        .expect("rook context installed")
+        .clone()
+}
+
+/// Run `f` with the world borrowed mutably. Never call into Lua inside `f`.
+pub(crate) fn with_world<R>(lua: &Lua, f: impl FnOnce(&mut World) -> R) -> R {
+    let ctx = ctx(lua);
+    let mut world = ctx.world.borrow_mut();
+    f(&mut world)
+}
+
+impl Ctx {
+    pub(crate) fn install(lua: &Lua, world: Rc<RefCell<World>>) -> mlua::Result<Rc<Self>> {
+        let take = lua.create_function(|lua, ()| Ok(ctx(lua).pending.take()))?;
+        let co: Table = lua.globals().get("coroutine")?;
+        let wrap: Function = lua
+            .load(
+                r#"
+                local NONE, MULTI, YIELD, CALL, take, yield, error = ...
+                return function(f)
+                    return function(...)
+                        local r, code = f(...)
+                        if code == nil then
+                            return r
+                        elseif code == NONE then
+                            return
+                        elseif code == MULTI then
+                            return take()
+                        elseif code == YIELD then
+                            return yield()
+                        elseif code == CALL then
+                            return r(take())
+                        end
+                        error(r, 0)
+                    end
+                end
+                "#,
+            )
+            .set_name("=[rook]")
+            .call((
+                Code::None as u8,
+                Code::Multi as u8,
+                Code::Yield as u8,
+                Code::Call as u8,
+                take,
+                co.get::<Function>("yield")?,
+                lua.globals().get::<Function>("error")?,
+            ))?;
+        let instances = weak_table(lua, "v")?;
+        let instance_keys = weak_table(lua, "k")?;
+        let method_caches = weak_table(lua, "k")?;
+        let enum_items = lua.create_table()?;
+        let ctx = Rc::new(Self {
+            world,
+            pending: RefCell::default(),
+            wrap,
+            instances,
+            instance_keys,
+            methods: RefCell::default(),
+            member_tables: RefCell::default(),
+            method_caches,
+            class_method_caches: RefCell::default(),
+            runtime_props: RefCell::default(),
+            runtime_prop_ids: RefCell::default(),
+            enum_items,
+            member_ids: RefCell::default(),
+            fast_reads: RefCell::default(),
+            names: weak_table(lua, "k")?,
+            kept_children: weak_table(lua, "k")?,
+        });
+        lua.set_app_data(ctx.clone());
+        Ok(ctx)
+    }
+}
+
+pub(crate) fn weak_table(lua: &Lua, mode: &str) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    let mt = lua.create_table()?;
+    mt.set("__mode", mode)?;
+    t.set_metatable(Some(mt))?;
+    Ok(t)
+}
+
+pub(crate) type ApiResult<T = MultiValue> = Result<T, ScriptError>;
+
+/// What the shim does with a raw engine function's value, when it isn't
+/// the single result.
+#[derive(Debug, Clone, Copy)]
+enum Code {
+    /// No results (one nil would change `select('#', ...)`).
+    None = 1,
+    Multi,
+    Yield,
+    Call,
+    Error,
+}
+
+#[derive(Debug)]
+pub(crate) enum Outcome {
+    Return(MultiValue),
+    /// The current thread was registered to be resumed later; yield it.
+    Yield,
+    /// Call this function with these arguments from Lua and return its results.
+    Call(Function, MultiValue),
+}
+
+impl Outcome {
+    pub(crate) fn ret(lua: &Lua, v: impl IntoLuaMulti) -> ApiResult<Self> {
+        Ok(Self::Return(v.into_lua_multi(lua)?))
+    }
+}
+
+/// Wrap a raw function in the shim. `f` gets the arguments as passed.
+pub(crate) fn api_fn<F>(lua: &Lua, f: F) -> mlua::Result<Function>
+where
+    F: Fn(&Lua, MultiValue) -> ApiResult<Outcome> + 'static,
+{
+    let raw = lua.create_function(move |lua, args: MultiValue| {
+        profiling::scope!("api");
+        let pend = |v: MultiValue| *ctx(lua).pending.borrow_mut() = v;
+        let code = |c: Code| Some(c as u8);
+        Ok(match f(lua, args) {
+            Ok(Outcome::Return(mut v)) if v.len() == 1 => {
+                (v.pop_front().unwrap_or(LuaValue::Nil), None)
+            }
+            Ok(Outcome::Return(v)) if v.is_empty() => (LuaValue::Nil, code(Code::None)),
+            Ok(Outcome::Return(v)) => {
+                pend(v);
+                (LuaValue::Nil, code(Code::Multi))
+            }
+            Ok(Outcome::Yield) => (LuaValue::Nil, code(Code::Yield)),
+            Ok(Outcome::Call(f, args)) => {
+                pend(args);
+                (LuaValue::Function(f), code(Code::Call))
+            }
+            Err(e) => (
+                LuaValue::String(lua.create_string(&e.0)?),
+                code(Code::Error),
+            ),
+        })
+    })?;
+    ctx(lua).wrap.call(raw)
+}
+
+/// Shorthand for functions that never yield.
+pub(crate) fn api_ret<F, R>(lua: &Lua, f: F) -> mlua::Result<Function>
+where
+    F: Fn(&Lua, MultiValue) -> ApiResult<R> + 'static,
+    R: IntoLuaMulti,
+{
+    api_fn(lua, move |lua, args| Outcome::ret(lua, f(lua, args)?))
+}

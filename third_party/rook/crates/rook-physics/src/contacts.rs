@@ -1,0 +1,16 @@
+pub mod groups;
+pub mod materials;
+mod mixing;
+mod touches;
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::Mutex;
+
+use rapier3d::prelude::*;
+use rook_dom::InstanceId;
+
+use crate::contacts::materials::{Properties, mix};
+
+pub(crate) use mixing::{Mixer, hooks_for, pack, pack_velocity, unpack_velocity};
+pub use touches::Touch;
+pub(crate) use touches::{Collector, Tracker};

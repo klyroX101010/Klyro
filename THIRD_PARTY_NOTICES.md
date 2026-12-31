@@ -34,3 +34,12 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Rook engine (test/rook-engine branch)
+
+The Klyro client renders the 3D world and its characters with Rook
+(https://github.com/AsyncFinn/rook), vendored under `third_party/rook` on the
+`test/rook-engine` branch. Rook is copyright the Rook Contributors and
+licensed under the Apache License 2.0. The license and NOTICE files are kept
+in `third_party/rook/LICENSE` and `third_party/rook/NOTICE`. See
+`third_party/rook/KLYRO_BRIDGE.md` for the integration.

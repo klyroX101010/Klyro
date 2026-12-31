@@ -1,0 +1,65 @@
+[package]
+name = "rook-engine"
+description = "Assembles a Rook DataModel: services, scripts, frame loop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rustc-hash.workspace = true
+rook-platform.workspace = true
+rook-types.workspace = true
+rook-reflection.workspace = true
+rook-dom.workspace = true
+rook-formats.workspace = true
+rbx_dom_weak.workspace = true
+rook-lua.workspace = true
+rook-gui.workspace = true
+rook-net.workspace = true
+rook-physics.workspace = true
+rook-terrain.workspace = true
+rook-content.workspace = true
+rook-audio.workspace = true
+mlua.workspace = true
+thiserror.workspace = true
+profiling.workspace = true
+glam.workspace = true
+anstream.workspace = true
+anstyle.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+directories.workspace = true
+serde_json.workspace = true
+reedline = { workspace = true, optional = true }
+nu-ansi-term = { workspace = true, optional = true }
+
+[build-dependencies]
+rustc-hash.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+rook-platform = { workspace = true, features = ["native"] }
+
+[features]
+# The terminal command bar (`repl` module): Luau typed at the terminal runs
+# in the game. Apps turn it on by default; leave it out of builds you hand
+# to others.
+repl = ["dep:reedline", "dep:nu-ansi-term"]
+# Flags, variables and settings-file keys of the developer tier
+# (`settings::Tier::Developer`), and Roblox's CoreScripts. The apps turn it
+# on by default, so `cargo build --release` takes them; `cargo dist` leaves
+# it out.
+developer-overrides = []
+# A build for other people (`cargo dist`), which must not have
+# `developer-overrides`.
+published = []
+# The server physics step's stages in the work counters (rook-physics'
+# feature of the same name).
+counters = ["rook-physics/counters"]
+
+[lints]
+workspace = true

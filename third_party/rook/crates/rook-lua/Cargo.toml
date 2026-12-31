@@ -1,0 +1,37 @@
+[package]
+name = "rook-lua"
+description = "Luau scripting for the Rook engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tracing.workspace = true
+rustc-hash.workspace = true
+slotmap.workspace = true
+rook-types.workspace = true
+rook-reflection.workspace = true
+rook-dom.workspace = true
+rook-physics.workspace = true
+rook-gui.workspace = true
+rook-terrain.workspace = true
+rook-content.workspace = true
+rook-audio.workspace = true
+rook-platform.workspace = true
+rbx_types.workspace = true
+mlua.workspace = true
+unicode-normalization.workspace = true
+glam.workspace = true
+serde.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+profiling.workspace = true
+blake3.workspace = true
+base64.workspace = true
+zstd.workspace = true
+
+[lints]
+workspace = true
