@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.30)
-project(KlyroClient VERSION 1.0.0 LANGUAGES CXX C)
+project(KlyroClient VERSION 1.32.0 LANGUAGES CXX C)
 
 if(MSVC)
     add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/std:c++latest>")
