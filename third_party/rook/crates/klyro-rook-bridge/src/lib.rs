@@ -226,12 +226,14 @@ fn build_scene(blocks: &[KlyroRookBlock], avatars: &[Avatar]) -> Scene {
             ambient: [0.54, 0.58, 0.74],
             outdoor_ambient: [0.54, 0.58, 0.74],
             sun_color: [1.0, 0.84, 0.52],
-            fog_color: [0.76, 0.61, 0.66],
+            // Rook's plain sky is one flat color: `sky_horizon`. Keep the
+            // fog the same color so distant ground blends into the sky.
+            fog_color: [0.45, 0.63, 0.90],
             fog_start: 200.0,
             fog_end: 900.0,
-            sky_top: [0.22, 0.26, 0.50],
-            sky_horizon: [0.76, 0.61, 0.66],
-            sky_bottom: [0.40, 0.38, 0.36],
+            sky_top: [0.24, 0.45, 0.82],
+            sky_horizon: [0.45, 0.63, 0.90],
+            sky_bottom: [0.45, 0.63, 0.90],
             global_shadows: true,
             prioritize_quality: true,
             ..Lighting::default()
