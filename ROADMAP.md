@@ -38,6 +38,64 @@ Klyro has these parts today:
 | Admin | Web console at `/admin`, roles and permissions | No creator analytics, no support tools |
 | Quality | A few smoke tests and C++ unit tests | No load tests, no client tests, no staging environment |
 
+## Progress
+
+Last updated: 2027-01-01, branch `freebuff/2aa8b75e4f8723e2982ba828`.
+
+Percent numbers are rough estimates of the work items in this file. Update this
+section when a milestone or phase item is done.
+
+Status key: **Done** = works today in the repo. **Partly** = some code or
+feature exists, but a phase item is still open. **Not started** = no code.
+
+### Milestones reached
+
+None yet. M0 is the current target.
+
+### Phase progress
+
+| Phase | Status | Rough % | What is done now | What is next |
+|---|---|---|---|---|
+| 1. Core solid | Partly | ~15% | C++ REST backend (`server/src/ApiServer.*`), SQLite storage (`Database.*`), Docker image, in-container self-update, Railway site, API docs in `README.md` | Move off SQLite, split services, two-way transport, more than one instance, staging, load test |
+| 2. Server-authoritative game servers | Partly | ~10% | Room join and leave, position sync endpoint, server checks on some moves (`GameLogic.*`), ray cast (`Raycast.h`), proximity chat, UltimateAntiCheat integration, crash log | Server tick loop, server-owned movement and physics, prediction and correction, room scheduler |
+| 3. Real scripting language | Partly | ~10% | KlyroScript command set with limits (`KlyroScript.*`), unit tests (`client/tests/klyro_script_test.cpp`), script docs in `README.md` | Full Lua-style language, sandbox, server and client scripts, data stores, debugger |
+| 4. Studio depth | Partly | ~25% | Parts, spawns, hazards, multi-select, grid snap, materials, textures, prefabs, undo/redo (`StudioEditor.h`, `StudioHistory.*`), local and cloud projects (`StudioProject.*`), play test, Studio docs in `README.md` | Terrain, mesh import, solid modeling, animation editor, GUI editor, Team Create, version history, plugins |
+| 5. Platforms | Partly | ~5% | Windows desktop client with OpenGL, first-person controls, UI pages, welcome intro (`WelcomeAnimation.h`), settings, auth session store | Web player, macOS, Linux, phone apps, controller and touch input, voice chat |
+| 6. Economy and real money | Partly | ~10% | Coins, play rewards, marketplace catalog and UI (`MarketPlace.h`), game passes (speed, jump), avatar color | Ledger, paid currency, real checkout, payouts, UGC marketplace, fraud tools |
+| 7. Discovery and growth | Not started | ~0% | No recommendation, search, or creator analytics. The admin console exists but is not a creator dashboard | Recommendation, search, creator analytics, dashboard, ads, localization |
+| 8. Trust, safety, compliance | Partly | ~30% | Reports, moderation, sanctions, bans, Klyro Captcha (`Captcha*`), bot detection (`AgentIdentity.*`), AI detections (`AiDetections.*`), edge sensor (`EdgeSensor.*`), decoys (`Decoys.*`), response actions and WAF (`ResponseActions.*`), admin console, docs in `docs/` | Age checks, chat filter for young players, appeals, two-factor sign-in, data export and delete, independent audit, legal review |
+| 9. Reliability and release | Partly | ~10% | 4 client unit tests (`client/tests/`), Studio and combat tests, smoke test scripts, crash log, self-update, release workflow | Staging, load tests, client and server integration tests, service targets, staged rollouts, rollback |
+| 10. Rendering, avatars, audio | Partly | ~15% | Shaders (`Shader.*`), textures (`Texture.*`), materials (`Material.*`), shadow map (`ShadowMap.*`), sky (`Sky.*`), models and meshes (`Model.*`, `Mesh.*`), HUD and UI kit (`Hud.h`, `UiKit.h`) | Physically based rendering, rigged avatars, clothing, 3D sound, animation, quality presets |
+| 11. Remaining product areas | Partly | ~5% | API keys with scopes (`docs/api-keys.md`), roles and permissions (`Roles.*`), admin console, client settings (`ClientSettings.*`), crash log | Accessibility, membership, multi-place games, global data, creator APIs, events, notifications, parental controls, copyright, support, cost plan |
+
+### Already built, mapped to the plan
+
+Use this table when you pick up a phase item. These files are the starting
+point.
+
+| Existing feature | Files | Feeds phase |
+|---|---|---|
+| REST API, routes, auth | `server/src/ApiServer.*`, `server/src/main.cpp` | 1, 6, 7 |
+| Storage and migrations | `server/src/Database.*` | 1, 3, 6 |
+| Room checks and game rules | `server/src/GameLogic.*` | 2 |
+| Anti-cheat and client safety | `client/ThirdParty/UltimateAntiCheat/`, `client/src/Core/UltimateAntiCheatRuntime.*`, `DebugGuard.*` | 2, 8 |
+| Captcha and bot checks | `server/src/Captcha*`, `AgentIdentity.*`, `AiDetections.*` | 8 |
+| Edge, decoy, and WAF actions | `server/src/EdgeSensor.*`, `Decoys.*`, `ResponseActions.*` | 8 |
+| Admin console and roles | `server/web/`, `server/src/Roles.*` | 7, 8, 9, 11 |
+| Studio editor and projects | `client/src/Studio/StudioEditor.h`, `StudioProject.*`, `StudioHistory.*` | 4 |
+| KlyroScript | `client/src/Studio/KlyroScript.*` | 3 |
+| Client rendering | `client/src/Rendering/`, `client/assets/Shaders/` | 5, 10 |
+| Client UI and intro | `client/src/UI/` | 5, 11 |
+| Client networking | `client/src/Net/` | 2, 5 |
+| Client tests | `client/tests/` | 9 |
+
+### What "done" looks like for the progress section
+
+- Every work item has a status: `[ ]` not started, `[~]` partly, or `[x]`
+  done, with a short note and a link to the issue.
+- The phase table percent comes from those item counts.
+- The "Last updated" date and branch change with each update.
+
 ## Milestones
 
 Estimates assume a small team (6-10 engineers plus design, art, and operations)
