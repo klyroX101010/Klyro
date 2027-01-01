@@ -14,8 +14,10 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - Direct/group chat messages
 - Moderation reports and admin resolution
 - Admin-reviewed anti-cheat event reports with auditable warnings, chat/game restrictions, and bans
-- C++20 REST API with a Linux Docker deployment and SQLite persistence
-- SQLite persistence
+- C++20 REST API with a Linux Docker deployment, SQLite development persistence,
+  and libpq/PostgreSQL production persistence
+- PostgreSQL migrations, connection pooling, Redis room state, staged cutover
+  tooling, multi-instance health/metrics, S3-compatible assets, and signed links
 - OpenGL 3D desktop client with first-person controls
 - Integrated 3D Studio editor with multi-select, grouping, grid snap, axis rotations, reusable prefab groups, materials, textures, local/cloud projects, and play-testing
 - KlyroScript, a bounded Lua-inspired language for building and changing scene parts, handling player events, and changing coins, health, teams, teleports, and rounds
@@ -513,6 +515,13 @@ The Compose service uses this published image. Make the `klyro-backend` package
 public in GitHub Packages so the server and its updater can pull it without
 registry credentials.
 
+For the Phase 1 PostgreSQL/Redis/MinIO and two-API Compose topology, setup,
+capacity targets, operational scripts, and its current SQLite production gate,
+see [server/docs/phase1-capacity.md](server/docs/phase1-capacity.md). The
+existing `server/compose.yaml` remains the single-node persistent-volume
+deployment; the Phase 1 compose file does not yet make API records or assets
+shared between nodes.
+
 ### In-container self-update
 
 The server container updates itself from GitHub. At startup and every five
@@ -524,8 +533,10 @@ migrations in `/app`, and reloads itself. The new migrations run during the
 reload. The C++ backend workflow builds this bundle and uploads it to the
 prerelease tagged `server-latest` on every push to `main`.
 
-The updater is on by default in Docker and Docker Compose. Set
-`KLYRO_SELF_UPDATE=0` to turn it off. These optional variables control it:
+The updater is on by default in the single-node Docker Compose file. Set
+`KLYRO_SELF_UPDATE=0` to turn it off; the Phase 1 compose file disables it so
+both nodes only change through the host's coordinated image deployment. These
+optional variables control the in-container updater:
 
 - `KLYRO_UPDATE_REPOSITORY` (default `klyrox101010/Klyro`)
 - `KLYRO_UPDATE_TAG` (default `server-latest`)
@@ -544,10 +555,12 @@ startup. Check logs with `docker compose logs api` for lines that start with
 
 The provided systemd timer is optional. The in-container updater works without
 it; use the timer when you also want the host to replace the Docker image. The
-timer checks GHCR every five minutes and updates only the API service when a new
-`latest` image is available. The Docker daemon and Compose plugin must be
-installed. Clone the repository to `/opt/klyro`, configure the Compose
-environment in `/opt/klyro/server/.env`, then install and enable the timer:
+timer runs `docker compose pull` and restarts both API nodes plus nginx from
+`compose.production.yaml`; the Docker daemon and Compose plugin must be
+installed. It requires a protected `/opt/klyro/server/.env.production` file.
+Clone the repository to `/opt/klyro`, replace the example values with secrets
+kept on that host, and protect the file (`chmod 600`) before installing the
+timer:
 
 ```bash
 sudo git clone https://github.com/klyroX101010/Klyro.git /opt/klyro
@@ -559,17 +572,12 @@ sudo systemctl start klyro-update.service
 systemctl list-timers klyro-update.timer
 ```
 
-For example, `/opt/klyro/server/.env` can contain:
-
-```dotenv
-PUBLIC_BASE_URL=https://api.example.com
-DEVICE_ID_HMAC_SECRET=replace-with-a-private-random-secret
-KLYRO_PORT=8080
-```
-
-Keep `.env` private (`chmod 600`). The timer pulls the image and runs Compose
-with `--no-build`; persistent database and uploaded assets remain in the named
-volume. Check update logs with `journalctl -u klyro-update.service`.
+Do not install this two-node updater for persistent user traffic until the
+PostgreSQL and object-storage application integrations described in the Phase 1
+capacity guide are complete.
+If `KLYRO_IMAGE` is pinned to a `sha-<commit>` tag, update that variable to
+deploy a later build. Check update logs with
+`journalctl -u klyro-update.service`.
 
 For optional device identifier reports, provide `DEVICE_ID_HMAC_SECRET` in the
 deployment environment (never commit it). The client only submits those reports

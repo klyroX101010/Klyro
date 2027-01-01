@@ -1,6 +1,9 @@
 build/
 data/
+server/backups/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
 node_modules/
+__pycache__/
+*.py[cod]

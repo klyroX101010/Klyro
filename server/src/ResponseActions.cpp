@@ -267,8 +267,8 @@ State LoadState(Database& db)
 {
     db.Execute(
         "INSERT OR IGNORE INTO enforcement_state(id, organization_id, mode, updated_at) "
-        "VALUES(1, 'org_' || lower(hex(randomblob(16))), 'monitor', ?)",
-        NowIso());
+        "VALUES(1, ?, 'monitor', ?)",
+        "org_" + RandomHex(16), NowIso());
     const Json row = db.One(
         "SELECT organization_id, mode, updated_at FROM enforcement_state WHERE id = 1");
     State state;

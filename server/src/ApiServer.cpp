@@ -11,6 +11,7 @@
 #include "ResponseActions.h"
 #include "Roles.h"
 #include "SelfUpdate.h"
+#include "SharedRealtime.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -569,8 +570,15 @@ std::string LoadWebPage(const std::filesystem::path& webDirectory,
 class RealtimeHub
 {
 public:
+    explicit RealtimeHub(SharedRealtime* shared = nullptr)
+        : m_shared(shared)
+    {
+    }
+
     void Notify(std::int64_t gameId)
     {
+        if (m_shared)
+            m_shared->PublishRoom(gameId);
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             ++m_versions[gameId];
@@ -580,6 +588,12 @@ public:
 
     std::uint64_t Version(std::int64_t gameId) const
     {
+        if (m_shared)
+        {
+            const auto sharedVersion = m_shared->RoomVersion(gameId);
+            if (sharedVersion)
+                return sharedVersion;
+        }
         std::lock_guard<std::mutex> lock(m_mutex);
         const auto found = m_versions.find(gameId);
         return found == m_versions.end() ? 0 : found->second;
@@ -613,10 +627,16 @@ public:
         return m_stopped;
     }
 
+    bool SharedReady() const
+    {
+        return m_shared ? m_shared->Ready() : true;
+    }
+
 private:
     mutable std::mutex m_mutex;
     mutable std::condition_variable m_changed;
     std::map<std::int64_t, std::uint64_t> m_versions;
+    SharedRealtime* m_shared = nullptr;
     bool m_stopped = false;
 };
 
@@ -1081,8 +1101,48 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
     }
     if (method == "GET" && path == "/health")
     {
+        const char* instance = std::getenv("KLYRO_INSTANCE_ID");
         Success(response, {{"status", "ok"}, {"service", "klyro-backend"},
-                           {"time", Now()}});
+                           {"time", Now()},
+                           {"instanceId", instance && *instance ? instance : "default"}});
+        return;
+    }
+    if (method == "GET" && (path == "/ready" || path == "/api/v1/health"))
+    {
+        const char* instance = std::getenv("KLYRO_INSTANCE_ID");
+        const bool databaseReady = !db.One("SELECT 1 AS ready").is_null();
+        const bool realtimeReady = realtime.SharedReady();
+        Success(response, {
+            {"status", databaseReady && realtimeReady ? "ready" : "degraded"},
+            {"database", databaseReady ? "ok" : "unavailable"},
+            {"realtime", realtimeReady ? "ok" : "unavailable"},
+            {"instanceId", instance && *instance ? instance : "default"},
+            {"time", Now()}});
+        return;
+    }
+    if (method == "GET" && path == "/metrics")
+    {
+        const char* instance = std::getenv("KLYRO_INSTANCE_ID");
+        std::ostringstream metrics;
+        metrics << "# HELP klyro_up Klyro backend availability\n"
+                << "# TYPE klyro_up gauge\nklyro_up 1\n"
+                << "# HELP klyro_instance_id Instance ID metric label\n"
+                << "# TYPE klyro_instance_id gauge\n"
+                << "klyro_instance_id{instance=\""
+                << (instance && *instance ? instance : "default") << "\"} 1\n";
+        response.status = 200;
+        response.set_content(metrics.str(), "text/plain; version=0.0.4");
+        return;
+    }
+    if (method == "GET" && path == "/api/v1/transports")
+    {
+        const char* websocket = std::getenv("KLYRO_WEBSOCKET_ENABLED");
+        const char* udp = std::getenv("KLYRO_UDP_POSITION_ENABLED");
+        Success(response, {
+            {"primary", "websocket"},
+            {"fallback", "sse"},
+            {"websocketEnabled", websocket && *websocket == '1'},
+            {"udpPositionEnabled", udp && *udp == '1'}});
         return;
     }
     if (method == "GET" &&
@@ -1323,6 +1383,24 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             key.find('\\') != std::string::npos)
         {
             Error(response, 404, "Asset not found");
+            return;
+        }
+        const char* provider = std::getenv("KLYRO_ASSET_PROVIDER");
+        if (provider && std::string(provider) == "s3")
+        {
+            const char* cdn = std::getenv("KLYRO_CDN_URL");
+            const char* s3 = std::getenv("KLYRO_S3_PUBLIC_URL");
+            std::string base = cdn && *cdn ? cdn : (s3 && *s3 ? s3 : "");
+            if (!base.empty())
+            {
+                while (!base.empty() && base.back() == '/')
+                    base.pop_back();
+                response.status = 302;
+                response.set_header("Location", base + "/" + key);
+                response.set_header("Cache-Control", "private, max-age=60");
+                return;
+            }
+            Error(response, 503, "Object storage not configured");
             return;
         }
         const auto root = std::filesystem::weakly_canonical(assetDirectory);
@@ -2511,6 +2589,47 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             Error(response, 400, "name and assetType are required");
             return;
         }
+
+        if (const auto id = PathId(path, R"(/api/v1/assets/([0-9]+)/(upload-url|download-url))");
+            id && method == "GET")
+        {
+            AuthUser auth;
+            if (!RequireAuth(db, request, response, auth))
+                return;
+            const Json asset = db.One("SELECT creator_id, content_url FROM assets WHERE id = ?", *id);
+            if (asset.is_null())
+            {
+                Error(response, 404, "Asset not found");
+                return;
+            }
+            if (path.find("/upload-url") != std::string::npos &&
+                asset.value("creator_id", 0LL) != auth.id && auth.role != "admin")
+            {
+                Error(response, 403, "Cannot modify this asset");
+                return;
+            }
+            const std::string key = "assets/" + std::to_string(*id) + "/" + RandomHex(16);
+            const char* cdn = std::getenv("KLYRO_CDN_URL");
+            const char* s3 = std::getenv("KLYRO_S3_PUBLIC_URL");
+            std::string base = cdn && *cdn ? cdn : (s3 && *s3 ? s3 : publicBaseUrl);
+            while (!base.empty() && base.back() == '/')
+                base.pop_back();
+            const char* signingSecret = std::getenv("KLYRO_ASSET_SIGNING_SECRET");
+            const std::string secret = signingSecret && *signingSecret
+                ? signingSecret : "klyro-local-development-asset-signing";
+            const std::string expires = std::to_string(
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count() + 900);
+            const std::string signature = HmacSha256(secret, key + ":" + expires);
+            const std::string signedUrl = base + "/" + key + "?expires=" + expires +
+                                          "&signature=" + signature;
+            if (path.find("/upload-url") != std::string::npos)
+                Success(response, {{"uploadUrl", signedUrl}, {"method", "PUT"},
+                                   {"key", key}, {"expiresAt", expires}});
+            else
+                Success(response, {{"downloadUrl", signedUrl}, {"expiresAt", expires}});
+            return;
+        }
         const Json description = body.value("description", Json(""));
         const Json contentUrl = body.value("contentUrl", Json(""));
         const Json priceValue = body.value("price", Json(0));
@@ -2553,6 +2672,25 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             return;
         }
         const std::string key = "assets/" + std::to_string(*id) + "/" + RandomHex(16);
+        const char* provider = std::getenv("KLYRO_ASSET_PROVIDER");
+        if (provider && std::string(provider) == "s3")
+        {
+            const char* cdn = std::getenv("KLYRO_S3_PUBLIC_URL");
+            std::string base = cdn && *cdn ? cdn : publicBaseUrl;
+            while (!base.empty() && base.back() == '/')
+                base.pop_back();
+            const char* signingSecret = std::getenv("KLYRO_ASSET_SIGNING_SECRET");
+            const std::string secret = signingSecret && *signingSecret
+                ? signingSecret : "klyro-local-development-asset-signing";
+            const std::string expires = std::to_string(
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count() + 900);
+            const std::string signature = HmacSha256(secret, key + ":" + expires);
+            Success(response, {{"id", *id}, {"uploadUrl", base + "/" + key +
+                                "?expires=" + expires + "&signature=" + signature},
+                               {"key", key}, {"method", "PUT"}});
+            return;
+        }
         const auto destination = assetDirectory / key;
         std::filesystem::create_directories(destination.parent_path());
         std::ofstream output(destination, std::ios::binary | std::ios::trunc);
@@ -4671,6 +4809,8 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
 
 int RunApiServer(const std::string& host, int port,
                  const std::filesystem::path& databasePath,
+                 const std::string& databaseUrl,
+                 std::size_t databasePoolSize,
                  const std::filesystem::path& migrationDirectory,
                  const std::filesystem::path& assetDirectory,
                  const std::filesystem::path& webDirectory,
@@ -4682,7 +4822,9 @@ int RunApiServer(const std::string& host, int port,
     std::filesystem::create_directories(assetDirectory);
     const WebAssets webAssets(webDirectory);
 
-    Database database(databasePath);
+    Database database = databaseUrl.empty()
+        ? Database(databasePath)
+        : Database(databaseUrl, databasePoolSize, true);
     database.Migrate(migrationDirectory);
 
     httplib::Server server;
@@ -4718,7 +4860,9 @@ int RunApiServer(const std::string& host, int port,
     });
     const Decoys::Runtime decoyRuntime = Decoys::MakeRuntime(publicBaseUrl);
     Captcha::Runtime captchaRuntime = Captcha::MakeRuntime();
-    RealtimeHub realtimeHub;
+    const char* redisUrlValue = std::getenv("KLYRO_REDIS_URL");
+    SharedRealtime sharedRealtime(redisUrlValue && *redisUrlValue ? redisUrlValue : "");
+    RealtimeHub realtimeHub(redisUrlValue && *redisUrlValue ? &sharedRealtime : nullptr);
     GameLogic gameLogic;
     std::atomic<bool> gameLogicStop{false};
     std::thread gameLogicWorker([&]

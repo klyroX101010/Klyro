@@ -59,11 +59,56 @@ int main(int argc, char** argv)
 {
     try
     {
+        if (!std::getenv("KLYRO_INSTANCE_ID") || !*std::getenv("KLYRO_INSTANCE_ID"))
+        {
+#ifdef _WIN32
+            _putenv_s("KLYRO_INSTANCE_ID", "klyro-instance-local");
+#else
+            setenv("KLYRO_INSTANCE_ID", "klyro-instance-local", 0);
+#endif
+        }
+        for (int index = 1; index < argc; ++index)
+        {
+            if (std::string(argv[index]) == "--dry-run")
+            {
+                const char* databaseUrl = std::getenv("KLYRO_DATABASE_URL");
+                const char* assetProvider = std::getenv("KLYRO_ASSET_PROVIDER");
+                const char* redisUrl = std::getenv("KLYRO_REDIS_URL");
+                if (databaseUrl && *databaseUrl &&
+                    std::string(databaseUrl).rfind("postgresql://", 0) != 0 &&
+                    std::string(databaseUrl).rfind("postgres://", 0) != 0)
+                    throw std::invalid_argument("KLYRO_DATABASE_URL must be a PostgreSQL URL or be unset");
+                if (assetProvider && std::string(assetProvider) == "s3" &&
+                    (!std::getenv("KLYRO_S3_PUBLIC_URL") ||
+                     !*std::getenv("KLYRO_S3_PUBLIC_URL")))
+                    throw std::invalid_argument("KLYRO_S3_PUBLIC_URL is required for S3 assets");
+                if (redisUrl && *redisUrl &&
+                    std::string(redisUrl).rfind("redis://", 0) != 0)
+                    throw std::invalid_argument("KLYRO_REDIS_URL must be redis://...");
+                std::cout << "Klyro configuration valid\n";
+                return 0;
+            }
+        }
         std::string host = Environment("KLYRO_HOST", "0.0.0.0");
         int port = ReadPort(Environment(
             "KLYRO_PORT", Environment("PORT", "8080")));
         std::filesystem::path database = Environment("KLYRO_DATABASE", "/data/klyro.sqlite");
-        std::filesystem::path migrations = Environment("KLYRO_MIGRATIONS", "/app/migrations");
+        const std::string databaseUrl = Environment("KLYRO_DATABASE_URL", "");
+        const std::string poolSizeText = Environment("KLYRO_DATABASE_POOL_SIZE", "5");
+        size_t databasePoolSize = 5;
+        try
+        {
+            databasePoolSize = std::stoul(poolSizeText);
+            if (databasePoolSize == 0)
+                throw std::invalid_argument("pool size");
+        }
+        catch (...)
+        {
+            throw std::invalid_argument("KLYRO_DATABASE_POOL_SIZE must be a positive integer");
+        }
+        std::filesystem::path migrations = Environment(
+            "KLYRO_MIGRATIONS",
+            databaseUrl.empty() ? "/app/migrations" : "/app/migrations_postgres");
         std::filesystem::path assets = Environment("KLYRO_ASSETS", "/data/assets");
         std::filesystem::path web = Environment("KLYRO_WEB", "/app/web");
         std::string publicBaseUrl = Environment(
@@ -78,7 +123,7 @@ int main(int argc, char** argv)
             {
                 std::cout << "Usage: klyro-backend [--host HOST] [--port PORT] "
                              "[--database PATH] [--migrations PATH] [--asset-directory PATH] "
-                             "[--web-directory PATH]\n";
+                             "[--web-directory PATH] [--dry-run]\n";
                 return 0;
             }
             if (index + 1 >= argc)
@@ -104,7 +149,8 @@ int main(int argc, char** argv)
 
         const std::filesystem::path executablePath =
             ExecutablePath(argc > 0 ? argv[0] : "");
-        const int status = RunApiServer(host, port, database, migrations, assets, web,
+        const int status = RunApiServer(host, port, database, databaseUrl, databasePoolSize,
+                                        migrations, assets, web,
                                         publicBaseUrl, deviceSecret, telemetrySecret,
                                         executablePath);
 #ifndef _WIN32

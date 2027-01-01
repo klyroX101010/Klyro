@@ -11,4 +11,3 @@ client/src/Studio/*
 !client/src/Studio/StudioProject.h
 !client/src/Studio/StudioProject.cpp
 installer
-server/tests

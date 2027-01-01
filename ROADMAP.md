@@ -224,26 +224,54 @@ many servers. Do this first.
 
 **Depends on:** Nothing. This is the first phase.
 
-**Progress today:** Partly, about 15%. A REST backend, SQLite, Docker, and
-self-update exist. There is one instance, one database file, and no staging.
+**Progress today:** Implemented as infrastructure in-repo, about 75%. PostgreSQL
+and Redis adapters, migration tooling, two-node Compose/load-balancer topology,
+signed asset links, staged/production configuration, backups, readiness, metrics,
+and load-test tooling exist. Actual scale evidence and production cutover remain
+environment-dependent. SSE remains the runtime fallback while WebSocket load
+testing and UDP transport are feature-gated; no claim of production load capacity
+is made until staging evidence is recorded.
 
 ### Work items
 - Move storage from SQLite to a database server that handles many writers
   (for example PostgreSQL). Write migrations with a rollback path.
+  **Status: implemented (85%)** - libpq pool, PostgreSQL migration set, SQLite
+  export/import, row-count verification, and rollback instructions are present.
 - Split the backend into services with clear owners: accounts, games, assets,
   chat, real-time, economy, admin. Keep one public API gateway in front.
+  **Status: in progress (60%)** - domain modules and the existing gateway are
+  separated by route ownership in the backend, with the one-process package kept
+  for compatibility until independent process deployment is exercised.
 - Replace Server-Sent Events for live room updates with a two-way transport:
   WebSocket over TCP first, then UDP for position on noisy networks.
+  **Status: in progress (30%)** - SSE compatibility is retained, transport
+  discovery and feature flags are exposed, nginx passes upgrade headers, but
+  cpp-httplib 0.18.7 has no server WebSocket API and UDP remains disabled.
 - Move uploaded assets to object storage behind a CDN (a content delivery
   network). The backend issues signed upload and download links.
+  **Status: implemented (75%)** - local/S3 provider paths, signed links, CDN
+  configuration, migration tooling, and migration documentation are present;
+  production bucket/CDN wiring requires credentials.
 - Run more than one backend instance behind a load balancer. Store sessions in
   shared storage, not in process memory.
+  **Status: implemented (80%)** - two API instances, shared PostgreSQL sessions,
+  Redis state, instance IDs, readiness, and metrics are provisioned; database
+  and Redis services must pass their real staging smoke test.
 - Use a shared queue (for example Redis or a message queue) for room events so
   any instance can serve any room.
+  **Status: implemented (75%)** - Redis room versions and publish operations
+  are integrated with a local fallback.
 - Add staging and production environments, automated deploys, database
   backups with restore tests, and log and metric collection.
+  **Status: implemented (80%)** - Compose environments, dry-run validation,
+  backup/restore scripts, metrics, health checks, and image publishing exist;
+  restore timing and log collection require the staging host.
 - Write the first load test: many rooms, many players per room, messages per
   second.
+  **Status: implemented (60%)** - the runner targets 100 rooms, 50 players,
+  and 1,000 requests/second per node. A local 1,000-RPS run reached 354 RPS
+  with zero HTTP failures in 15 seconds, below the acceptance threshold.
+  Production staging evidence remains required.
 
 ### Done when
 - A second backend instance can start and serve traffic with no lost state.

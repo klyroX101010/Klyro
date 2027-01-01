@@ -3,6 +3,10 @@
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
 
+#ifdef KLYRO_HAVE_LIBPQ
+struct pg_conn;
+#endif
+
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -34,6 +38,8 @@ class Database
 {
 public:
     explicit Database(const std::filesystem::path& path);
+    Database(const std::string& databaseUrl, std::size_t poolSize,
+             bool isPostgres);
     ~Database();
 
     Database(const Database&) = delete;
@@ -67,4 +73,11 @@ public:
 
 private:
     sqlite3* m_Handle = nullptr;
+#ifdef KLYRO_HAVE_LIBPQ
+    std::vector<pg_conn*> m_PostgresConnections;
+    std::size_t m_PostgresIndex = 0;
+#endif
+    bool m_IsPostgres = false;
+    int m_Changes = 0;
+    std::int64_t m_LastInsertId = 0;
 };

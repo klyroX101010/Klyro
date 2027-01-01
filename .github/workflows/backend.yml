@@ -29,7 +29,7 @@ jobs:
       - name: Install backend dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake g++ ccache pkg-config libcpp-httplib-dev libssl-dev libsqlite3-dev nlohmann-json3-dev libglm-dev python3
+          sudo apt-get install -y cmake g++ ccache pkg-config libcpp-httplib-dev libssl-dev libsqlite3-dev libpq-dev nlohmann-json3-dev libglm-dev python3
       - name: Configure
         run: cmake -S server -B build/server -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_C_COMPILER_LAUNCHER=ccache
       - name: Build
@@ -38,6 +38,8 @@ jobs:
         run: ctest --test-dir build/server --output-on-failure
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
+      - name: Validate Phase 1 production Compose
+        run: docker compose --env-file server/.env.staging -f server/compose.production.yaml config --quiet
       - name: Build Docker image
         uses: docker/build-push-action@v7
         with:
