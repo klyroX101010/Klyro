@@ -42,7 +42,8 @@ def bytes_request(base, path, payload, token):
         with urllib.request.urlopen(request, timeout=5) as response:
             return response.status, json.loads(response.read())
     except urllib.error.HTTPError as error:
-        return error.code, json.loads(error.read())
+        body = error.read()
+        return error.code, json.loads(body) if body else {}
 
 
 def content_request(base, path, token):
