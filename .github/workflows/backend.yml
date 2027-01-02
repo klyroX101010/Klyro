@@ -83,12 +83,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if ! gh release view server-latest >/dev/null 2>&1; then
-            gh release create server-latest --prerelease \
+          if ! gh release view server-latest --repo klyroX101010/Klyro >/dev/null 2>&1; then
+            gh release create server-latest --repo klyroX101010/Klyro --prerelease \
+              --title "Klyro server latest" \
+              --notes "Latest native x86_64 Linux server bundle. Install or update with server/install.sh."
+          else
+            gh release edit server-latest --repo klyroX101010/Klyro \
               --title "Klyro server latest" \
               --notes "Latest native x86_64 Linux server bundle. Install or update with server/install.sh."
           fi
-          gh release upload server-latest \
+          gh release upload server-latest --repo klyroX101010/Klyro \
             update-assets/klyro-server-linux-x64.tar \
             update-assets/klyro-server-linux-x64.tar.sha256 \
             update-assets/klyro-server-commit.txt \
