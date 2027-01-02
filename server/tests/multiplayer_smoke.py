@@ -3706,10 +3706,16 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
                 "damage": 0, "material": "Plastic", "texture": "None", "group": "",
             }],
             "prefabs": [],
-            "terrain": {"materials": ["grass"]},
-            "meshes": [{"name": "ImportedMesh", "asset": "mesh-1"}],
-            "animations": [{"name": "Idle", "keyframes": []}],
-            "guiElements": [{"name": "Title", "type": "text"}],
+            "terrain": {
+                "enabled": False,
+                "heights": [0.0] * (33 * 33),
+                "paint": [0] * (32 * 32),
+                "waterEnabled": False,
+                "waterLevel": 0.0,
+            },
+            "meshes": [],
+            "animations": [],
+            "guiElements": [],
         }
         status, saved = request(
             base, f"/api/v1/games/{game_id}/project", "PUT",

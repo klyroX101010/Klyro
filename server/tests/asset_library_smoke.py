@@ -74,6 +74,9 @@ with tempfile.TemporaryDirectory(prefix="klyro-assets-test-") as data_dir:
     environment.pop("KLYRO_PORT", None)
     environment["PORT"] = str(port)
     environment["KLYRO_TRUST_FETCH"] = "0"
+    environment["KLYRO_ASSET_PROVIDER"] = "local"
+    environment.pop("KLYRO_CDN_URL", None)
+    environment.pop("KLYRO_S3_PUBLIC_URL", None)
     environment["KLYRO_INSTANCE_ID"] = "asset-library-test"
     db_path = os.path.join(data_dir, "test.sqlite")
     process = subprocess.Popen(
@@ -186,7 +189,9 @@ with tempfile.TemporaryDirectory(prefix="klyro-assets-test-") as data_dir:
         )
         assert status == 200 and "downloadUrl" in signed, (status, signed)
         status, signed_content = direct_get(signed["downloadUrl"])
-        assert status == 200 and signed_content == payload, status
+        assert status == 200 and signed_content == payload, (
+            status, signed["downloadUrl"], signed_content[:256]
+        )
 
         status, denied = json_request(
             base, "/api/v1/assets/library", token=guest_token

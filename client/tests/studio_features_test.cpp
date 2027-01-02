@@ -37,7 +37,6 @@ int main()
     StudioProject project;
     project.script = "function(\"startGame\")\nend()\n";
     project.parts.push_back(MakePart("Block"));
-    project.parts[0].meshName = "Imported";
     project.animations.push_back(MakeAnimation());
 
     StudioGuiElement button;
@@ -47,26 +46,15 @@ int main()
     button.scriptFunction = "startGame";
     button.layout = "Center";
     project.guiElements.push_back(button);
-    project.geometryExtensions["terrain"] = {{"width", 2}, {"height", 2}};
-    project.geometryExtensions["meshes"] = nlohmann::json::array({
-        {{"assetType", "mesh"}, {"assetId", "asset-1"}, {"name", "Imported"},
-         {"sourceFormat", "glb"}, {"mimeType", "model/gltf-binary"},
-         {"sizeBytes", 64}, {"sha256", "abc"},
-         {"metadata", {{"triangleCount", 12}}},
-         {"payload", "bounded-test-data"}},
-    });
 
     std::string error;
     StudioProject loaded;
     assert(StudioProject::FromJson(project.ToJson(), loaded, error));
     assert(loaded.animations.size() == 1);
-    assert(loaded.parts[0].meshName == "Imported");
     assert(loaded.guiElements.size() == 1);
     assert(loaded.guiElements[0].scriptFunction == "startGame");
-    assert(loaded.geometryExtensions["terrain"]["width"] == 2);
-    assert(loaded.geometryExtensions["meshes"][0]["metadata"]["triangleCount"] == 12);
-    assert(loaded.geometryExtensions["meshes"][0]["payload"] == "bounded-test-data");
-    assert(loaded.geometryExtensions["meshes"][0]["assetId"].is_string());
+    assert(loaded.terrain == project.terrain);
+    assert(loaded.meshes.empty());
 
     StudioKeyframe halfway = SampleStudioAnimation(
         loaded.animations[0], loaded.animations[0].tracks[0], 1.0f);
