@@ -323,6 +323,7 @@ static int RunApp()
     std::vector<Box> colliders;
     std::vector<WorldBlock> gameBlocks;
     bool blockSandboxMode = false;
+    bool activeStudioScript = false;
     std::string activeGameGenre;
     auto addGameBlock = [&](const glm::vec3& position, const glm::vec3& size,
                             const glm::vec3& color)
@@ -616,7 +617,6 @@ static int RunApp()
     StudioProject activeStudioProject;
     StudioProject activeStudioBaseProject;
     KlyroScriptRuntime activeStudioScriptRuntime;
-    bool activeStudioScript = false;
     bool localRoundReset = false;
     std::vector<float> activeStudioAnimationTimes;
     std::vector<LocalStudioFakePlayer> localStudioFakePlayers;

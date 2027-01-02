@@ -35,6 +35,8 @@ add_executable(klyro-backend
     src/ResponseActions.cpp
     src/Roles.cpp
     ../client/src/Studio/KlyroScript.cpp
+    ../client/src/Studio/StudioFeatures.cpp
+    ../client/src/Studio/StudioGeometry.cpp
     ../client/src/Studio/StudioProject.cpp
 )
 target_include_directories(klyro-backend PRIVATE src)

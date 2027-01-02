@@ -670,9 +670,9 @@ struct StudioEditor
         else if (workspace == 1)
             DrawAnimationTools(hud, project, top);
         else if (workspace == 2)
-            DrawGuiTools(window, hud, project, top);
+            DrawGuiTools(window, hud, project, top, h, left);
         else
-            DrawPerformanceTools(hud, project, top);
+            DrawPerformanceTools(hud, project, top, h, left);
         if (workspace == 0)
         {
             hud.DrawText("Shift/Ctrl click: multi-select", 12 * ui,
@@ -1786,7 +1786,8 @@ private:
         }
     }
 
-    void DrawGuiTools(Window& window, Hud& hud, StudioProject& project, float top)
+    void DrawGuiTools(Window& window, Hud& hud, StudioProject& project,
+                      float top, float h, float left)
     {
         const float x = 12.0f * ui;
         const float y = top + 408.0f * ui;
@@ -1935,7 +1936,8 @@ private:
         }
     }
 
-    void DrawPerformanceTools(Hud& hud, const StudioProject& project, float top)
+    void DrawPerformanceTools(Hud& hud, const StudioProject& project,
+                              float top, float h, float left)
     {
         const float x = 12.0f * ui;
         const float y = top + 408.0f * ui;
