@@ -494,17 +494,27 @@ The installer installs runtime libraries, fetches and verifies the latest
 release bundle, and registers a `klyro` systemd service. It runs as an
 unprivileged account, stores SQLite data and local assets under
 `/var/lib/klyro`, and binds to `127.0.0.1:8080` by default. Configure the
-service in `/etc/klyro/klyro.env`; set `PUBLIC_BASE_URL` to the public HTTPS
-origin and configure an HTTPS reverse proxy before exposing it publicly.
-Validate configuration with
-`sudo python3 server/scripts/dry-run-config.py /etc/klyro/klyro.env`.
-
-Start/status/logs and health check:
+service in `/etc/klyro/klyro.env`. On a new interactive install, enter your
+API domain when prompted to install and configure Caddy for automatic HTTPS;
+leave it blank to configure HTTPS later. Before setup, point the domain's DNS A
+record at the VM and allow inbound TCP ports 80 and 443 in the cloud firewall.
+For example:
 
 ```bash
-sudo systemctl status klyro
-sudo journalctl -u klyro -f
-curl http://127.0.0.1:8080/ready
+sudo klyro setup --domain api.example.com
+```
+
+The backend remains bound to localhost behind Caddy. The `klyro` dashboard and
+commands are listed by `klyro help`; setup adds a dedicated Klyro site to
+Caddy's existing configuration rather than replacing it. The basic commands
+are:
+
+```bash
+klyro
+klyro status
+klyro health
+klyro logs
+klyro restart
 ```
 
 To update, run the same installer command again. Releases are installed into
@@ -514,6 +524,10 @@ for rollback:
 ```bash
 sudo /usr/local/sbin/klyro-install --rollback
 ```
+
+`klyro update` and `klyro rollback` are equivalent shortcuts. Use
+`klyro logs caddy` to inspect HTTPS proxy logs and `klyro config` to edit the
+protected server configuration.
 
 For PostgreSQL, set `KLYRO_DATABASE_URL` and point `KLYRO_MIGRATIONS` to
 `/opt/klyro/current/migrations_postgres` in the environment file. Redis and

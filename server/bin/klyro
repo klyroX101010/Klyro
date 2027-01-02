@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly env_file=/etc/klyro/klyro.env
+readonly service=klyro
+readonly installer=/usr/local/sbin/klyro-install
+readonly caddyfile=/etc/caddy/Caddyfile
+readonly caddy_fragment=/etc/caddy/klyro.caddy
+
+fail() {
+    printf 'klyro: %s\n' "$*" >&2
+    exit 2
+}
+
+config_value() {
+    local key="$1"
+    if [[ -r "$env_file" ]]; then
+        sed -n "s/^${key}=//p" "$env_file" | tail -n 1 | tr -d "\"'"
+        return
+    fi
+    case "$key" in
+        KLYRO_PORT)
+            sed -nE 's/^[[:space:]]*reverse_proxy 127\.0\.0\.1:([0-9]+).*$/\1/p' \
+                "$caddy_fragment" 2>/dev/null | tail -n 1
+            ;;
+        PUBLIC_BASE_URL)
+            local domain
+            domain="$(sed -n '1s/[[:space:]]*{.*$//p' "$caddy_fragment" 2>/dev/null)"
+            [[ -z "$domain" ]] || printf 'https://%s\n' "$domain"
+            ;;
+    esac
+}
+
+as_root() {
+    if [[ "$EUID" -eq 0 ]]; then
+        "$@"
+    else
+        command -v sudo >/dev/null 2>&1 || fail "this action needs root; run it with sudo"
+        sudo "$@"
+    fi
+}
+
+valid_domain() {
+    [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]
+}
+
+valid_port() {
+    [[ "$1" =~ ^[0-9]{1,5}$ ]] || return 1
+    local port_number=$((10#$1))
+    (( port_number >= 1 && port_number <= 65535 ))
+}
+
+show_dashboard() {
+    local state response public_url commit caddy_state port
+    state="$(systemctl is-active "$service" 2>/dev/null || true)"
+    public_url="$(config_value PUBLIC_BASE_URL)"
+    commit="$(cat /opt/klyro/current/klyro-commit 2>/dev/null || printf 'unknown')"
+    caddy_state="$(systemctl is-active caddy 2>/dev/null || printf 'not installed')"
+    port="$(config_value KLYRO_PORT)"
+    port="${port:-8080}"
+
+    printf '\nKlyro server dashboard\n'
+    printf '%s\n' '---------------------'
+    printf 'Service:  %s\n' "${state:-unknown}"
+    printf 'Release:  %s\n' "$commit"
+    printf 'Public URL: %s\n' "${public_url:-not configured}"
+    printf 'Caddy:    %s\n' "$caddy_state"
+    if response="$(curl --fail --silent --show-error --max-time 3 \
+        "http://127.0.0.1:${port}/ready" 2>/dev/null)"; then
+        printf 'Readiness: %s\n' "$response"
+    else
+        printf 'Readiness: not responding on 127.0.0.1:%s\n' "$port"
+    fi
+    printf '\nCommands: status, health, setup, restart, start, stop, logs, config, update, rollback, help\n'
+    printf 'Run `klyro setup --domain api.example.com` to configure Caddy HTTPS.\n\n'
+}
+
+wait_ready() {
+    local port="$1"
+    local attempt
+    for attempt in {1..20}; do
+        if systemctl is-active --quiet "$service" &&
+           curl --fail --silent --max-time 2 \
+               "http://127.0.0.1:${port}/ready" >/dev/null; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+set_config_value() {
+    local key="$1"
+    local value="$2"
+    if grep -q "^${key}=" "$env_file"; then
+        sed -i "s|^${key}=.*|${key}=${value}|" "$env_file"
+    else
+        printf '%s=%s\n' "$key" "$value" >> "$env_file"
+    fi
+}
+
+install_caddy() {
+    if command -v caddy >/dev/null 2>&1; then
+        return
+    fi
+    apt-get update
+    apt-get install -y ca-certificates curl debian-keyring debian-archive-keyring \
+        apt-transport-https gnupg
+    install -d -m 0755 /usr/share/keyrings
+    curl --fail --location --silent --show-error \
+        https://dl.cloudsmith.io/public/caddy/stable/gpg.key |
+        gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+    chmod 0644 /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+    curl --fail --location --silent --show-error \
+        https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt \
+        -o /etc/apt/sources.list.d/caddy-stable.list
+    apt-get update
+    apt-get install -y caddy
+}
+
+setup_domain() {
+    local domain="$1"
+    local port
+    local backup_dir had_caddyfile=0 had_fragment=0
+    [[ "$EUID" -eq 0 ]] || {
+        as_root "$0" _setup-domain "$domain"
+        return
+    }
+    valid_domain "$domain" || fail "provide a fully qualified domain name, such as api.example.com"
+    [[ -r "$env_file" ]] || fail "server is not installed; run the Klyro installer first"
+    port="$(config_value KLYRO_PORT)"
+    port="${port:-8080}"
+    valid_port "$port" || fail "KLYRO_PORT must be an integer from 1 to 65535"
+    install_caddy
+    install -d -m 0755 /etc/caddy
+    backup_dir="$(mktemp -d)"
+    if [[ -e "$caddyfile" ]]; then
+        cp -a "$caddyfile" "$backup_dir/Caddyfile"
+        had_caddyfile=1
+    fi
+    if [[ -e "$caddy_fragment" ]]; then
+        cp -a "$caddy_fragment" "$backup_dir/klyro.caddy"
+        had_fragment=1
+    fi
+    cat > "$caddy_fragment" <<CADDY
+${domain} {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:${port}
+}
+CADDY
+    chmod 0644 "$caddy_fragment"
+    touch "$caddyfile"
+    if ! grep -Fxq "import ${caddy_fragment}" "$caddyfile"; then
+        printf '\nimport %s\n' "$caddy_fragment" >> "$caddyfile"
+    fi
+    if ! caddy validate --config "$caddyfile" --adapter caddyfile; then
+        if [[ "$had_caddyfile" -eq 1 ]]; then
+            cp -a "$backup_dir/Caddyfile" "$caddyfile"
+        else
+            rm -f "$caddyfile"
+        fi
+        if [[ "$had_fragment" -eq 1 ]]; then
+            cp -a "$backup_dir/klyro.caddy" "$caddy_fragment"
+        else
+            rm -f "$caddy_fragment"
+        fi
+        rm -rf "$backup_dir"
+        fail "Caddy configuration validation failed; prior Caddy configuration was restored"
+    fi
+    rm -rf "$backup_dir"
+    set_config_value KLYRO_HOST 127.0.0.1
+    set_config_value PUBLIC_BASE_URL "https://${domain}"
+    systemctl restart "$service"
+    wait_ready "$port" || fail "Klyro did not become ready after configuration; inspect journalctl -u klyro"
+    systemctl enable --now caddy
+    systemctl restart caddy
+
+    printf 'Caddy is configured to proxy https://%s to 127.0.0.1:%s.\n' "$domain" "$port"
+    printf 'KLYRO_HOST is restricted to localhost and PUBLIC_BASE_URL is set to https://%s.\n' "$domain"
+    printf 'Point the domain A record at this VM and allow inbound TCP ports 80 and 443 in Google Cloud.\n'
+    if curl --fail --silent --max-time 8 "https://${domain}/ready" >/dev/null 2>&1; then
+        printf 'HTTPS readiness check passed: https://%s/ready\n' "$domain"
+    else
+        printf 'Caddy will retry certificate setup; verify DNS and firewall, then check `klyro logs caddy`.\n'
+    fi
+}
+
+usage() {
+    cat <<'HELP'
+Usage: klyro [COMMAND]
+
+No command opens the server dashboard.
+
+Commands:
+  status, dashboard       Show service, release, URL, Caddy, and readiness
+  health                  Query the local /ready endpoint
+  setup [--domain NAME]   Install/configure Caddy automatic HTTPS
+  start | stop | restart  Control the systemd service
+  logs [caddy] [--follow] Read Klyro or Caddy service logs
+  config                  Edit /etc/klyro/klyro.env with sudoedit
+  update                  Install the latest published server release
+  rollback                Switch to the previous installed release
+  help                    Show this help
+HELP
+}
+
+command_name="${1:-dashboard}"
+shift || true
+case "$command_name" in
+    dashboard|status)
+        show_dashboard
+        ;;
+    health)
+        port="$(config_value KLYRO_PORT)"
+        port="${port:-8080}"
+        valid_port "$port" || fail "KLYRO_PORT must be an integer from 1 to 65535"
+        curl --fail --show-error "http://127.0.0.1:${port}/ready"
+        ;;
+    setup|_setup-domain)
+        domain=""
+        if [[ "$command_name" == "_setup-domain" ]]; then
+            domain="${1:-}"
+        elif [[ "${1:-}" == "--domain" ]]; then
+            domain="${2:-}"
+        elif [[ $# -eq 0 && -t 0 ]]; then
+            read -r -p "Domain name for automatic HTTPS (example: api.example.com): " domain
+        else
+            usage >&2
+            exit 2
+        fi
+        [[ -n "$domain" ]] || fail "a domain is required; run `klyro setup --domain api.example.com`"
+        setup_domain "$domain"
+        ;;
+    start|stop|restart)
+        as_root systemctl "$command_name" "$service"
+        ;;
+    logs)
+        unit="$service"
+        follow=0
+        for arg in "$@"; do
+            case "$arg" in
+                caddy) unit=caddy ;;
+                --follow|-f) follow=1 ;;
+                *) fail "unknown logs option: $arg" ;;
+            esac
+        done
+        if [[ "$follow" -eq 1 ]]; then
+            as_root journalctl -u "$unit" -f
+        else
+            as_root journalctl -u "$unit" -n 50 --no-pager
+        fi
+        ;;
+    config)
+        command -v sudoedit >/dev/null 2>&1 || fail "sudoedit is unavailable"
+        sudoedit "$env_file"
+        ;;
+    update)
+        [[ -x "$installer" ]] || fail "installer is missing: $installer"
+        as_root "$installer"
+        ;;
+    rollback)
+        [[ -x "$installer" ]] || fail "installer is missing: $installer"
+        as_root "$installer" --rollback
+        ;;
+    help|-h|--help)
+        usage
+        ;;
+    *)
+        usage >&2
+        fail "unknown command: $command_name"
+        ;;
+esac

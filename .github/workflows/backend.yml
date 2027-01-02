@@ -32,6 +32,8 @@ jobs:
           sudo apt-get install -y cmake g++ ccache pkg-config libcpp-httplib-dev libssl-dev libsqlite3-dev libpq-dev nlohmann-json3-dev libglm-dev python3
       - name: Check native installer syntax
         run: bash -n server/install.sh
+      - name: Check Klyro CLI syntax
+        run: bash -n server/bin/klyro
       - name: Configure
         run: cmake -S server -B build/server -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_C_COMPILER_LAUNCHER=ccache
       - name: Build
@@ -55,16 +57,19 @@ jobs:
           cp -R server/migrations update-bundle/
           cp -R server/migrations_postgres update-bundle/
           cp -R server/systemd update-bundle/
+          cp -R server/bin update-bundle/
           cp server/install.sh update-bundle/
+          chmod 0755 update-bundle/bin/klyro
           printf '%s\n' "${GITHUB_SHA}" > update-bundle/klyro-commit
           tar -C update-bundle -cf update-assets/klyro-server-linux-x64.tar \
-            klyro-backend install.sh klyro-commit lib web migrations migrations_postgres systemd
+            klyro-backend install.sh klyro-commit bin lib web migrations migrations_postgres systemd
           cd update-assets
           sha256sum klyro-server-linux-x64.tar > klyro-server-linux-x64.tar.sha256
           printf '%s\n' "${GITHUB_SHA}" > klyro-server-commit.txt
           sha256sum --check klyro-server-linux-x64.tar.sha256
           tar -tf klyro-server-linux-x64.tar > archive-contents.txt
           grep -Fxq 'install.sh' archive-contents.txt
+          grep -Fxq 'bin/klyro' archive-contents.txt
           grep -Fq 'lib/libcpp-httplib.so.' archive-contents.txt
           grep -Fxq 'systemd/klyro.service' archive-contents.txt
           rm archive-contents.txt

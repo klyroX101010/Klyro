@@ -7,6 +7,7 @@ readonly service_file=/etc/systemd/system/klyro.service
 readonly config_file=/etc/klyro/klyro.env
 readonly repository=klyroX101010/Klyro
 readonly release_tag="${KLYRO_RELEASE_TAG:-server-latest}"
+domain="${KLYRO_DOMAIN:-}"
 
 fail() {
     printf 'Klyro installer: %s\n' "$*" >&2
@@ -63,6 +64,14 @@ esac
 command -v systemctl >/dev/null 2>&1 || fail "systemd is required"
 command -v apt-get >/dev/null 2>&1 || fail "apt-get is required"
 
+if [[ ! -f "$config_file" && -z "$domain" && -t 0 ]]; then
+    read -r -p "Domain for automatic HTTPS with Caddy (leave empty to configure later): " domain
+fi
+if [[ -n "$domain" ]]; then
+    [[ "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] ||
+        fail "KLYRO_DOMAIN must be a fully qualified domain name, such as api.example.com"
+fi
+
 apt-get update
 ssl_package=libssl3
 if apt-cache show libssl3t64 >/dev/null 2>&1; then
@@ -95,6 +104,7 @@ tar --extract --file "$temp_dir/$archive_name" --directory "$stage_dir" \
 [[ -x "$stage_dir/klyro-backend" ]] || fail "release archive has no executable server"
 [[ -d "$stage_dir/web" && -d "$stage_dir/migrations" &&
    -d "$stage_dir/migrations_postgres" &&
+   -x "$stage_dir/bin/klyro" &&
    -f "$stage_dir/systemd/klyro.service" &&
    -f "$stage_dir/install.sh" ]] || fail "release archive is incomplete"
 httplib_libraries=("$stage_dir"/lib/libcpp-httplib.so.*)
@@ -138,6 +148,7 @@ chown root:klyro "$config_file"
 chmod 0640 "$config_file"
 install -m 0644 "$release_dir/systemd/klyro.service" "$service_file"
 install -D -m 0755 "$release_dir/install.sh" /usr/local/sbin/klyro-install
+install -D -m 0755 "$release_dir/bin/klyro" /usr/local/bin/klyro
 systemctl daemon-reload
 
 old_release="$(readlink -f "$install_root/current" 2>/dev/null || true)"
@@ -169,11 +180,15 @@ server_port="${server_port:-8080}"
 if [[ ! "$server_port" =~ ^[0-9]{1,5}$ ]]; then
     fail "KLYRO_PORT in $config_file must be an integer from 1 to 65535"
 fi
+server_port_number=$((10#$server_port))
+if (( server_port_number < 1 || server_port_number > 65535 )); then
+    fail "KLYRO_PORT in $config_file must be an integer from 1 to 65535"
+fi
 ready=0
 for attempt in {1..20}; do
     if systemctl is-active --quiet "$service_name" &&
        curl --fail --silent --max-time 2 \
-           "http://127.0.0.1:${server_port}/ready" >/dev/null; then
+           "http://127.0.0.1:${server_port_number}/ready" >/dev/null; then
         ready=1
         break
     fi
@@ -190,5 +205,9 @@ fi
 
 printf 'Klyro %s is installed and running.\n' "$commit"
 printf 'Configuration: %s\n' "$config_file"
-printf 'Health check: curl http://127.0.0.1:8080/ready\n'
+printf 'Health check: curl http://127.0.0.1:%s/ready\n' "$server_port_number"
+printf 'Dashboard: klyro\n'
 printf 'Rollback: sudo /usr/local/sbin/klyro-install --rollback\n'
+if [[ -n "$domain" ]]; then
+    /usr/local/bin/klyro setup --domain "$domain"
+fi
