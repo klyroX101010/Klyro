@@ -55,8 +55,10 @@ jobs:
           sha256sum klyro-server-linux-x64.tar > klyro-server-linux-x64.tar.sha256
           printf '%s\n' "${GITHUB_SHA}" > klyro-server-commit.txt
           sha256sum --check klyro-server-linux-x64.tar.sha256
-          tar -tf klyro-server-linux-x64.tar | grep -Fxq 'install.sh'
-          tar -tf klyro-server-linux-x64.tar | grep -Fxq 'systemd/klyro.service'
+          tar -tf klyro-server-linux-x64.tar > archive-contents.txt
+          grep -Fxq 'install.sh' archive-contents.txt
+          grep -Fxq 'systemd/klyro.service' archive-contents.txt
+          rm archive-contents.txt
       - name: Upload native release bundle
         uses: actions/upload-artifact@v4
         with:
