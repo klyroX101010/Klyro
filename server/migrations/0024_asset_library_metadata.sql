@@ -1,0 +1,6 @@
+ALTER TABLE assets ADD COLUMN source_format TEXT NOT NULL DEFAULT '';
+ALTER TABLE assets ADD COLUMN mime_type TEXT NOT NULL DEFAULT 'application/octet-stream';
+ALTER TABLE assets ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE assets ADD COLUMN content_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE assets ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE assets ADD COLUMN storage_key TEXT NOT NULL DEFAULT '';

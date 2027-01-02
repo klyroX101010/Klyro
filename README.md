@@ -231,7 +231,7 @@ release branch with pull requests and the validation check.
 | Users | `GET /api/v1/users`, `GET/PATCH /api/v1/users/:id`, `GET /api/v1/users/me` |
 | Games | `GET/POST /api/v1/games`, `GET/PATCH/DELETE /api/v1/games/:id`, `GET /api/v1/games/code/:code`, `GET /game/:code`, `POST /api/v1/games/:id/visit`, `POST /api/v1/games/:id/join`, `POST /api/v1/games/:id/sync`, `POST /api/v1/games/:id/use`, `POST /api/v1/games/:id/leave`, `GET /api/v1/games/:id/events` |
 | Studio projects and collaboration | `GET/PUT /api/v1/games/:id/project`, `GET /api/v1/games/:id/versions`, `POST /api/v1/games/:id/versions/:version/restore`, `GET/POST /api/v1/games/:id/collaboration`, `POST /api/v1/games/:id/collaboration/leave`, `POST /api/v1/games/:id/collaboration/locks`, `POST /api/v1/games/:id/collaboration/locks/release`, `POST /api/v1/games/:id/collaborators`, `DELETE /api/v1/games/:id/collaborators/:userId` |
-| Assets | `GET/POST /api/v1/assets`, `POST /api/v1/assets/:id/upload`, `POST /api/v1/assets/:id/purchase`, `GET /assets/:key` |
+| Assets | `GET/POST /api/v1/assets`, `GET /api/v1/assets/library`, `POST /api/v1/assets/:id/upload`, `GET /api/v1/assets/:id/content`, `GET /api/v1/assets/:id/upload-url`, `GET /api/v1/assets/:id/download-url`, `POST /api/v1/assets/:id/purchase`, `GET /assets/:key` |
 | Friends | `GET /api/v1/friends`, `GET /api/v1/friends/requests`, `POST /api/v1/friends/:id`, `POST /api/v1/friends/:id/accept` |
 | Groups | `GET/POST /api/v1/groups`, `POST /api/v1/groups/:id/join` |
 | Messages | `GET/POST /api/v1/messages` |
@@ -422,6 +422,39 @@ versions and restoring one creates a new revision. Project saves accept an
 HTTP 409. Each project is limited to 512 KiB and retains its latest 50 versions.
 The Studio automatically reloads another editor's save when the local scene is
 clean; if there are unsaved local edits, choose **Reload cloud** explicitly.
+The **Plugins** manager reads version-1 `.klyro-plugin.json` manifests from
+`Documents/KlyroStudio/Plugins`. A manifest declares a stable ID, name/version,
+description, requested capabilities, and a KlyroScript body. The manager lists
+each requested capability and asks for explicit approval before a plugin can
+run; changing any manifest content invalidates its saved approval. Available
+capabilities are `scene.read`, `scene.edit`, and `studio.output`. Plugins run
+only in the bounded KlyroScript interpreter; native libraries, arbitrary
+executables, filesystem access, and network access are not supported. The
+manager can write a sample manifest to demonstrate the flow. Approvals are
+stored in `Documents/KlyroStudio/plugin-permissions.json`.
+
+The **Asset library** lists the signed-in creator's uploads and assets in their
+inventory, plus free approved listings. **Publish project** uploads the current
+project as a reusable `studio-project` asset; new submissions remain pending
+moderation. Project assets can be opened from the library, and other asset IDs
+can be copied for geometry/import integrations. Asset metadata is format
+neutral (`assetType`, `sourceFormat`, MIME type, size, SHA-256, JSON metadata)
+and uploaded payloads are opaque. The API limits payloads to 25 MiB and accepts
+only its supported inert JSON, mesh, glTF, image, audio, or octet-stream MIME
+types. Only creators, inventory owners, and users of free approved assets can
+retrieve stored payloads; local stored content is integrity-checked before
+delivery. For `mesh` assets, `sourceFormat` is `glTF`, `FBX`, or `CSG`,
+`mimeType` is `application/vnd.klyro.mesh`, and `metadata` must include
+`payloadEncoding: "zlib+base64"`, `uncompressedSizeBytes`, `vertexCount`, and
+`indexCount`. The stored/uploaded body is the base64-decoded zlib stream;
+`sizeBytes` and `sha256` describe those stored bytes. The library's string
+`assetId` is the project reference (decimal for a shared asset or
+`local-sha256-<digest>` for an unuploaded local mesh); numeric `id` is only for
+REST path calls. A project upload is rejected if a part's non-empty `meshName`
+does not match a mesh in its `meshes` array.
+The desktop Studio publisher currently uploads through the server's local asset
+store; deployments using the S3 signed-URL provider need an external upload
+adapter and cannot use Studio's one-click publish/retrieve flow yet.
 
 **PLAY TEST** runs a local preview with a local script runtime. For a published
 project, **PLAY** creates a shared room on the server. The server validates the

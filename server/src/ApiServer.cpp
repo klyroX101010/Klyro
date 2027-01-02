@@ -14,6 +14,7 @@
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
@@ -22,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cctype>
 #include <cmath>
@@ -129,6 +131,12 @@ std::string HmacSha256(std::string_view secret, std::string_view value)
     return Hex(digest.data(), length);
 }
 
+bool ConstantTimeEquals(std::string_view left, std::string_view right)
+{
+    return left.size() == right.size() &&
+           CRYPTO_memcmp(left.data(), right.data(), left.size()) == 0;
+}
+
 std::string PasswordHash(const std::string& password, const std::string& salt)
 {
     std::array<unsigned char, 32> digest{};
@@ -204,6 +212,24 @@ bool ValidUrl(const Json& value)
         return false;
     const std::string text = value.get<std::string>();
     return text.rfind("https://", 0) == 0 || text.rfind("http://", 0) == 0;
+}
+
+bool ValidAssetMimeType(const Json& value)
+{
+    static const std::set<std::string> Allowed = {
+        "application/octet-stream",
+        "application/json",
+        "application/vnd.klyro.mesh",
+        "model/gltf-binary",
+        "model/gltf+json",
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "audio/ogg",
+        "audio/wav",
+        "audio/mpeg",
+    };
+    return value.is_string() && Allowed.contains(value.get<std::string>());
 }
 
 Json ReadBody(const httplib::Request& request)
@@ -529,6 +555,44 @@ bool ValidProject(const Json& project)
         project["parts"].size() > 256)
         return false;
     std::set<std::string> names;
+    std::set<std::string> meshNames;
+    if (project.contains("meshes"))
+    {
+        if (!project["meshes"].is_array() || project["meshes"].size() > 128)
+            return false;
+        for (const Json& mesh : project["meshes"])
+        {
+            if (!mesh.is_object() ||
+                !ValidText(mesh.value("name", Json()), 64, false, true))
+                return false;
+            const std::string name = mesh["name"].get<std::string>();
+            if (!meshNames.insert(name).second)
+                return false;
+            if (mesh.contains("assetId"))
+            {
+                if (!mesh["assetId"].is_string())
+                    return false;
+                const std::string assetId = mesh["assetId"].get<std::string>();
+                const bool localId = assetId.rfind("local-sha256-", 0) == 0 &&
+                    assetId.size() == 77 &&
+                    std::all_of(assetId.begin() + 13, assetId.end(),
+                        [](unsigned char ch)
+                        {
+                            return (ch >= '0' && ch <= '9') ||
+                                   (ch >= 'a' && ch <= 'f');
+                        });
+                std::int64_t parsedLibraryId = 0;
+                const auto parsed = std::from_chars(
+                    assetId.data(), assetId.data() + assetId.size(), parsedLibraryId);
+                const bool libraryId = !assetId.empty() && assetId.size() <= 19 &&
+                    parsed.ec == std::errc{} &&
+                    parsed.ptr == assetId.data() + assetId.size() &&
+                    parsedLibraryId > 0;
+                if (!assetId.empty() && !localId && !libraryId)
+                    return false;
+            }
+        }
+    }
     for (const Json& part : project["parts"])
     {
         if (!part.is_object() || !ValidText(part.value("name", Json()), 48, false, true) ||
@@ -537,6 +601,14 @@ bool ValidProject(const Json& project)
             !ValidVector(part.value("rotation", Json()), -36000, 36000) ||
             !ValidVector(part.value("color", Json()), 0, 1))
             return false;
+        if (part.contains("meshName"))
+        {
+            if (!ValidText(part["meshName"], 64, true, true))
+                return false;
+            const std::string meshName = part["meshName"].get<std::string>();
+            if (!meshName.empty() && !meshNames.contains(meshName))
+                return false;
+        }
         if (!names.insert(part["name"].get<std::string>()).second)
             return false;
     }
@@ -659,6 +731,50 @@ bool IsNamedJsonArray(const Json& value)
             !item["name"].is_string() ||
             !names.insert(item["name"].get<std::string>()).second)
             return false;
+    }
+    return true;
+}
+
+bool CanAccessLibraryAsset(Database& db, const AuthUser& user, std::int64_t assetId)
+{
+    const Json asset = db.One(
+        "SELECT creator_id, state, price, asset_type FROM assets WHERE id = ?", assetId);
+    if (asset.is_null())
+        return false;
+    if (asset.value("asset_type", "") != "mesh")
+        return false;
+    if (asset.value("creator_id", 0LL) == user.id)
+        return true;
+    if (!db.One("SELECT asset_id FROM inventory WHERE user_id = ? AND asset_id = ?",
+                user.id, assetId).is_null())
+        return true;
+    return asset.value("state", "") == "approved" &&
+           asset.value("price", 0LL) == 0;
+}
+
+bool ProjectMeshAssetsAuthorized(Database& db, const AuthUser& user,
+                                 const Json& project, std::string& error)
+{
+    if (!project.contains("meshes"))
+        return true;
+    for (const Json& mesh : project["meshes"])
+    {
+        if (!mesh.contains("assetId") || mesh["assetId"] == "")
+            continue;
+        const std::string assetId = mesh["assetId"].get<std::string>();
+        if (assetId.rfind("local-sha256-", 0) == 0)
+            continue;
+        std::int64_t numericId = 0;
+        const auto parsed = std::from_chars(
+            assetId.data(), assetId.data() + assetId.size(), numericId);
+        if (parsed.ec != std::errc{} ||
+            parsed.ptr != assetId.data() + assetId.size() ||
+            numericId <= 0 ||
+            !CanAccessLibraryAsset(db, user, numericId))
+        {
+            error = "Studio project references an asset unavailable to this account";
+            return false;
+        }
     }
     return true;
 }
@@ -1523,7 +1639,13 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
                            {"use", "/api/v1/games/:id/use"},
                            {"leave", "/api/v1/games/:id/leave"},
                            {"events", "/api/v1/games/:id/events"}}},
-            {"assets", "/api/v1/assets"},
+            {"assets", {{"marketplace", "/api/v1/assets"},
+                        {"library", "/api/v1/assets/library"},
+                        {"create", "/api/v1/assets"},
+                        {"upload", "/api/v1/assets/:id/upload"},
+                        {"content", "/api/v1/assets/:id/content"},
+                        {"uploadUrl", "/api/v1/assets/:id/upload-url"},
+                        {"downloadUrl", "/api/v1/assets/:id/download-url"}}},
             {"assetUpload", "/api/v1/assets/:id/upload"},
             {"friends", "/api/v1/friends"},
             {"groups", "/api/v1/groups"},
@@ -1648,6 +1770,58 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             Error(response, 404, "Asset not found");
             return;
         }
+        const Json asset = db.One(
+            "SELECT state, price, storage_key, size_bytes, content_hash, mime_type "
+            "FROM assets WHERE storage_key = ?", key);
+        if (asset.is_null())
+        {
+            Error(response, 404, "Asset not found");
+            return;
+        }
+        const bool publicFree = asset.value("state", "") == "approved" &&
+                                asset.value("price", 0LL) == 0;
+        if (!publicFree)
+        {
+            if (!request.has_param("expires") || !request.has_param("signature"))
+            {
+                Error(response, 403, "A signed asset URL is required");
+                return;
+            }
+            const std::string expiresText = request.get_param_value("expires");
+            const std::string signature = request.get_param_value("signature");
+            if (expiresText.empty() || expiresText.size() > 12 ||
+                !std::all_of(expiresText.begin(), expiresText.end(),
+                    [](unsigned char ch) { return ch >= '0' && ch <= '9'; }))
+            {
+                Error(response, 403, "Signed asset URL is invalid or expired");
+                return;
+            }
+            long long expiresAt = 0;
+            try
+            {
+                expiresAt = std::stoll(expiresText);
+            }
+            catch (...)
+            {
+                Error(response, 403, "Signed asset URL is invalid or expired");
+                return;
+            }
+            const long long nowSeconds =
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+            const char* signingSecret =
+                std::getenv("KLYRO_ASSET_SIGNING_SECRET");
+            const std::string secret = signingSecret && *signingSecret
+                ? signingSecret : "klyro-local-development-asset-signing";
+            const bool validSignature = ConstantTimeEquals(
+                signature, HmacSha256(secret, key + ":" + expiresText));
+            if (!validSignature || expiresAt < nowSeconds ||
+                expiresAt > nowSeconds + 900)
+            {
+                Error(response, 403, "Signed asset URL is invalid or expired");
+                return;
+            }
+        }
         const char* provider = std::getenv("KLYRO_ASSET_PROVIDER");
         if (provider && std::string(provider) == "s3")
         {
@@ -1675,6 +1849,15 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             Error(response, 404, "Asset not found");
             return;
         }
+        std::error_code fileError;
+        const std::uintmax_t size = std::filesystem::file_size(file, fileError);
+        constexpr std::uintmax_t MaxAssetBytes = 25 * 1024 * 1024;
+        if (fileError || size == 0 || size > MaxAssetBytes ||
+            size != static_cast<std::uintmax_t>(asset.value("size_bytes", 0LL)))
+        {
+            Error(response, 500, "Stored asset size is invalid");
+            return;
+        }
         std::ifstream input(file, std::ios::binary);
         if (!input)
         {
@@ -1683,7 +1866,19 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
         }
         const std::string body((std::istreambuf_iterator<char>(input)),
                                std::istreambuf_iterator<char>());
-        response.set_content(body, "application/octet-stream");
+        if (body.size() != size || Sha256(body) != asset.value("content_hash", ""))
+        {
+            Error(response, 500, "Stored asset integrity check failed");
+            return;
+        }
+        const std::string mimeType = asset.value("mime_type", "");
+        if (!ValidAssetMimeType(mimeType))
+        {
+            Error(response, 500, "Stored asset file type is invalid");
+            return;
+        }
+        response.set_header("X-Content-Type-Options", "nosniff");
+        response.set_content(body, mimeType);
         return;
     }
 
@@ -2284,6 +2479,11 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             return;
         }
         std::string project = body["project"].dump();
+        if (!ProjectMeshAssetsAuthorized(db, auth, body["project"], logicError))
+        {
+            Error(response, 403, logicError);
+            return;
+        }
         if (project.size() > 524288)
         {
             Error(response, 413, "Studio project exceeds the 512 KB limit");
@@ -3417,6 +3617,43 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
         return;
     }
 
+    if (path == "/api/v1/assets/library" && method == "GET")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        Json assets = Json::array();
+        for (const Json& row : db.Rows(
+                 "SELECT DISTINCT a.id, a.creator_id, a.name, a.description, "
+                 "a.asset_type, a.content_url, a.price, a.state, a.created_at, "
+                 "a.source_format, a.mime_type, a.size_bytes, a.content_hash, "
+                 "a.metadata_json FROM assets a LEFT JOIN inventory i ON "
+                 "i.asset_id = a.id AND i.user_id = ? WHERE a.creator_id = ? OR "
+                 "i.user_id = ? OR (a.state = 'approved' AND a.price = 0) "
+                 "ORDER BY a.id DESC LIMIT 100", auth.id, auth.id, auth.id))
+        {
+            Json metadata = Json::parse(row.value("metadata_json", "{}"),
+                                        nullptr, false);
+            if (metadata.is_discarded() || !metadata.is_object())
+            {
+                Error(response, 500, "Stored asset metadata is invalid");
+                return;
+            }
+            assets.push_back({
+                {"id", row["id"]}, {"assetId", std::to_string(row["id"].get<long long>())},
+                {"creatorId", row["creator_id"]}, {"name", row["name"]},
+                {"description", row["description"]}, {"assetType", row["asset_type"]},
+                {"contentUrl", row["content_url"]}, {"price", row["price"]},
+                {"state", row["state"]}, {"createdAt", row["created_at"]},
+                {"sourceFormat", row["source_format"]}, {"mimeType", row["mime_type"]},
+                {"sizeBytes", row["size_bytes"]}, {"sha256", row["content_hash"]},
+                {"metadata", std::move(metadata)},
+            });
+        }
+        Success(response, {{"assets", assets}});
+        return;
+    }
+
     if (path == "/api/v1/assets" && method == "GET")
     {
         Json assets = Json::array();
@@ -3424,16 +3661,33 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             ? request.get_param_value("type") : "";
         const Json rows = type.empty()
             ? db.Rows("SELECT id, creator_id, name, description, asset_type, content_url, "
-                      "price, state, created_at FROM assets WHERE state = 'approved' ORDER BY id DESC")
+                      "price, state, created_at, source_format, mime_type, size_bytes, "
+                      "content_hash, metadata_json FROM assets WHERE state = 'approved' "
+                      "ORDER BY id DESC")
             : db.Rows("SELECT id, creator_id, name, description, asset_type, content_url, "
-                      "price, state, created_at FROM assets WHERE state = 'approved' "
+                      "price, state, created_at, source_format, mime_type, size_bytes, "
+                      "content_hash, metadata_json FROM assets WHERE state = 'approved' "
                       "AND asset_type = ? ORDER BY id DESC", type);
         for (const Json& row : rows)
-            assets.push_back({{"id", row["id"]}, {"creatorId", row["creator_id"]},
-                              {"name", row["name"]}, {"description", row["description"]},
-                              {"assetType", row["asset_type"]}, {"contentUrl", row["content_url"]},
-                              {"price", row["price"]}, {"state", row["state"]},
-                              {"createdAt", row["created_at"]}});
+        {
+            Json metadata = Json::parse(row.value("metadata_json", "{}"),
+                                        nullptr, false);
+            if (metadata.is_discarded() || !metadata.is_object())
+            {
+                Error(response, 500, "Stored asset metadata is invalid");
+                return;
+            }
+            assets.push_back({
+                {"id", row["id"]}, {"assetId", std::to_string(row["id"].get<long long>())},
+                {"creatorId", row["creator_id"]}, {"name", row["name"]},
+                {"description", row["description"]}, {"assetType", row["asset_type"]},
+                {"contentUrl", row["content_url"]}, {"price", row["price"]},
+                {"state", row["state"]}, {"createdAt", row["created_at"]},
+                {"sourceFormat", row["source_format"]}, {"mimeType", row["mime_type"]},
+                {"sizeBytes", row["size_bytes"]}, {"sha256", row["content_hash"]},
+                {"metadata", std::move(metadata)},
+            });
+        }
         Success(response, {{"assets", assets}});
         return;
     }
@@ -3450,63 +3704,219 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             Error(response, 400, "name and assetType are required");
             return;
         }
-
-        if (const auto id = PathId(path, R"(/api/v1/assets/([0-9]+)/(upload-url|download-url))");
-            id && method == "GET")
-        {
-            AuthUser auth;
-            if (!RequireAuth(db, request, response, auth))
-                return;
-            const Json asset = db.One("SELECT creator_id, content_url FROM assets WHERE id = ?", *id);
-            if (asset.is_null())
-            {
-                Error(response, 404, "Asset not found");
-                return;
-            }
-            if (path.find("/upload-url") != std::string::npos &&
-                asset.value("creator_id", 0LL) != auth.id && auth.role != "admin")
-            {
-                Error(response, 403, "Cannot modify this asset");
-                return;
-            }
-            const std::string key = "assets/" + std::to_string(*id) + "/" + RandomHex(16);
-            const char* cdn = std::getenv("KLYRO_CDN_URL");
-            const char* s3 = std::getenv("KLYRO_S3_PUBLIC_URL");
-            std::string base = cdn && *cdn ? cdn : (s3 && *s3 ? s3 : publicBaseUrl);
-            while (!base.empty() && base.back() == '/')
-                base.pop_back();
-            const char* signingSecret = std::getenv("KLYRO_ASSET_SIGNING_SECRET");
-            const std::string secret = signingSecret && *signingSecret
-                ? signingSecret : "klyro-local-development-asset-signing";
-            const std::string expires = std::to_string(
-                std::chrono::duration_cast<std::chrono::seconds>(
-                    std::chrono::system_clock::now().time_since_epoch()).count() + 900);
-            const std::string signature = HmacSha256(secret, key + ":" + expires);
-            const std::string signedUrl = base + "/" + key + "?expires=" + expires +
-                                          "&signature=" + signature;
-            if (path.find("/upload-url") != std::string::npos)
-                Success(response, {{"uploadUrl", signedUrl}, {"method", "PUT"},
-                                   {"key", key}, {"expiresAt", expires}});
-            else
-                Success(response, {{"downloadUrl", signedUrl}, {"expiresAt", expires}});
-            return;
-        }
         const Json description = body.value("description", Json(""));
         const Json contentUrl = body.value("contentUrl", Json(""));
         const Json priceValue = body.value("price", Json(0));
+        const Json sourceFormat = body.value("sourceFormat", Json(""));
+        const Json mimeType = body.value("mimeType", Json("application/octet-stream"));
+        const Json metadata = body.value("metadata", Json::object());
+        bool validMeshMetadata = true;
+        if (body["assetType"] == "mesh")
+        {
+            validMeshMetadata = metadata.is_object();
+            if (validMeshMetadata)
+            {
+                validMeshMetadata =
+                    (sourceFormat == "glTF" || sourceFormat == "FBX" ||
+                     sourceFormat == "CSG") &&
+                    mimeType == "application/vnd.klyro.mesh" &&
+                    metadata.value("payloadEncoding", Json()) == "zlib+base64" &&
+                    metadata.value("vertexCount", Json()).is_number_integer() &&
+                    metadata.value("indexCount", Json()).is_number_integer() &&
+                    metadata.value("uncompressedSizeBytes", Json()).is_number_integer();
+                if (validMeshMetadata)
+                {
+                    const long long vertices =
+                        metadata["vertexCount"].get<long long>();
+                    const long long indices =
+                        metadata["indexCount"].get<long long>();
+                    const long long uncompressedBytes =
+                        metadata["uncompressedSizeBytes"].get<long long>();
+                    validMeshMetadata =
+                        vertices > 0 && vertices <= 2000000 && indices > 0 &&
+                        indices <= 6000000 && indices % 3 == 0 &&
+                        uncompressedBytes > 0 &&
+                        uncompressedBytes <= 100 * 1024 * 1024 &&
+                        uncompressedBytes == vertices * 32 + indices * 4;
+                }
+            }
+        }
         if (!ValidText(description, 2000) || !ValidUrl(contentUrl) ||
             !priceValue.is_number_integer() || priceValue.get<long long>() < 0 ||
-            priceValue.get<long long>() > 100000000)
+            priceValue.get<long long>() > 100000000 ||
+            !ValidText(sourceFormat, 32, true, true) ||
+            !ValidAssetMimeType(mimeType) || !metadata.is_object() ||
+            metadata.dump().size() > 16384 || !validMeshMetadata)
         {
-            Error(response, 400, "Invalid asset fields");
+            Error(response, 400, "Invalid asset fields or metadata");
             return;
         }
         db.Execute("INSERT INTO assets(creator_id, name, description, asset_type, content_url, "
-                   "price, state, created_at) VALUES(?, ?, ?, ?, ?, ?, 'pending', ?)",
+                   "price, state, created_at, source_format, mime_type, metadata_json) "
+                   "VALUES(?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
                    auth.id, body["name"].get<std::string>(), description.get<std::string>(),
                    body["assetType"].get<std::string>(), contentUrl.get<std::string>(),
-                   priceValue.get<long long>(), Now());
-        Success(response, {{"id", db.LastInsertId()}, {"state", "pending"}}, 201);
+                   priceValue.get<long long>(), Now(), sourceFormat.get<std::string>(),
+                   mimeType.get<std::string>(), metadata.dump());
+        const long long assetId = db.LastInsertId();
+        Success(response, {{"id", assetId}, {"assetId", std::to_string(assetId)},
+                           {"state", "pending"}}, 201);
+        return;
+    }
+
+    if (const auto id = PathId(path, R"(/api/v1/assets/([0-9]+)/content)");
+        id && method == "GET")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        const Json asset = db.One(
+            "SELECT creator_id, state, price, storage_key, mime_type, size_bytes, "
+            "content_hash FROM assets WHERE id = ?", *id);
+        if (asset.is_null())
+        {
+            Error(response, 404, "Asset not found");
+            return;
+        }
+        const bool owner = asset.value("creator_id", 0LL) == auth.id;
+        const bool inventory = !db.One(
+            "SELECT asset_id FROM inventory WHERE user_id = ? AND asset_id = ?",
+            auth.id, *id).is_null();
+        const bool freeApproved = asset.value("state", "") == "approved" &&
+                                  asset.value("price", 0LL) == 0;
+        if (!owner && !inventory && !freeApproved)
+        {
+            Error(response, 403, "This account is not authorized to retrieve the asset");
+            return;
+        }
+        const std::string key = asset.value("storage_key", "");
+        const std::regex keyPattern("^assets/" + std::to_string(*id) +
+                                    "/[0-9a-f]{32}$");
+        if (!std::regex_match(key, keyPattern))
+        {
+            Error(response, 404, "Asset payload is not available in local storage");
+            return;
+        }
+        std::error_code fileError;
+        const auto root = std::filesystem::weakly_canonical(assetDirectory, fileError);
+        if (fileError)
+        {
+            Error(response, 500, "Asset storage directory is unavailable");
+            return;
+        }
+        const auto file = std::filesystem::weakly_canonical(root / key, fileError);
+        if (fileError)
+        {
+            Error(response, 404, "Asset not found");
+            return;
+        }
+        const auto relative = file.lexically_relative(root);
+        if (relative.empty() || relative.generic_string().rfind("..", 0) == 0 ||
+            !std::filesystem::is_regular_file(file, fileError) || fileError)
+        {
+            Error(response, 404, "Asset not found");
+            return;
+        }
+        const std::uintmax_t size = std::filesystem::file_size(file, fileError);
+        constexpr std::uintmax_t MaxAssetBytes = 25 * 1024 * 1024;
+        if (fileError || size == 0 || size > MaxAssetBytes ||
+            size != static_cast<std::uintmax_t>(asset.value("size_bytes", 0LL)))
+        {
+            Error(response, 500, "Stored asset size is invalid");
+            return;
+        }
+        std::ifstream input(file, std::ios::binary);
+        if (!input)
+        {
+            Error(response, 404, "Asset not found");
+            return;
+        }
+        const std::string payload((std::istreambuf_iterator<char>(input)),
+                                  std::istreambuf_iterator<char>());
+        if (payload.size() != size ||
+            Sha256(payload) != asset.value("content_hash", ""))
+        {
+            Error(response, 500, "Stored asset integrity check failed");
+            return;
+        }
+        const std::string mimeType = asset.value("mime_type", "");
+        if (!ValidAssetMimeType(mimeType))
+        {
+            Error(response, 500, "Stored asset file type is invalid");
+            return;
+        }
+        response.set_header("Cache-Control", "private, no-store");
+        response.set_header("X-Content-Type-Options", "nosniff");
+        response.set_content(payload, mimeType);
+        return;
+    }
+
+    if (const auto id = PathId(path,
+            R"(/api/v1/assets/([0-9]+)/(upload-url|download-url))");
+        id && method == "GET")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        const Json asset = db.One(
+            "SELECT creator_id, state, price, storage_key FROM assets WHERE id = ?", *id);
+        if (asset.is_null())
+        {
+            Error(response, 404, "Asset not found");
+            return;
+        }
+        const bool upload = path.rfind("/upload-url") != std::string::npos;
+        const bool owner = asset.value("creator_id", 0LL) == auth.id;
+        const bool inventory = !db.One(
+            "SELECT asset_id FROM inventory WHERE user_id = ? AND asset_id = ?",
+            auth.id, *id).is_null();
+        const bool freeApproved = asset.value("state", "") == "approved" &&
+                                  asset.value("price", 0LL) == 0;
+        if ((upload && !owner && auth.role != "admin") ||
+            (!upload && !owner && !inventory && !freeApproved))
+        {
+            Error(response, 403, "This account is not authorized for this asset operation");
+            return;
+        }
+        std::string key = asset.value("storage_key", "");
+        if (path.rfind("/upload-url") != std::string::npos)
+        {
+            key = "assets/" + std::to_string(*id) + "/" + RandomHex(16);
+            std::string contentBase = publicBaseUrl;
+            while (!contentBase.empty() && contentBase.back() == '/')
+                contentBase.pop_back();
+            db.Execute("UPDATE assets SET storage_key = ?, content_url = ? WHERE id = ?",
+                       key, contentBase + "/assets/" + key, *id);
+        }
+        else
+        {
+            const std::regex keyPattern("^assets/" + std::to_string(*id) +
+                                        "/[0-9a-f]{32}$");
+            if (!std::regex_match(key, keyPattern))
+            {
+                Error(response, 404, "Asset payload is not available");
+                return;
+            }
+        }
+        const char* cdn = std::getenv("KLYRO_CDN_URL");
+        const char* s3 = std::getenv("KLYRO_S3_PUBLIC_URL");
+        std::string base = cdn && *cdn ? cdn : (s3 && *s3 ? s3 : publicBaseUrl);
+        while (!base.empty() && base.back() == '/')
+            base.pop_back();
+        const char* signingSecret = std::getenv("KLYRO_ASSET_SIGNING_SECRET");
+        const std::string secret = signingSecret && *signingSecret
+            ? signingSecret : "klyro-local-development-asset-signing";
+        const std::string expires = std::to_string(
+            std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count() + 900);
+        const std::string signature = HmacSha256(secret, key + ":" + expires);
+        const std::string signedUrl = base + "/" + key + "?expires=" + expires +
+                                      "&signature=" + signature;
+        if (upload)
+            Success(response, {{"uploadUrl", signedUrl}, {"method", "PUT"},
+                               {"key", key}, {"expiresAt", expires}});
+        else
+            Success(response, {{"downloadUrl", signedUrl}, {"expiresAt", expires}});
         return;
     }
 
@@ -3532,6 +3942,50 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             Error(response, 403, "Cannot modify this asset");
             return;
         }
+        constexpr std::size_t MaxAssetBytes = 25 * 1024 * 1024;
+        if (request.body.empty() || request.body.size() > MaxAssetBytes)
+        {
+            Error(response, request.body.empty() ? 400 : 413,
+                  "Asset payload must be between 1 byte and 25 MiB");
+            return;
+        }
+        const Json details = db.One(
+            "SELECT asset_type, mime_type FROM assets WHERE id = ?", *id);
+        if (details.is_null() ||
+            !ValidAssetMimeType(Json(details.value("mime_type", ""))))
+        {
+            Error(response, 400, "Asset file type is not supported");
+            return;
+        }
+        if (details.value("asset_type", "") == "studio-project")
+        {
+            constexpr std::size_t MaxProjectAssetBytes = 512 * 1024;
+            if (details.value("mime_type", "") != "application/json")
+            {
+                Error(response, 400, "Studio project assets must use application/json");
+                return;
+            }
+            if (request.body.size() > MaxProjectAssetBytes)
+            {
+                Error(response, 413, "Studio project asset exceeds the 512 KiB limit");
+                return;
+            }
+            const Json project = Json::parse(request.body, nullptr, false);
+            std::string projectError;
+            if (project.is_discarded() || !ValidProject(project) ||
+                !GameLogic::ValidateProject(project, projectError))
+            {
+                Error(response, 400, projectError.empty()
+                    ? "Invalid Studio project asset"
+                    : "Invalid Studio project asset: " + projectError);
+                return;
+            }
+            if (!ProjectMeshAssetsAuthorized(db, auth, project, projectError))
+            {
+                Error(response, 403, projectError);
+                return;
+            }
+        }
         const std::string key = "assets/" + std::to_string(*id) + "/" + RandomHex(16);
         const char* provider = std::getenv("KLYRO_ASSET_PROVIDER");
         if (provider && std::string(provider) == "s3")
@@ -3553,7 +4007,13 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             return;
         }
         const auto destination = assetDirectory / key;
-        std::filesystem::create_directories(destination.parent_path());
+        std::error_code fileError;
+        std::filesystem::create_directories(destination.parent_path(), fileError);
+        if (fileError)
+        {
+            Error(response, 500, "Could not create the asset storage directory");
+            return;
+        }
         std::ofstream output(destination, std::ios::binary | std::ios::trunc);
         if (!output || !output.write(request.body.data(),
                                      static_cast<std::streamsize>(request.body.size())))
@@ -3562,8 +4022,13 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
         while (!base.empty() && base.back() == '/')
             base.pop_back();
         const std::string contentUrl = base + "/assets/" + key;
-        db.Execute("UPDATE assets SET content_url = ? WHERE id = ?", contentUrl, *id);
-        Success(response, {{"id", *id}, {"contentUrl", contentUrl}});
+        const std::string hash = Sha256(request.body);
+        db.Execute("UPDATE assets SET content_url = ?, storage_key = ?, size_bytes = ?, "
+                   "content_hash = ? WHERE id = ?",
+                   contentUrl, key, request.body.size(), hash, *id);
+        Success(response, {{"id", *id}, {"assetId", std::to_string(*id)},
+                           {"contentUrl", contentUrl}, {"sizeBytes", request.body.size()},
+                           {"sha256", hash}});
         return;
     }
 

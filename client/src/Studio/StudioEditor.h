@@ -14,8 +14,9 @@
 #include <utility>
 #include <vector>
 
-#include "StudioHistory.h"
 #include "StudioGeometry.h"
+#include "StudioHistory.h"
+#include "StudioPlugin.h"
 #include "../UI/UiKit.h"
 
 struct StudioEditor
@@ -23,7 +24,8 @@ struct StudioEditor
     enum class Action
     {
         None, Save, SaveAndExit, Load, Publish, Share, Team, History, ReloadCloud,
-        TogglePartLock, InviteEditor, InviteViewer, RestoreVersion, PlayTest, Exit
+        TogglePartLock, InviteEditor, InviteViewer, RestoreVersion, PlayTest, Exit,
+        AssetLibrary, PublishAsset, LoadAsset
     };
     bool active = false;
     Camera camera;
@@ -44,7 +46,7 @@ struct StudioEditor
         historyVersions = versions.is_array()
             ? std::move(versions) : nlohmann::json::array();
         historyScroll = 0;
-        popup = 5;
+        popup = 10;
         popupShown = true;
     }
 
@@ -72,7 +74,6 @@ struct StudioEditor
         notice.clear();
         noticeTimer = 0.0f;
     }
-
     int FakePlayerCount() const { return fakePlayerCount; }
 
     void RecordScriptProfile(float milliseconds, bool succeeded,
@@ -124,6 +125,12 @@ struct StudioEditor
         }
         return part;
     }
+    void SetAssetLibraryAssets(const nlohmann::json& assets)
+    {
+        libraryAssets = assets.is_array() ? assets : nlohmann::json::array();
+    }
+    long long RequestedAssetId() const { return requestedAssetId; }
+    void ReportNotice(const std::string& text) { SetNotice(text); }
     void ClearSelection()
     {
         selection.clear();
@@ -152,6 +159,7 @@ struct StudioEditor
             dragHistoryRecorded = false;
             terrainEditing = false;
             notice.clear(); noticeTimer = 0.0f;
+            RefreshPlugins();
             camera.position = {8, 8, 12}; camera.yaw = -124; camera.pitch = -28;
         }
         noticeTimer = std::max(0.0f, noticeTimer - dt);
@@ -600,7 +608,7 @@ struct StudioEditor
                              left - 24 * ui, 28 * ui, "Terrain tools"))
             popup = 5;
 
-        const float tabsY = top + 350 * ui;
+        const float tabsY = top + 376 * ui;
         const float tabWidth = (left - 28.0f * ui) * 0.5f;
         const char* workspaceLabels[4] = {"Scene", "Animation", "GUI", "Stats"};
         for (int i = 0; i < 4; ++i)
@@ -615,8 +623,22 @@ struct StudioEditor
                     previewPlaying = false;
             }
         }
-        const float prefabHeaderY = top + 408 * ui;
-        const float prefabListY = top + 426 * ui;
+        if (!popup && Button(hud, 12 * ui, top + 430 * ui, left - 24 * ui, 28 * ui,
+                             "Asset library"))
+        {
+            popup = 7;
+            action = Action::AssetLibrary;
+        }
+
+        if (!popup && Button(hud, 12.0f * ui, top + 462.0f * ui,
+                             left - 24.0f * ui, 28.0f * ui, "Plugins"))
+        {
+            RefreshPlugins();
+            popup = 8;
+        }
+
+        const float prefabHeaderY = top + 494 * ui;
+        const float prefabListY = top + 512 * ui;
         const float prefabRowH = 24 * ui;
         const float prefabListBottom = h - 112 * ui;
         const int prefabRows = std::clamp(
@@ -1023,7 +1045,237 @@ struct StudioEditor
                            120 * ui, "Close", false))
                 popup = 0;
         }
-        else if (popup && popupShown)
+        else if (popup == 7 && popupShown)
+        {
+            const float cardW = std::min(780.0f * ui, w - 48.0f * ui);
+            const float cardH = 470.0f * ui;
+            const float bx = (w - cardW) * 0.5f;
+            const float by = (h - cardH) * 0.5f;
+            hud.Rect(0, 0, w, h, glm::vec3(0), 0.66f);
+            ui::Card(hud, bx, by, cardW, cardH, ui::surface, 16.0f * ui);
+            hud.DrawText("Shared asset library", bx + 24.0f * ui,
+                         by + 24.0f * ui, 20.0f * ui, ui::text);
+            hud.DrawText("Your uploads and assets you own. New uploads enter review.",
+                         bx + 24.0f * ui, by + 53.0f * ui,
+                         11.0f * ui, ui::muted);
+            if (libraryAssets.empty())
+                hud.DrawText("No authorized assets found. Publish this project to add one.",
+                             bx + 24.0f * ui, by + 102.0f * ui,
+                             11.0f * ui, ui::muted);
+            const int visibleAssets =
+                std::min(4, static_cast<int>(libraryAssets.size()));
+            for (int i = 0; i < visibleAssets; ++i)
+            {
+                const nlohmann::json& asset =
+                    libraryAssets[static_cast<std::size_t>(i)];
+                if (!asset.is_object())
+                    continue;
+                const long long assetId = asset.value("id", 0LL);
+                const std::string name = asset.value("name", "Untitled asset");
+                const std::string type = asset.value("assetType", "other");
+                const std::string sourceFormat = asset.value("sourceFormat", "");
+                const long long sizeBytes = asset.value("sizeBytes", 0LL);
+                const std::string state = asset.value("state", "unknown");
+                const float rowY = by + (92.0f + i * 76.0f) * ui;
+                ui::Divider(hud, bx + 20.0f * ui, rowY - 8.0f * ui,
+                            cardW - 40.0f * ui);
+                std::string title = name;
+                if (title.size() > 44)
+                    title = title.substr(0, 41) + "...";
+                hud.DrawText(title, bx + 24.0f * ui, rowY,
+                             11.5f * ui, ui::text);
+                std::string detail = type;
+                if (!sourceFormat.empty())
+                    detail += " | " + sourceFormat;
+                detail += " | " + std::to_string(sizeBytes) + " bytes | " + state;
+                if (detail.size() > 80)
+                    detail = detail.substr(0, 77) + "...";
+                hud.DrawText(detail, bx + 24.0f * ui, rowY + 20.0f * ui,
+                             9.0f * ui, ui::muted);
+                if (assetId > 0 && type == "studio-project" &&
+                    Button(hud, bx + cardW - 190.0f * ui, rowY - 1.0f * ui,
+                           78.0f * ui, 30.0f * ui, "Open", false,
+                           ui::Tone::Primary))
+                {
+                    requestedAssetId = assetId;
+                    action = Action::LoadAsset;
+                    popup = 0;
+                }
+                else if (assetId > 0 &&
+                         Button(hud, bx + cardW - 190.0f * ui, rowY - 1.0f * ui,
+                                78.0f * ui, 30.0f * ui, "Copy ID"))
+                {
+                    window.SetClipboard(std::to_string(assetId));
+                    SetNotice("Copied asset ID");
+                }
+            }
+            const float footerY = by + cardH - 54.0f * ui;
+            if (Button(hud, bx + 20.0f * ui, footerY, 170.0f * ui,
+                       34.0f * ui, "Publish project", false, ui::Tone::Primary))
+            {
+                action = Action::PublishAsset;
+                popup = 0;
+            }
+            if (Button(hud, bx + 204.0f * ui, footerY, 110.0f * ui,
+                       34.0f * ui, "Refresh"))
+                action = Action::AssetLibrary;
+            if (Button(hud, bx + cardW - 120.0f * ui, footerY,
+                       100.0f * ui, 34.0f * ui, "Close"))
+                popup = 0;
+        }
+        else if (popup == 8 && popupShown)
+        {
+            const float cardW = std::min(760.0f * ui, w - 48.0f * ui);
+            const float cardH = 470.0f * ui;
+            const float bx = (w - cardW) * 0.5f;
+            const float by = (h - cardH) * 0.5f;
+            hud.Rect(0, 0, w, h, glm::vec3(0), 0.66f);
+            ui::Card(hud, bx, by, cardW, cardH, ui::surface, 16.0f * ui);
+            hud.DrawText("Studio plugins", bx + 24.0f * ui, by + 24.0f * ui,
+                         20.0f * ui, ui::text);
+            hud.DrawText("KlyroScript only. Each manifest change requires new approval.",
+                         bx + 24.0f * ui, by + 53.0f * ui, 11.0f * ui, ui::muted);
+            hud.DrawText("Manifests: Documents/KlyroStudio/Plugins/*.klyro-plugin.json",
+                         bx + 24.0f * ui, by + 72.0f * ui, 10.0f * ui, ui::faint);
+            if (plugins.empty())
+                hud.DrawText("No valid local plugin manifests found.",
+                             bx + 24.0f * ui, by + 118.0f * ui,
+                             12.0f * ui, ui::muted);
+            const int visiblePlugins =
+                std::min(4, static_cast<int>(plugins.size()));
+            for (int i = 0; i < visiblePlugins; ++i)
+            {
+                const StudioPluginManifest& plugin =
+                    plugins[static_cast<std::size_t>(i)];
+                const float rowY = by + (102.0f + i * 70.0f) * ui;
+                ui::Divider(hud, bx + 20.0f * ui, rowY - 8.0f * ui,
+                            cardW - 40.0f * ui);
+                hud.DrawText(plugin.name + "  v" + plugin.version,
+                             bx + 24.0f * ui, rowY, 12.0f * ui, ui::text);
+                std::string requested = "Requests: ";
+                for (std::size_t capability = 0;
+                     capability < plugin.capabilities.size(); ++capability)
+                {
+                    if (capability != 0)
+                        requested += ", ";
+                    requested += plugin.capabilities[capability];
+                }
+                if (requested.size() > 84)
+                    requested = requested.substr(0, 81) + "...";
+                hud.DrawText(requested, bx + 24.0f * ui, rowY + 20.0f * ui,
+                             9.5f * ui, ui::muted);
+                const bool approved = StudioPluginHasGrant(pluginGrants, plugin);
+                if (Button(hud, bx + cardW - 190.0f * ui, rowY - 2.0f * ui,
+                           82.0f * ui, 30.0f * ui, approved ? "Run" : "Review",
+                           false, approved ? ui::Tone::Primary : ui::Tone::Normal))
+                {
+                    if (approved)
+                        RunPlugin(project, i);
+                    else
+                    {
+                        pendingPluginIndex = i;
+                        popup = 9;
+                    }
+                }
+                if (approved &&
+                    Button(hud, bx + cardW - 98.0f * ui, rowY - 2.0f * ui,
+                           76.0f * ui, 30.0f * ui, "Revoke", false,
+                           ui::Tone::Danger))
+                {
+                    const std::vector<StudioPluginGrant> previousGrants = pluginGrants;
+                    RevokeStudioPlugin(pluginGrants, plugin.id);
+                    std::string error;
+                    if (!SaveStudioPluginGrants(pluginGrants, error))
+                    {
+                        pluginGrants = previousGrants;
+                        SetNotice(error);
+                    }
+                    else
+                        SetNotice("Revoked " + plugin.name);
+                }
+            }
+            const float footerY = by + cardH - 54.0f * ui;
+            if (Button(hud, bx + 20.0f * ui, footerY, 150.0f * ui,
+                       34.0f * ui, "Create sample"))
+            {
+                std::string error;
+                if (CreateStudioPluginExample(error))
+                {
+                    RefreshPlugins();
+                    SetNotice("Created sample plugin manifest");
+                }
+                else
+                    SetNotice(error);
+            }
+            if (Button(hud, bx + 182.0f * ui, footerY, 110.0f * ui,
+                       34.0f * ui, "Refresh"))
+                RefreshPlugins();
+            if (Button(hud, bx + cardW - 120.0f * ui, footerY,
+                       100.0f * ui, 34.0f * ui, "Close"))
+                popup = 0;
+        }
+        else if (popup == 9 && popupShown)
+        {
+            const float cardW = std::min(620.0f * ui, w - 48.0f * ui);
+            const float cardH = 300.0f * ui;
+            const float bx = (w - cardW) * 0.5f;
+            const float by = (h - cardH) * 0.5f;
+            hud.Rect(0, 0, w, h, glm::vec3(0), 0.72f);
+            ui::Card(hud, bx, by, cardW, cardH, ui::surface, 16.0f * ui);
+            const bool validPending = pendingPluginIndex >= 0 &&
+                pendingPluginIndex < static_cast<int>(plugins.size());
+            if (validPending)
+            {
+                const StudioPluginManifest& plugin =
+                    plugins[static_cast<std::size_t>(pendingPluginIndex)];
+                hud.DrawText("Approve plugin permissions?",
+                             bx + 24.0f * ui, by + 24.0f * ui,
+                             19.0f * ui, ui::text);
+                hud.DrawText(plugin.name + "  v" + plugin.version,
+                             bx + 24.0f * ui, by + 56.0f * ui,
+                             12.0f * ui, ui::accent);
+                hud.DrawText(plugin.description, bx + 24.0f * ui,
+                             by + 78.0f * ui, 10.5f * ui, ui::muted);
+                hud.DrawText("This script runs only in the bounded KlyroScript sandbox.",
+                             bx + 24.0f * ui, by + 106.0f * ui,
+                             10.5f * ui, ui::muted);
+                hud.DrawText("Requested capabilities:",
+                             bx + 24.0f * ui, by + 132.0f * ui,
+                             11.0f * ui, ui::textSoft);
+                for (std::size_t i = 0; i < plugin.capabilities.size(); ++i)
+                    hud.DrawText("- " + plugin.capabilities[i],
+                                 bx + 38.0f * ui,
+                                 by + (151.0f + i * 17.0f) * ui,
+                                 10.5f * ui, ui::warning);
+                if (Button(hud, bx + 24.0f * ui, by + cardH - 48.0f * ui,
+                           205.0f * ui, 32.0f * ui, "Approve permissions",
+                           false, ui::Tone::Primary))
+                {
+                    std::string error;
+                    if (ApproveStudioPlugin(pluginGrants, plugin, error))
+                    {
+                        SetNotice("Approved " + plugin.name);
+                        popup = 8;
+                    }
+                    else
+                        SetNotice(error);
+                }
+                if (Button(hud, bx + 245.0f * ui, by + cardH - 48.0f * ui,
+                           100.0f * ui, 32.0f * ui, "Cancel"))
+                    popup = 8;
+            }
+            else
+            {
+                hud.DrawText("Plugin manifest is no longer available.",
+                             bx + 24.0f * ui, by + 30.0f * ui,
+                             14.0f * ui, ui::danger);
+                if (Button(hud, bx + 24.0f * ui, by + cardH - 48.0f * ui,
+                           100.0f * ui, 32.0f * ui, "Close"))
+                    popup = 8;
+            }
+        }
+        else if ((popup == 6 || popup == 10 || popup == 1 ||
+                  popup == 2 || popup == 4) && popupShown)
         {
             if (popup == 6)
             {
@@ -1080,7 +1332,7 @@ struct StudioEditor
                            cardY + cardH - 48 * ui, 92 * ui, 30 * ui, "Close"))
                     popup = 0;
             }
-            else if (popup == 5)
+            else if (popup == 10)
             {
                 const float cardW = std::min(560.0f * ui, w - 48.0f * ui);
                 const float cardH = std::min(430.0f * ui, h - 48.0f * ui);
@@ -1238,6 +1490,11 @@ private:
     glm::vec3 dragPivot{0.0f};
     std::string notice;
     float noticeTimer = 0.0f;
+    std::vector<StudioPluginManifest> plugins;
+    std::vector<StudioPluginGrant> pluginGrants;
+    int pendingPluginIndex = -1;
+    nlohmann::json libraryAssets = nlohmann::json::array();
+    long long requestedAssetId = 0;
     float loading = 0;
     float ui = 1, startValue = 0, startAngle = 0, turnSign = 1;
     glm::vec2 mouse{0}, startMouse{0}, screenAxis{0}, screen{1};
@@ -1780,6 +2037,18 @@ private:
         SetNotice("Height map exported to Documents/KlyroStudio");
     }
 
+    void RefreshPlugins()
+    {
+        std::string error;
+        if (!LoadStudioPluginManifests(plugins, error) ||
+            !LoadStudioPluginGrants(pluginGrants, error))
+        {
+            SetNotice(error);
+            return;
+        }
+        SetNotice("Plugin list refreshed");
+    }
+
     void ImportDroppedFiles(Window& window, StudioProject& project)
     {
         for (const std::string& dropped : window.ConsumeDroppedFiles())
@@ -1921,6 +2190,31 @@ private:
         selection = {selected};
         drag = -1;
         SetNotice(base + " created");
+    }
+
+    void RunPlugin(StudioProject& project, int index)
+    {
+        if (index < 0 || index >= static_cast<int>(plugins.size()))
+            return;
+        const StudioPluginManifest& plugin =
+            plugins[static_cast<std::size_t>(index)];
+        StudioProject candidate = project;
+        std::string output;
+        std::string error;
+        if (!RunStudioPlugin(candidate, plugin, pluginGrants, output, error))
+        {
+            SetNotice(error);
+            return;
+        }
+        const bool canEdit = std::find(plugin.capabilities.begin(),
+                                       plugin.capabilities.end(), "scene.edit") !=
+                             plugin.capabilities.end();
+        if (canEdit)
+        {
+            history.Record(project);
+            project = std::move(candidate);
+        }
+        SetNotice(output.empty() ? "Ran plugin " + plugin.name : output);
     }
 
     float Snap(float value) const

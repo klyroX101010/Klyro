@@ -82,5 +82,12 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/migrations"
                 "${CMAKE_CURRENT_SOURCE_DIR}/web"
         )
+        add_test(NAME backend-asset-library-smoke
+            COMMAND Python3::Interpreter
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/asset_library_smoke.py"
+                "$<TARGET_FILE:klyro-backend>"
+                "${CMAKE_CURRENT_SOURCE_DIR}/migrations"
+                "${CMAKE_CURRENT_SOURCE_DIR}/web"
+        )
     endif()
 endif()

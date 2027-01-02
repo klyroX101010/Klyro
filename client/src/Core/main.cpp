@@ -2481,6 +2481,111 @@ static int RunApp()
             else if (action == Action::Publish) publishStudioProject();
             else if (action == Action::Share)
                 copyShareInfo(studioProject.publishedGameId, {}, {});
+            else if (action == Action::AssetLibrary)
+            {
+                const ApiResult result = api.FetchAssetLibrary();
+                if (result.ok && result.data.is_object() &&
+                    result.data.contains("assets") && result.data["assets"].is_array())
+                {
+                    studioEditor.SetAssetLibraryAssets(result.data["assets"]);
+                    studioEditor.ReportNotice(
+                        "Loaded " + std::to_string(result.data["assets"].size()) +
+                        " authorized assets");
+                }
+                else
+                {
+                    const std::string message = result.ok
+                        ? "Asset library response is invalid" : result.message;
+                    studioEditor.ReportNotice(message);
+                    pageStatus = message;
+                    pageStatusIsError = true;
+                }
+            }
+            else if (action == Action::PublishAsset)
+            {
+                const std::string payload = studioProject.ToJson().dump();
+                if (payload.size() > 524288)
+                {
+                    studioEditor.ReportNotice("Project asset exceeds the 512 KiB limit");
+                    pageStatusIsError = true;
+                }
+                else
+                {
+                    const ApiResult created = api.CreateStudioAsset(
+                        studioProject.name, studioProject.description,
+                        "studio-project", "klyro-json", "application/json",
+                        {{"projectVersion", 1}});
+                    if (!created.ok)
+                    {
+                        studioEditor.ReportNotice(created.message);
+                        pageStatus = created.message;
+                        pageStatusIsError = true;
+                    }
+                    else
+                    {
+                        const long long assetId = created.data.value("id", 0LL);
+                        const ApiResult uploaded =
+                            api.UploadStudioAsset(assetId, payload);
+                        if (!uploaded.ok)
+                        {
+                            studioEditor.ReportNotice(uploaded.message);
+                            pageStatus = uploaded.message;
+                            pageStatusIsError = true;
+                        }
+                        else
+                        {
+                            const std::string message =
+                                "Project submitted to the asset library for review";
+                            studioEditor.ReportNotice(message);
+                            pageStatus = message;
+                            pageStatusIsError = false;
+                            const ApiResult library = api.FetchAssetLibrary();
+                            if (library.ok && library.data.is_object() &&
+                                library.data.contains("assets") &&
+                                library.data["assets"].is_array())
+                                studioEditor.SetAssetLibraryAssets(library.data["assets"]);
+                        }
+                    }
+                }
+            }
+            else if (action == Action::LoadAsset)
+            {
+                std::string payload;
+                const ApiResult downloaded =
+                    api.DownloadStudioAsset(studioEditor.RequestedAssetId(), payload);
+                if (!downloaded.ok)
+                {
+                    studioEditor.ReportNotice(downloaded.message);
+                    pageStatus = downloaded.message;
+                    pageStatusIsError = true;
+                }
+                else
+                {
+                    const nlohmann::json document =
+                        nlohmann::json::parse(payload, nullptr, false);
+                    StudioProject loaded;
+                    std::string error;
+                    if (document.is_discarded() ||
+                        !StudioProject::FromJson(document, loaded, error))
+                    {
+                        const std::string message = document.is_discarded()
+                            ? "Asset is not a valid Studio project" : error;
+                        studioEditor.ReportNotice(message);
+                        pageStatus = message;
+                        pageStatusIsError = true;
+                    }
+                    else
+                    {
+                        loaded.publishedGameId = studioProject.publishedGameId;
+                        studioProject = std::move(loaded);
+                        studioEditor.MarkLoaded(studioProject);
+                        const std::string message = "Opened project asset";
+                        studioEditor.ReportNotice(message);
+                        pageStatus = message;
+                        pageStatusIsError = false;
+                    }
+                }
+            }
             else if (action == Action::Team)
             {
                 if (studioProject.publishedGameId <= 0)

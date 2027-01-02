@@ -220,6 +220,22 @@ target_link_libraries(klyro-script-test PRIVATE
 )
 add_test(NAME klyro-script-test COMMAND klyro-script-test)
 
+add_executable(klyro-studio-plugin-test
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/studio_plugin_test.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/StudioPlugin.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/KlyroScript.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/StudioProject.cpp"
+)
+target_include_directories(klyro-studio-plugin-test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+target_link_libraries(klyro-studio-plugin-test PRIVATE
+    glm::glm
+    nlohmann_json::nlohmann_json
+    OpenSSL::Crypto
+)
+add_test(NAME klyro-studio-plugin-test COMMAND klyro-studio-plugin-test)
+
 add_executable(klyro-studio-history-test
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/studio_history_test.cpp"
 )
