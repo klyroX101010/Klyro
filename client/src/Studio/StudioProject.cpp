@@ -163,6 +163,13 @@ bool ValidPart(const StudioPart& part)
            IsStudioMaterial(part.material) && IsStudioTexture(part.texture) &&
            ValidSingleLineText(part.group, 48, true) &&
            ValidSingleLineText(part.meshName, 48, true);
+           ValidSingleLineText(part.meshName, 48, true);
+}
+
+bool MeshExists(const StudioProject& project, const std::string& name)
+{
+    return std::any_of(project.meshes.begin(), project.meshes.end(),
+        [&](const StudioMeshAsset& mesh) { return mesh.name == name; });
 }
 
 bool ParsePart(const nlohmann::json& item, StudioPart& part, std::string& error)
@@ -292,12 +299,43 @@ bool ValidateProject(const StudioProject& project, std::string& error)
         return std::any_of(project.meshes.begin(), project.meshes.end(),
             [&](const StudioMeshAsset& asset) { return asset.name == part.meshName; });
     };
+    if (!ValidateStudioFeatures(project.animations, project.guiElements,
+                                project.parts, project.script, error))
+        return false;
+    if (!project.geometryExtensions.is_object())
+    {
+        error = "Project geometry extensions must be an object";
+        return false;
+    }
+    for (const char* key : {"terrain", "meshes"})
+    {
+        const auto found = project.geometryExtensions.find(key);
+        if (found != project.geometryExtensions.end() &&
+            (!found->is_structured() ||
+             found->dump().size() > MaxProjectFileLength))
+        {
+            error = std::string("Project geometry extension '") + key +
+                    "' is invalid or too large";
+            return false;
+        }
+        if (found != project.geometryExtensions.end() &&
+            std::string(key) == "meshes" && !found->is_array())
+        {
+            error = "Project mesh assets must be a list";
+            return false;
+        }
+    }
     for (size_t i = 0; i < project.parts.size(); ++i)
     {
         const StudioPart& part = project.parts[i];
         if (!ValidPart(part) || !validMeshReference(part))
         {
             error = "A scene part has invalid values or references a missing mesh";
+            return false;
+        }
+        if (!part.meshName.empty() && !MeshExists(project, part.meshName))
+        {
+            error = "A scene part references a missing mesh asset";
             return false;
         }
         for (size_t previous = 0; previous < i; ++previous)
@@ -334,6 +372,11 @@ bool ValidateProject(const StudioProject& project, std::string& error)
                 error = "A prefab part has invalid values or references a missing mesh";
                 return false;
             }
+            if (!part.meshName.empty() && !MeshExists(project, part.meshName))
+            {
+                error = "A prefab part references a missing mesh asset";
+                return false;
+            }
             for (size_t previous = 0; previous < partIndex; ++previous)
             {
                 if (prefab.parts[previous].name == part.name)
@@ -343,6 +386,11 @@ bool ValidateProject(const StudioProject& project, std::string& error)
                 }
             }
         }
+    }
+    if (project.ToJson().dump(2).size() > MaxProjectFileLength)
+    {
+        error = "Project document exceeds the maximum supported size";
+        return false;
     }
     return true;
 }
@@ -430,7 +478,7 @@ nlohmann::json StudioProject::ToJson() const
         });
     }
 
-    return {
+    nlohmann::json serialized = {
         {"version", 1},
         {"name", name},
         {"description", description},
@@ -445,7 +493,19 @@ nlohmann::json StudioProject::ToJson() const
             {"waterLevel", terrain.waterLevel},
         }},
         {"meshes", std::move(serializedMeshes)},
+        {"animations", StudioAnimationsToJson(animations)},
+        {"guiElements", StudioGuiElementsToJson(guiElements)},
     };
+    if (geometryExtensions.is_object())
+    {
+        for (const char* key : {"terrain", "meshes"})
+        {
+            const auto found = geometryExtensions.find(key);
+            if (found != geometryExtensions.end())
+                serialized[key] = *found;
+        }
+    }
+    return serialized;
 }
 
 bool StudioProject::FromJson(const nlohmann::json& data, StudioProject& project,
@@ -649,6 +709,18 @@ bool StudioProject::FromJson(const nlohmann::json& data, StudioProject& project,
             }
             parsed.prefabs.push_back(std::move(prefab));
         }
+    }
+
+    if (data.contains("animations") &&
+        !ParseStudioAnimations(data["animations"], parsed.animations, error))
+        return false;
+    if (data.contains("guiElements") &&
+        !ParseStudioGuiElements(data["guiElements"], parsed.guiElements, error))
+        return false;
+    for (const char* key : {"terrain", "meshes"})
+    {
+        if (data.contains(key))
+            parsed.geometryExtensions[key] = data[key];
     }
 
     if (!ValidateProject(parsed, error))

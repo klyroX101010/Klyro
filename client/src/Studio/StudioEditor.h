@@ -65,8 +65,64 @@ struct StudioEditor
         ClearSelection();
         first = 0;
         prefabScroll = 0;
+        selectedAnimation = 0;
+        selectedGui = -1;
+        playhead = 0.0f;
+        previewPlaying = false;
         notice.clear();
         noticeTimer = 0.0f;
+    }
+
+    int FakePlayerCount() const { return fakePlayerCount; }
+
+    void RecordScriptProfile(float milliseconds, bool succeeded,
+                             const std::string& scope = "Startup script")
+    {
+        if (!std::isfinite(milliseconds) || milliseconds < 0.0f)
+            return;
+        scriptLastMilliseconds = milliseconds;
+        scriptLastScope = scope;
+        ++scriptRuns;
+        if (!succeeded)
+            ++scriptFailures;
+        auto entry = std::find_if(scriptProfiles.begin(), scriptProfiles.end(),
+            [&](const ScriptProfileEntry& value) { return value.scope == scope; });
+        if (entry == scriptProfiles.end() && scriptProfiles.size() < 32)
+        {
+            scriptProfiles.push_back({scope});
+            entry = scriptProfiles.end() - 1;
+        }
+        if (entry != scriptProfiles.end())
+        {
+            entry->lastMilliseconds = milliseconds;
+            entry->totalMilliseconds += milliseconds;
+            entry->peakMilliseconds =
+                std::max(entry->peakMilliseconds, milliseconds);
+            ++entry->runs;
+        }
+    }
+
+    StudioPart PreviewPart(const StudioProject& project,
+                           const StudioPart& part) const
+    {
+        if (workspace != 1 || selectedAnimation < 0 ||
+            selectedAnimation >= static_cast<int>(project.animations.size()))
+            return part;
+        const StudioAnimation& animation =
+            project.animations[static_cast<size_t>(selectedAnimation)];
+        for (const StudioAnimationTrack& track : animation.tracks)
+        {
+            if (track.partName != part.name || track.keyframes.empty())
+                continue;
+            const StudioKeyframe frame =
+                SampleStudioAnimation(animation, track, playhead);
+            StudioPart preview = part;
+            preview.position = frame.position;
+            preview.rotation = frame.rotation;
+            preview.size = frame.size;
+            return preview;
+        }
+        return part;
     }
     void ClearSelection()
     {
@@ -118,6 +174,21 @@ struct StudioEditor
             teamBackspaceWasDown = backspace;
             if (window.IsKeyDown(GLFW_KEY_ESCAPE))
                 popup = 0;
+        }
+        if (workspace == 1 && previewPlaying &&
+            selectedAnimation >= 0 &&
+            selectedAnimation < static_cast<int>(project.animations.size()))
+        {
+            const StudioAnimation& animation =
+                project.animations[static_cast<size_t>(selectedAnimation)];
+            playhead += std::max(0.0f, dt);
+            if (animation.loop && animation.durationSeconds > 0.0f)
+                playhead = std::fmod(playhead, animation.durationSeconds);
+            else if (playhead >= animation.durationSeconds)
+            {
+                playhead = animation.durationSeconds;
+                previewPlaying = false;
+            }
         }
 
         const float w = static_cast<float>(window.GetWidth());
@@ -241,8 +312,10 @@ struct StudioEditor
 
         // ---- Gizmo: arrows (move) or rings (rotate) ----
         bool usedClick = false;
+        if (workspace == 2)
+            drag = -1;
         if (!window.IsMouseButtonDown(GLFW_MOUSE_BUTTON_LEFT) || popup) drag = -1;
-        if (selected >= 0 && selected < count() && mode > 0)
+        if (workspace != 2 && selected >= 0 && selected < count() && mode > 0)
         {
             StudioPart& p = project.parts[selected];
             const float len = std::max(1.0f, glm::length(camera.position - p.position) * 0.15f);
@@ -412,7 +485,8 @@ struct StudioEditor
         }
 
         // ---- Click a part in the 3D view ----
-        if (click && !popup && inView && !usedClick && !looking && !terrainEditing)
+        if (click && !popup && workspace != 2 && inView && !usedClick &&
+            !looking && !terrainEditing)
         {
             const glm::vec4 farPoint = glm::inverse(vp) *
                 glm::vec4(mouse.x / w * 2 - 1, 1 - mouse.y / h * 2, 1, 1);
@@ -526,35 +600,66 @@ struct StudioEditor
                              left - 24 * ui, 28 * ui, "Terrain tools"))
             popup = 5;
 
-        const float prefabHeaderY = top + 386 * ui;
-        const float prefabListY = top + 404 * ui;
+        const float tabsY = top + 350 * ui;
+        const float tabWidth = (left - 28.0f * ui) * 0.5f;
+        const char* workspaceLabels[4] = {"Scene", "Animation", "GUI", "Stats"};
+        for (int i = 0; i < 4; ++i)
+        {
+            const float tabX = 12.0f * ui + (i % 2) * (tabWidth + 4.0f * ui);
+            const float tabY = tabsY + (i / 2) * 26.0f * ui;
+            if (!popup && Button(hud, tabX, tabY, tabWidth, 22.0f * ui,
+                                 workspaceLabels[i], workspace == i))
+            {
+                workspace = i;
+                if (workspace != 1)
+                    previewPlaying = false;
+            }
+        }
+        const float prefabHeaderY = top + 408 * ui;
+        const float prefabListY = top + 426 * ui;
         const float prefabRowH = 24 * ui;
         const float prefabListBottom = h - 112 * ui;
         const int prefabRows = std::clamp(
             static_cast<int>((prefabListBottom - prefabListY) / std::max(1.0f, prefabRowH)),
             1, 6);
-        if (!popup && scroll != 0.0f && mouse.x >= 0 && mouse.x <= left &&
+        if (workspace == 0 && !popup && scroll != 0.0f && mouse.x >= 0 && mouse.x <= left &&
             mouse.y >= prefabListY && mouse.y <= prefabListY + prefabRows * prefabRowH)
             prefabScroll += scroll > 0 ? -1 : 1;
         prefabScroll = std::clamp(prefabScroll, 0,
             std::max(0, static_cast<int>(project.prefabs.size()) - prefabRows));
-        hud.DrawText("Prefabs", 14 * ui, prefabHeaderY, 11 * ui, ui::muted);
-        if (project.prefabs.empty())
-            hud.DrawText("Select parts and use Save prefab", 12 * ui, prefabListY + 4 * ui,
-                         10 * ui, ui::faint);
-        for (int i = 0; i < prefabRows; ++i)
+        if (workspace == 0)
         {
-            const int index = prefabScroll + i;
-            if (index < 0 || index >= static_cast<int>(project.prefabs.size()))
-                break;
-            if (RowButton(hud, 12 * ui, prefabListY + i * prefabRowH, left - 24 * ui,
-                          prefabRowH - 4 * ui,
-                          project.prefabs[static_cast<size_t>(index)].name, false) && !popup)
-                InsertPrefab(project, index);
+            hud.DrawText("Prefabs", 14 * ui, prefabHeaderY, 11 * ui, ui::muted);
+            if (project.prefabs.empty())
+                hud.DrawText("Select parts and use Save prefab", 12 * ui,
+                             prefabListY + 4 * ui, 10 * ui, ui::faint);
+            for (int i = 0; i < prefabRows; ++i)
+            {
+                const int index = prefabScroll + i;
+                if (index < 0 || index >= static_cast<int>(project.prefabs.size()))
+                    break;
+                if (RowButton(hud, 12 * ui, prefabListY + i * prefabRowH,
+                              left - 24 * ui, prefabRowH - 4 * ui,
+                              project.prefabs[static_cast<size_t>(index)].name,
+                              false) && !popup)
+                    InsertPrefab(project, index);
+            }
         }
-        hud.DrawText("Shift/Ctrl click: multi-select", 12 * ui, h - 100 * ui, 10.5f * ui, ui::faint);
-        hud.DrawText("Right mouse: look", 12 * ui, h - 78 * ui, 10.5f * ui, ui::faint);
-        hud.DrawText("WASD fly, Q/E down/up", 12 * ui, h - 56 * ui, 10.5f * ui, ui::faint);
+        else if (workspace == 1)
+            DrawAnimationTools(hud, project, top);
+        else if (workspace == 2)
+            DrawGuiTools(window, hud, project, top);
+        else
+            DrawPerformanceTools(hud, project, top);
+        if (workspace == 0)
+        {
+            hud.DrawText("Shift/Ctrl click: multi-select", 12 * ui,
+                         h - 100 * ui, 10.5f * ui, ui::faint);
+            hud.DrawText("Right mouse: look", 12 * ui,
+                         h - 78 * ui, 10.5f * ui, ui::faint);
+            hud.DrawText("WASD fly, Q/E down/up", 12 * ui,
+                         h - 56 * ui, 10.5f * ui, ui::faint);
+        }
         const std::string& shownStatus = noticeTimer > 0.0f ? notice : status;
         if (!shownStatus.empty())
             hud.DrawText(shownStatus.substr(0, 90), left + 12 * ui, h - 24 * ui, 12 * ui,
@@ -728,6 +833,90 @@ struct StudioEditor
         else
         {
             hud.DrawText("Select a scene part", x, y + 8 * ui, 12 * ui, ui::muted);
+        }
+
+        if (workspace == 2)
+        {
+            const float canvasX = left + 14.0f * ui;
+            const float canvasY = top + 40.0f * ui;
+            const float canvasWidth = std::max(1.0f, w - left - right - 28.0f * ui);
+            const float canvasHeight = std::max(1.0f, h - top - 76.0f * ui);
+            hud.Rect(canvasX, canvasY, canvasWidth, canvasHeight,
+                     glm::vec3(0.035f, 0.045f, 0.065f), 0.9f);
+            hud.Rect(canvasX, canvasY, canvasWidth, 1.0f * ui, ui::borderSoft);
+            hud.DrawText("Screen preview", canvasX + 8.0f * ui,
+                         canvasY + 6.0f * ui, 10.0f * ui, ui::muted);
+
+            if (click && !popup && !usedClick &&
+                mouse.x >= canvasX && mouse.x <= canvasX + canvasWidth &&
+                mouse.y >= canvasY && mouse.y <= canvasY + canvasHeight)
+            {
+                selectedGui = -1;
+                for (int i = static_cast<int>(project.guiElements.size()) - 1; i >= 0; --i)
+                {
+                    const StudioRect rect = ResolveStudioGuiLayout(
+                        project.guiElements[static_cast<size_t>(i)],
+                        canvasWidth, canvasHeight);
+                    if (mouse.x >= canvasX + rect.x &&
+                        mouse.x <= canvasX + rect.x + rect.width &&
+                        mouse.y >= canvasY + rect.y &&
+                        mouse.y <= canvasY + rect.y + rect.height)
+                    {
+                        selectedGui = i;
+                        break;
+                    }
+                }
+            }
+
+            for (size_t i = 0; i < project.guiElements.size(); ++i)
+            {
+                const StudioGuiElement& element = project.guiElements[i];
+                const StudioRect rect = ResolveStudioGuiLayout(
+                    element, canvasWidth, canvasHeight);
+                const float elementX = canvasX + rect.x;
+                const float elementY = canvasY + rect.y;
+                const float visibleX = std::max(canvasX, elementX);
+                const float visibleY = std::max(canvasY, elementY);
+                const float visibleRight = std::min(
+                    canvasX + canvasWidth, elementX + rect.width);
+                const float visibleBottom = std::min(
+                    canvasY + canvasHeight, elementY + rect.height);
+                const float visibleWidth = visibleRight - visibleX;
+                const float visibleHeight = visibleBottom - visibleY;
+                if (visibleWidth <= 0.0f || visibleHeight <= 0.0f)
+                    continue;
+                if (element.type == "Text")
+                    hud.DrawText(element.text.substr(0, static_cast<size_t>(
+                                     std::max(1.0f, visibleWidth / (8.0f * ui)))),
+                                 visibleX + 4.0f * ui, visibleY + 4.0f * ui,
+                                 12.0f * ui, ui::text);
+                else
+                {
+                    hud.Rect(visibleX, visibleY, visibleWidth, visibleHeight,
+                             element.color, 0.86f,
+                             element.type == "Button" ? 5.0f * ui : 0.0f);
+                    if (element.type == "Image")
+                        hud.DrawText(element.image.substr(0, static_cast<size_t>(
+                                         std::max(1.0f, visibleWidth / (8.0f * ui)))),
+                                     visibleX + 4.0f * ui, visibleY + 4.0f * ui,
+                                     10.0f * ui, ui::text);
+                    else if (!element.text.empty())
+                        hud.DrawText(element.text.substr(0, static_cast<size_t>(
+                                         std::max(1.0f, visibleWidth / (8.0f * ui)))),
+                                     visibleX + 6.0f * ui, visibleY + 5.0f * ui,
+                                     11.0f * ui, ui::text);
+                }
+                if (selectedGui == static_cast<int>(i))
+                {
+                    const float edge = std::max(1.0f, ui);
+                    hud.Rect(visibleX, visibleY, visibleWidth, edge, ui::accent);
+                    hud.Rect(visibleX, visibleBottom - edge,
+                             visibleWidth, edge, ui::accent);
+                    hud.Rect(visibleX, visibleY, edge, visibleHeight, ui::accent);
+                    hud.Rect(visibleRight - edge, visibleY,
+                             edge, visibleHeight, ui::accent);
+                }
+            }
         }
 
         // ---- Pop-ups (their click must not be the one that opened them) ----
@@ -1011,14 +1200,32 @@ struct StudioEditor
     }
 
 private:
+    struct ScriptProfileEntry
+    {
+        std::string scope;
+        float lastMilliseconds = 0.0f;
+        float totalMilliseconds = 0.0f;
+        float peakMilliseconds = 0.0f;
+        unsigned int runs = 0;
+    };
+
     int mode = 1, popup = 0, drag = -1, first = 0, prefabScroll = 0;
+    int workspace = 0, selectedAnimation = 0, selectedGui = -1;
+    int fakePlayerCount = 0;
     bool click = false, popupShown = false, delWasDown = false, wasLooking = false;
     bool undoWasDown = false, redoWasDown = false;
     bool copyWasDown = false, pasteWasDown = false, dragHistoryRecorded = false;
     bool terrainEditing = false;
     StudioTerrainBrush terrainBrush = StudioTerrainBrush::Raise;
     std::uint8_t terrainPaint = 1;
+    bool backspaceWasDown = false, previewPlaying = false;
     float snapSize = 0.5f;
+    float playhead = 0.0f;
+    float scriptLastMilliseconds = 0.0f;
+    std::string scriptLastScope;
+    unsigned int scriptRuns = 0;
+    unsigned int scriptFailures = 0;
+    std::vector<ScriptProfileEntry> scriptProfiles;
     StudioHistory history;
     nlohmann::json collaborationState = nlohmann::json::object();
     nlohmann::json historyVersions = nlohmann::json::array();
@@ -1035,6 +1242,497 @@ private:
     float ui = 1, startValue = 0, startAngle = 0, turnSign = 1;
     glm::vec2 mouse{0}, startMouse{0}, screenAxis{0}, screen{1};
     glm::mat4 vp{1.0f};
+
+    static int AddGuiElement(StudioProject& project, const std::string& type)
+    {
+        if (project.guiElements.size() >= 64)
+            return -1;
+        int suffix = 1;
+        std::string id;
+        do id = "Gui" + std::to_string(suffix++);
+        while (std::any_of(project.guiElements.begin(), project.guiElements.end(),
+                           [&](const StudioGuiElement& element)
+                           { return element.id == id; }));
+        StudioGuiElement element;
+        element.id = std::move(id);
+        element.type = type;
+        element.text = type == "Button" ? "Button" : type == "Text" ? "Text" : "";
+        if (type == "Image")
+        {
+            element.width = 0.2f;
+            element.height = 0.2f;
+        }
+        project.guiElements.push_back(std::move(element));
+        return static_cast<int>(project.guiElements.size()) - 1;
+    }
+
+    static const char* LayoutLabel(const std::string& layout)
+    {
+        if (layout == "Center")
+            return "Center";
+        if (layout == "StretchHorizontal")
+            return "Stretch H";
+        if (layout == "StretchVertical")
+            return "Stretch V";
+        if (layout == "Stretch")
+            return "Stretch";
+        return "Absolute";
+    }
+
+    bool CreateAnimationClip(StudioProject& project)
+    {
+        if (project.parts.empty())
+        {
+            SetNotice("Add a part before creating an animation");
+            return false;
+        }
+        if (project.animations.size() >= 32)
+        {
+            SetNotice("The project has the maximum of 32 animation clips");
+            return false;
+        }
+        StudioAnimation animation;
+        animation.name = "Animation1";
+        for (int suffix = 2; std::any_of(
+                project.animations.begin(), project.animations.end(),
+                [&](const StudioAnimation& item)
+                { return item.name == animation.name; }); ++suffix)
+            animation.name = "Animation" + std::to_string(suffix);
+        const int partIndex = selected >= 0 &&
+            selected < static_cast<int>(project.parts.size()) ? selected : 0;
+        const StudioPart& part = project.parts[static_cast<size_t>(partIndex)];
+        StudioAnimationTrack track;
+        track.partName = part.name;
+        track.keyframes.push_back({0.0f, part.position, part.rotation, part.size});
+        track.keyframes.push_back(
+            {animation.durationSeconds, part.position, part.rotation, part.size});
+        animation.tracks.push_back(std::move(track));
+        project.animations.push_back(std::move(animation));
+        selectedAnimation = static_cast<int>(project.animations.size()) - 1;
+        playhead = 0.0f;
+        previewPlaying = false;
+        SetNotice("Created a looping part animation");
+        return true;
+    }
+
+    static void ChangeAnimationDuration(StudioAnimation& animation,
+                                        float newDuration)
+    {
+        newDuration = std::clamp(newDuration, 0.1f, 120.0f);
+        const float oldDuration = animation.durationSeconds;
+        if (newDuration < oldDuration)
+        {
+            for (StudioAnimationTrack& track : animation.tracks)
+            {
+                if (track.keyframes.empty())
+                    continue;
+                StudioKeyframe endpoint =
+                    SampleStudioAnimation(animation, track, newDuration);
+                track.keyframes.erase(
+                    std::remove_if(track.keyframes.begin(), track.keyframes.end(),
+                        [&](const StudioKeyframe& frame)
+                        { return frame.timeSeconds > newDuration; }),
+                    track.keyframes.end());
+                const auto existing = std::find_if(
+                    track.keyframes.begin(), track.keyframes.end(),
+                    [&](const StudioKeyframe& frame)
+                    { return std::abs(frame.timeSeconds - newDuration) < 0.001f; });
+                endpoint.timeSeconds = newDuration;
+                if (existing != track.keyframes.end())
+                    *existing = endpoint;
+                else if (track.keyframes.size() < 128)
+                {
+                    track.keyframes.push_back(endpoint);
+                    std::sort(track.keyframes.begin(), track.keyframes.end(),
+                        [](const StudioKeyframe& a, const StudioKeyframe& b)
+                        { return a.timeSeconds < b.timeSeconds; });
+                }
+                else
+                    track.keyframes.back() = endpoint;
+            }
+        }
+        else if (newDuration > oldDuration)
+        {
+            for (StudioAnimationTrack& track : animation.tracks)
+            {
+                if (track.keyframes.empty() ||
+                    track.keyframes.back().timeSeconds >= newDuration)
+                    continue;
+                StudioKeyframe endpoint = track.keyframes.back();
+                endpoint.timeSeconds = newDuration;
+                if (track.keyframes.size() < 128)
+                    track.keyframes.push_back(endpoint);
+                else
+                    track.keyframes.back() = endpoint;
+            }
+        }
+        animation.durationSeconds = newDuration;
+    }
+
+    void DrawAnimationTools(Hud& hud, StudioProject& project, float top)
+    {
+        const float x = 12.0f * ui;
+        const float y = top + 408.0f * ui;
+        const float available = 146.0f * ui;
+        hud.DrawText("Animation editor", x, y, 11.0f * ui, ui::muted);
+        if (project.animations.empty())
+        {
+            hud.DrawText("Clip tracks animate named parts.", x, y + 18.0f * ui,
+                         9.5f * ui, ui::faint);
+            if (!popup && Button(hud, x, y + 36.0f * ui, available, 22.0f * ui,
+                                 "New clip"))
+                CreateAnimationClip(project);
+            return;
+        }
+
+        selectedAnimation = std::clamp(
+            selectedAnimation, 0, static_cast<int>(project.animations.size()) - 1);
+        StudioAnimation& animation =
+            project.animations[static_cast<size_t>(selectedAnimation)];
+        const float half = (available - 4.0f * ui) * 0.5f;
+        if (Button(hud, x, y + 18.0f * ui, half, 20.0f * ui, "< Clip"))
+        {
+            selectedAnimation = (selectedAnimation +
+                static_cast<int>(project.animations.size()) - 1) %
+                static_cast<int>(project.animations.size());
+            playhead = 0.0f;
+            previewPlaying = false;
+        }
+        hud.DrawText(animation.name.substr(0, 16), x + half + 4.0f * ui,
+                     y + 21.0f * ui, 9.0f * ui, ui::text);
+        if (Button(hud, x, y + 42.0f * ui, half, 20.0f * ui, "Next clip >"))
+        {
+            selectedAnimation = (selectedAnimation + 1) %
+                static_cast<int>(project.animations.size());
+            playhead = 0.0f;
+            previewPlaying = false;
+        }
+        if (Button(hud, x + half + 4.0f * ui, y + 42.0f * ui,
+                   half, 20.0f * ui, previewPlaying ? "Pause" : "Preview"))
+            previewPlaying = !previewPlaying;
+        if (Button(hud, x, y + 66.0f * ui, half, 20.0f * ui,
+                   animation.loop ? "Loop: On" : "Loop: Off", animation.loop))
+            animation.loop = !animation.loop;
+        char durationText[16];
+        std::snprintf(durationText, sizeof(durationText), "%.1fs",
+                      animation.durationSeconds);
+        if (Button(hud, x + half + 4.0f * ui, y + 66.0f * ui,
+                   18.0f * ui, 20.0f * ui, "-"))
+        {
+            ChangeAnimationDuration(animation, animation.durationSeconds - 0.5f);
+            playhead = std::min(playhead, animation.durationSeconds);
+        }
+        hud.DrawText(durationText, x + half + 24.0f * ui,
+                     y + 70.0f * ui, 8.0f * ui, ui::textSoft);
+        if (Button(hud, x + available - 18.0f * ui, y + 66.0f * ui,
+                   18.0f * ui, 20.0f * ui, "+"))
+        {
+            ChangeAnimationDuration(animation, animation.durationSeconds + 0.5f);
+            playhead = std::min(playhead, animation.durationSeconds);
+        }
+
+        const float timelineY = y + 96.0f * ui;
+        hud.Rect(x, timelineY + 5.0f * ui, available, 2.0f * ui, ui::borderSoft);
+        const float timelineWidth = std::clamp(
+            playhead / animation.durationSeconds, 0.0f, 1.0f) * available;
+        hud.Rect(x, timelineY + 4.0f * ui, timelineWidth, 4.0f * ui, ui::accent);
+        if (click && mouse.x >= x && mouse.x <= x + available &&
+            mouse.y >= timelineY && mouse.y <= timelineY + 14.0f * ui)
+        {
+            playhead = animation.durationSeconds *
+                std::clamp((mouse.x - x) / available, 0.0f, 1.0f);
+            previewPlaying = false;
+        }
+        char timeText[48];
+        std::snprintf(timeText, sizeof(timeText), "%.2f / %.2f sec  (%zu keys)",
+                      playhead, animation.durationSeconds,
+                      animation.tracks.empty() ? size_t{0} :
+                          animation.tracks.front().keyframes.size());
+        hud.DrawText(timeText, x, timelineY + 12.0f * ui, 8.5f * ui, ui::faint);
+
+        if (Button(hud, x, y + 122.0f * ui, available, 20.0f * ui,
+                   "Keyframe selected part"))
+        {
+            if (selected < 0 || selected >= static_cast<int>(project.parts.size()))
+                SetNotice("Select a part to keyframe");
+            else
+            {
+                StudioPart& part = project.parts[static_cast<size_t>(selected)];
+                auto found = std::find_if(animation.tracks.begin(), animation.tracks.end(),
+                    [&](const StudioAnimationTrack& track)
+                    { return track.partName == part.name; });
+                if (found == animation.tracks.end())
+                {
+                    animation.tracks.push_back({part.name, {}});
+                    found = animation.tracks.end() - 1;
+                }
+                auto key = std::find_if(found->keyframes.begin(), found->keyframes.end(),
+                    [&](const StudioKeyframe& frame)
+                    { return std::abs(frame.timeSeconds - playhead) < 0.025f; });
+                const StudioKeyframe value{
+                    playhead, part.position, part.rotation, part.size};
+                if (key != found->keyframes.end())
+                    *key = value;
+                else if (found->keyframes.size() < 128)
+                    found->keyframes.push_back(value);
+                else
+                {
+                    SetNotice("This track already has 128 keyframes");
+                    return;
+                }
+                std::sort(found->keyframes.begin(), found->keyframes.end(),
+                    [](const StudioKeyframe& a, const StudioKeyframe& b)
+                    { return a.timeSeconds < b.timeSeconds; });
+                SetNotice("Saved keyframe for " + part.name);
+            }
+        }
+        if (Button(hud, x, y + 146.0f * ui, available, 20.0f * ui,
+                   "Remove nearest keyframe"))
+        {
+            if (selected >= 0 && selected < static_cast<int>(project.parts.size()))
+            {
+                const std::string& partName =
+                    project.parts[static_cast<size_t>(selected)].name;
+                const auto track = std::find_if(animation.tracks.begin(),
+                    animation.tracks.end(), [&](const StudioAnimationTrack& item)
+                    { return item.partName == partName; });
+                if (track != animation.tracks.end() && track->keyframes.size() > 1)
+                {
+                    auto nearest = std::min_element(track->keyframes.begin(),
+                        track->keyframes.end(), [&](const StudioKeyframe& a,
+                                                    const StudioKeyframe& b)
+                        {
+                            return std::abs(a.timeSeconds - playhead) <
+                                   std::abs(b.timeSeconds - playhead);
+                        });
+                    track->keyframes.erase(nearest);
+                    SetNotice("Removed keyframe");
+                }
+            }
+        }
+        if (Button(hud, x, y + 170.0f * ui, available, 20.0f * ui,
+                   "New animation clip"))
+            CreateAnimationClip(project);
+        if (Button(hud, x, y + 194.0f * ui, available, 20.0f * ui,
+                   "Delete current clip", false, ui::Tone::Danger))
+        {
+            project.animations.erase(
+                project.animations.begin() + selectedAnimation);
+            selectedAnimation = project.animations.empty() ? 0 :
+                std::min(selectedAnimation,
+                         static_cast<int>(project.animations.size()) - 1);
+            playhead = 0.0f;
+            previewPlaying = false;
+            SetNotice("Deleted animation clip");
+            if (project.animations.empty())
+                return;
+        }
+    }
+
+    void DrawGuiTools(Window& window, Hud& hud, StudioProject& project, float top)
+    {
+        const float x = 12.0f * ui;
+        const float y = top + 408.0f * ui;
+        const float available = 146.0f * ui;
+        const float half = (available - 4.0f * ui) * 0.5f;
+        hud.DrawText("Screen GUI editor", x, y, 11.0f * ui, ui::muted);
+        const char* types[4] = {"Frame", "Text", "Button", "Image"};
+        for (int i = 0; i < 4; ++i)
+        {
+            const float bx = x + (i % 2) * (half + 4.0f * ui);
+            const float by = y + 18.0f * ui + (i / 2) * 22.0f * ui;
+            if (Button(hud, bx, by, half, 19.0f * ui,
+                       std::string("+ ") + types[i]))
+            {
+                selectedGui = AddGuiElement(project, types[i]);
+                if (selectedGui < 0)
+                    SetNotice("Project has the maximum of 64 GUI elements");
+            }
+        }
+        for (size_t i = 0; i < project.guiElements.size(); ++i)
+        {
+            const float rowY = y + 66.0f * ui + static_cast<float>(i) * 17.0f * ui;
+            if (rowY + 16.0f * ui > h - 156.0f * ui)
+                break;
+            if (RowButton(hud, x, rowY, available, 15.0f * ui,
+                          project.guiElements[i].id + "  " +
+                              project.guiElements[i].type,
+                          selectedGui == static_cast<int>(i)) && !popup)
+                selectedGui = static_cast<int>(i);
+        }
+        if (selectedGui < 0 ||
+            selectedGui >= static_cast<int>(project.guiElements.size()))
+        {
+            hud.DrawText("Select an element to edit.", x, h - 112.0f * ui,
+                         9.0f * ui, ui::faint);
+            return;
+        }
+        StudioGuiElement& element =
+            project.guiElements[static_cast<size_t>(selectedGui)];
+        if (workspace == 2 && !popup)
+        {
+            std::string typed = window.ConsumeTypedText();
+            if (!typed.empty() && element.text.size() + typed.size() <= 256)
+                element.text += typed;
+            const bool backspace = window.IsKeyDown(GLFW_KEY_BACKSPACE);
+            if (backspace && !backspaceWasDown && !element.text.empty())
+            {
+                size_t last = element.text.size() - 1;
+                while (last > 0 &&
+                       (static_cast<unsigned char>(element.text[last]) & 0xC0) == 0x80)
+                    --last;
+                element.text.erase(last);
+            }
+            backspaceWasDown = backspace;
+        }
+        const float propertyY = h - 140.0f * ui;
+        hud.Rect(8.0f * ui, propertyY - 5.0f * ui, left - 16.0f * ui,
+                 103.0f * ui, ui::sidebar, 0.97f, 7.0f * ui);
+        hud.DrawText(element.id + "  " + element.type, x, propertyY, 9.0f * ui,
+                     ui::accent);
+        hud.DrawText("Text: " + element.text.substr(0, 18), x,
+                     propertyY + 14.0f * ui, 8.5f * ui, ui::textSoft);
+        hud.DrawText("Type to edit; Backspace deletes.", x,
+                     propertyY + 27.0f * ui, 7.5f * ui, ui::faint);
+        char dimensions[64];
+        std::snprintf(dimensions, sizeof(dimensions), "x %.2f y %.2f",
+                      element.x, element.y);
+        hud.DrawText(dimensions, x, propertyY + 39.0f * ui, 8.0f * ui, ui::textSoft);
+        if (Button(hud, x + 84.0f * ui, propertyY + 36.0f * ui,
+                   28.0f * ui, 16.0f * ui, "X-"))
+            element.x = std::clamp(element.x - 0.02f, 0.0f, 1.0f);
+        if (Button(hud, x + 114.0f * ui, propertyY + 36.0f * ui,
+                   28.0f * ui, 16.0f * ui, "X+"))
+            element.x = std::clamp(element.x + 0.02f, 0.0f, 1.0f);
+        if (Button(hud, x + 84.0f * ui, propertyY + 55.0f * ui,
+                   28.0f * ui, 16.0f * ui, "Y-"))
+            element.y = std::clamp(element.y - 0.02f, 0.0f, 1.0f);
+        if (Button(hud, x + 114.0f * ui, propertyY + 55.0f * ui,
+                   28.0f * ui, 16.0f * ui, "Y+"))
+            element.y = std::clamp(element.y + 0.02f, 0.0f, 1.0f);
+        if (Button(hud, x + 84.0f * ui, propertyY + 74.0f * ui,
+                   28.0f * ui, 16.0f * ui, "W-"))
+            element.width = std::clamp(element.width - 0.02f, 0.02f, 1.0f);
+        if (Button(hud, x + 114.0f * ui, propertyY + 74.0f * ui,
+                   28.0f * ui, 16.0f * ui, "W+"))
+            element.width = std::clamp(element.width + 0.02f, 0.02f, 1.0f);
+        if (Button(hud, x + 84.0f * ui, propertyY + 93.0f * ui,
+                   28.0f * ui, 16.0f * ui, "H-"))
+            element.height = std::clamp(element.height - 0.02f, 0.02f, 1.0f);
+        if (Button(hud, x + 114.0f * ui, propertyY + 93.0f * ui,
+                   28.0f * ui, 16.0f * ui, "H+"))
+            element.height = std::clamp(element.height + 0.02f, 0.02f, 1.0f);
+        if (Button(hud, x, propertyY + 58.0f * ui, 72.0f * ui,
+                   18.0f * ui, LayoutLabel(element.layout)))
+        {
+            static const char* layouts[] = {
+                "Absolute", "Center", "StretchHorizontal",
+                "StretchVertical", "Stretch"};
+            const auto found = std::find_if(std::begin(layouts), std::end(layouts),
+                [&](const char* value) { return element.layout == value; });
+            const size_t index = found == std::end(layouts) ? 0 :
+                (static_cast<size_t>(found - std::begin(layouts)) + 1) % 5;
+            element.layout = layouts[index];
+        }
+        if (element.type == "Button")
+        {
+            const std::vector<std::string> functions =
+                StudioScriptFunctions(project.script);
+            if (Button(hud, x + 76.0f * ui, propertyY + 77.0f * ui,
+                       70.0f * ui, 16.0f * ui,
+                       element.scriptFunction.empty() ? "Set callback" :
+                           element.scriptFunction.substr(0, 12)))
+            {
+                if (functions.empty())
+                    SetNotice("Add function(\"name\") to the project script first");
+                else
+                {
+                    auto found = std::find(functions.begin(), functions.end(),
+                                           element.scriptFunction);
+                    const size_t index = found == functions.end() ? 0 :
+                        (static_cast<size_t>(found - functions.begin()) + 1) %
+                            functions.size();
+                    element.scriptFunction = functions[index];
+                    SetNotice("Button calls " + element.scriptFunction);
+                }
+            }
+        }
+        else if (element.type == "Image" &&
+                 Button(hud, x + 76.0f * ui, propertyY + 77.0f * ui,
+                        70.0f * ui, 16.0f * ui, element.image))
+        {
+            static const char* images[] = {"Checker", "Stripes", "Bricks", "Tiles", "Wood"};
+            const auto found = std::find_if(std::begin(images), std::end(images),
+                [&](const char* value) { return element.image == value; });
+            const size_t index = found == std::end(images) ? 0 :
+                (static_cast<size_t>(found - std::begin(images)) + 1) % 5;
+            element.image = images[index];
+        }
+        if (Button(hud, x, propertyY + 77.0f * ui, 72.0f * ui,
+                   16.0f * ui, "Delete element", false, ui::Tone::Danger))
+        {
+            project.guiElements.erase(
+                project.guiElements.begin() + selectedGui);
+            selectedGui = -1;
+            SetNotice("Deleted GUI element");
+        }
+    }
+
+    void DrawPerformanceTools(Hud& hud, const StudioProject& project, float top)
+    {
+        const float x = 12.0f * ui;
+        const float y = top + 408.0f * ui;
+        const float available = 146.0f * ui;
+        hud.DrawText("Scene performance", x, y, 11.0f * ui, ui::muted);
+        const size_t triangles = project.parts.size() * 12 + 2;
+        const size_t drawCalls = project.parts.size() + 1;
+        hud.DrawText("Parts: " + std::to_string(project.parts.size()),
+                     x, y + 20.0f * ui, 10.0f * ui, ui::text);
+        hud.DrawText("Triangles: " + std::to_string(triangles),
+                     x, y + 39.0f * ui, 10.0f * ui, ui::text);
+        hud.DrawText("Scene draw calls: " + std::to_string(drawCalls),
+                     x, y + 58.0f * ui, 10.0f * ui, ui::text);
+        hud.DrawText("Texture memory: 0 B (procedural)",
+                     x, y + 77.0f * ui, 8.5f * ui, ui::textSoft);
+        if (project.geometryExtensions.contains("meshes"))
+            hud.DrawText("Imported mesh totals not included",
+                         x, y + 91.0f * ui, 7.5f * ui, ui::faint);
+        else
+            hud.DrawText("Built-in patterns allocate no textures",
+                         x, y + 91.0f * ui, 7.5f * ui, ui::faint);
+        char profile[80];
+        const auto currentProfile = std::find_if(
+            scriptProfiles.begin(), scriptProfiles.end(),
+            [&](const ScriptProfileEntry& entry)
+            { return entry.scope == scriptLastScope; });
+        const unsigned int scopeRuns = currentProfile == scriptProfiles.end()
+            ? 0 : currentProfile->runs;
+        const float average = scopeRuns == 0 ? 0.0f :
+            currentProfile->totalMilliseconds / static_cast<float>(scopeRuns);
+        const float peak = currentProfile == scriptProfiles.end()
+            ? 0.0f : currentProfile->peakMilliseconds;
+        const std::string latestScope = scriptLastScope.substr(0, 12) + " ";
+        std::snprintf(profile, sizeof(profile), "%s%.3fms last (%u/%u runs)",
+                      latestScope.c_str(), scriptLastMilliseconds, scopeRuns,
+                      scriptRuns);
+        hud.DrawText(profile, x, y + 111.0f * ui, 8.5f * ui, ui::text);
+        std::snprintf(profile, sizeof(profile), "Avg %.3f / peak %.3f ms; %u errors",
+                      average, peak, scriptFailures);
+        hud.DrawText(profile, x, y + 125.0f * ui, 7.5f * ui, ui::textSoft);
+
+        const float controlsY = h - 122.0f * ui;
+        hud.Rect(8.0f * ui, controlsY - 5.0f * ui, left - 16.0f * ui,
+                 38.0f * ui, ui::sidebar, 0.97f, 7.0f * ui);
+        hud.DrawText("Play-test fake players", x, controlsY, 8.5f * ui, ui::muted);
+        if (Button(hud, x + 104.0f * ui, controlsY - 2.0f * ui,
+                   18.0f * ui, 16.0f * ui, "-"))
+            fakePlayerCount = std::max(0, fakePlayerCount - 1);
+        hud.DrawText(std::to_string(fakePlayerCount), x + 126.0f * ui,
+                     controlsY, 10.0f * ui, ui::text);
+        if (Button(hud, x + 138.0f * ui, controlsY - 2.0f * ui,
+                   18.0f * ui, 16.0f * ui, "+"))
+            fakePlayerCount = std::min(4, fakePlayerCount + 1);
+    }
 
     void SetNotice(const std::string& text)
     {
@@ -1388,12 +2086,38 @@ private:
         std::vector<int> indices = SelectedSorted(project);
         if (indices.empty())
             return;
+        std::vector<std::string> removedNames;
+        for (int index : indices)
+            removedNames.push_back(project.parts[static_cast<size_t>(index)].name);
         history.Record(project);
         for (auto it = indices.rbegin(); it != indices.rend(); ++it)
         {
             if (*it >= 0 && *it < static_cast<int>(project.parts.size()))
                 project.parts.erase(project.parts.begin() + *it);
         }
+        for (StudioAnimation& animation : project.animations)
+        {
+            animation.tracks.erase(
+                std::remove_if(animation.tracks.begin(), animation.tracks.end(),
+                    [&](const StudioAnimationTrack& track)
+                    {
+                        return std::find(removedNames.begin(), removedNames.end(),
+                                         track.partName) != removedNames.end();
+                    }),
+                animation.tracks.end());
+        }
+        project.animations.erase(
+            std::remove_if(project.animations.begin(), project.animations.end(),
+                [](const StudioAnimation& animation)
+                { return animation.tracks.empty(); }),
+            project.animations.end());
+        if (project.animations.empty())
+            selectedAnimation = 0;
+        else
+            selectedAnimation = std::clamp(
+                selectedAnimation, 0,
+                static_cast<int>(project.animations.size()) - 1);
+        previewPlaying = false;
         ClearSelection();
         SetNotice("Deleted selection");
     }

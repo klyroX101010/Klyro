@@ -436,6 +436,38 @@ movement and collision, so movement and physics are not authoritative. Local
 **PLAY TEST** applies the same script effects to the local player and does not
 affect the published room.
 
+The full-screen editor's **Animation**, **GUI**, and **Stats** workspaces add
+local authoring tools. Animation clips keyframe named scene parts' position,
+rotation, and size; the editor previews interpolation and looping, and local
+play tests run saved clips. GUI elements use normalized screen coordinates and
+support frames, text, buttons, built-in patterned image tiles, and Absolute,
+Center, StretchHorizontal, StretchVertical, or Stretch layout. Select a button's
+script callback from functions declared in the project script. In a local play
+test, the Stats workspace selects zero to four fake players; they spawn near the
+start, run `onJoin` callbacks, and trigger `onTouch` callbacks as they move.
+These simulated players share the preview's script runtime and gameplay state.
+The GUI workspace previews the layout over the scene and lets you select an
+element directly in the canvas.
+
+The Stats workspace reports primitive-scene triangles and draw calls, procedural
+texture memory, and measured startup/event-script time (last, average, peak, and
+failures). Triangle count is 12 per box plus the two-triangle ground; scene draw
+calls are one per box plus ground. Built-in material patterns are shader-based
+and allocate no texture images. Imported mesh totals are not included yet.
+
+Version 1 project JSON accepts optional `animations` and `guiElements` arrays.
+Animation entries contain `name`, `durationSeconds`, `loop`, and `tracks`;
+tracks identify a `partName` and contain ordered `keyframes` with
+`timeSeconds`, `position`, `rotation`, and `size`. GUI entries contain `id`,
+`type`, normalized `x`, `y`, `width`, and `height`, `text`, `image`, `color`,
+`layout`, and `scriptFunction`. Limits are 32 clips, 256 tracks per clip, 128
+keyframes per track, and 64 GUI elements. Older version 1 projects without
+these fields still load. `StudioPart.meshName` is also retained when present.
+The client preserves the geometry extension keys `terrain` and `meshes` while
+loading and saving the project. Mesh entries retain their `assetType`,
+`assetId`, `name`, `sourceFormat`, `mimeType`, `sizeBytes`, `sha256`,
+`metadata`, and `payload` fields.
+
 KlyroScript has a deliberately small, non-Turing-complete command set. Scripts
 run locally during previews and on the server for shared rooms. They have
 statement, part-count, output, and input-size limits, and they have no

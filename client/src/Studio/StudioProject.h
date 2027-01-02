@@ -60,6 +60,8 @@ struct StudioPrefab
     std::vector<StudioPart> parts;
 };
 
+#include "StudioFeatures.h"
+
 struct StudioProject
 {
     std::string name = "Untitled Studio Game";
@@ -70,6 +72,9 @@ struct StudioProject
     std::vector<StudioPrefab> prefabs;
     StudioTerrain terrain;
     std::vector<StudioMeshAsset> meshes;
+    std::vector<StudioAnimation> animations;
+    std::vector<StudioGuiElement> guiElements;
+    nlohmann::json geometryExtensions = nlohmann::json::object();
 
     nlohmann::json ToJson() const;
     static bool FromJson(const nlohmann::json& data, StudioProject& project,

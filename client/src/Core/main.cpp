@@ -126,6 +126,15 @@ struct RemoteAvatar
     std::chrono::steady_clock::time_point lastUpdate{};
 };
 
+struct LocalStudioFakePlayer
+{
+    Character character;
+    glm::vec3 position{0.0f};
+    glm::vec3 spawnPosition{0.0f};
+    float ageSeconds = 0.0f;
+    std::set<size_t> touchingEvents;
+};
+
 static glm::vec3 AvatarColor(const std::string& color)
 {
     if (color == "purple")
@@ -609,6 +618,8 @@ static int RunApp()
     KlyroScriptRuntime activeStudioScriptRuntime;
     bool activeStudioScript = false;
     bool localRoundReset = false;
+    std::vector<float> activeStudioAnimationTimes;
+    std::vector<LocalStudioFakePlayer> localStudioFakePlayers;
     bool hasScriptPlayerState = false;
     long long appliedRound = 0;
     int scriptCoins = 0;
@@ -928,6 +939,8 @@ static int RunApp()
         activeStudioScriptRuntime = KlyroScriptRuntime{};
         activeStudioProject = StudioProject{};
         activeStudioBaseProject = StudioProject{};
+        activeStudioAnimationTimes.clear();
+        localStudioFakePlayers.clear();
         localRoundReset = false;
         hasScriptPlayerState = false;
         appliedRound = 0;
@@ -1140,7 +1153,12 @@ static int RunApp()
         localRoundReset = true;
         StudioProject project = activeStudioBaseProject;
         KlyroScriptRuntime runtime;
+        const auto startedAt = std::chrono::steady_clock::now();
         const KlyroScriptResult result = RunKlyroScript(project, &runtime);
+        const float elapsedMilliseconds = std::chrono::duration<float, std::milli>(
+            std::chrono::steady_clock::now() - startedAt).count();
+        studioEditor.RecordScriptProfile(
+            elapsedMilliseconds, result.ok, "Startup script");
         if (!result.ok)
         {
             pageStatus = "KlyroScript round reset error: " + result.error;
@@ -1149,18 +1167,25 @@ static int RunApp()
         }
         activeStudioProject = std::move(project);
         activeStudioScriptRuntime = std::move(runtime);
+        activeStudioAnimationTimes.assign(activeStudioProject.animations.size(), 0.0f);
         scriptCoins = 0;
         scriptTeam.clear();
         lastServerHealth = -1;
         hasScriptPlayerState = true;
+        localStudioFakePlayers.clear();
         enterGame(buildStudioWorld(activeStudioProject));
         character.SetShirtColor(AvatarColor(api.CurrentUser().avatarColor));
     };
 
     auto runStudioCallback = [&](const std::string& functionName)
     {
+        const auto startedAt = std::chrono::steady_clock::now();
         const KlyroScriptResult result = RunKlyroScriptFunction(
             activeStudioProject, activeStudioScriptRuntime, functionName);
+        const float elapsedMilliseconds = std::chrono::duration<float, std::milli>(
+            std::chrono::steady_clock::now() - startedAt).count();
+        studioEditor.RecordScriptProfile(
+            elapsedMilliseconds, result.ok, functionName);
         if (!result.ok)
         {
             pageStatus = "KlyroScript event error: " + result.error;
@@ -1208,6 +1233,72 @@ static int RunApp()
                 break;
         }
         localRoundReset = false;
+    };
+
+    auto startLocalStudioTest = [&](const StudioProject& baseProject,
+                                    int fakePlayerCount)
+    {
+        StudioProject testProject = baseProject;
+        KlyroScriptRuntime scriptRuntime;
+        const auto startedAt = std::chrono::steady_clock::now();
+        const KlyroScriptResult result = RunKlyroScript(testProject, &scriptRuntime);
+        const float elapsedMilliseconds = std::chrono::duration<float, std::milli>(
+            std::chrono::steady_clock::now() - startedAt).count();
+        studioEditor.RecordScriptProfile(
+            elapsedMilliseconds, result.ok, "Startup script");
+        studioScriptOutput = result.output;
+        if (!result.ok)
+        {
+            pageStatus = "KlyroScript error: " + result.error;
+            pageStatusIsError = true;
+            return false;
+        }
+
+        activeGameId = 0;
+        activeGameGenre = "Studio";
+        activeStudioBaseProject = baseProject;
+        activeStudioProject = std::move(testProject);
+        activeStudioScriptRuntime = std::move(scriptRuntime);
+        activeStudioAnimationTimes.assign(activeStudioProject.animations.size(), 0.0f);
+        activeStudioScript = true;
+        hasScriptPlayerState = true;
+        scriptCoins = 0;
+        scriptTeam.clear();
+        lastServerHealth = -1;
+        localStudioFakePlayers.clear();
+        const glm::vec3 spawn = buildStudioWorld(activeStudioProject);
+        enterGame(spawn);
+        character.SetShirtColor(AvatarColor(api.CurrentUser().avatarColor));
+        runLocalJoinEvents();
+
+        static const glm::vec3 fakeColors[] = {
+            {0.92f, 0.40f, 0.30f}, {0.42f, 0.72f, 0.95f},
+            {0.75f, 0.48f, 0.90f}, {0.95f, 0.72f, 0.30f},
+        };
+        const int count = std::clamp(fakePlayerCount, 0, 4);
+        for (int i = 0; i < count; ++i)
+        {
+            LocalStudioFakePlayer fake;
+            fake.spawnPosition = spawn + glm::vec3(
+                static_cast<float>(i + 1) * 2.0f, 0.0f, 2.0f);
+            fake.position = fake.spawnPosition;
+            fake.character.SetShirtColor(fakeColors[i]);
+            localStudioFakePlayers.push_back(std::move(fake));
+            const std::vector<std::string> joinFunctions =
+                activeStudioScriptRuntime.joinFunctions;
+            for (const std::string& functionName : joinFunctions)
+            {
+                localRoundReset = false;
+                if (!runStudioCallback(functionName) || localRoundReset)
+                    break;
+            }
+            localRoundReset = false;
+        }
+        pageStatus = count == 0 ? "Local play test started" :
+            "Local play test started with " + std::to_string(count) +
+                " fake player" + (count == 1 ? "" : "s");
+        pageStatusIsError = false;
+        return true;
     };
 
     auto setGameLaunchStage = [&](std::string stage)
@@ -2336,12 +2427,15 @@ static int RunApp()
                 {
                     if (!part.meshName.empty())
                         continue;
+                    const StudioPart previewPart =
+                        studioEditor.PreviewPart(studioProject, part);
                     Material material;
-                    ApplyStudioSurface(material, part);
+                    ApplyStudioSurface(material, previewPart);
                     material.Apply(shader);
                     shader.SetMat4("model", BlockMatrix(
-                        {part.position - glm::vec3(0.0f, part.size.y * 0.5f, 0.0f),
-                         part.size, part.color, part.rotation}));
+                        {previewPart.position -
+                             glm::vec3(0.0f, previewPart.size.y * 0.5f, 0.0f),
+                         previewPart.size, previewPart.color, previewPart.rotation}));
                     cube->Draw();
                 }
                 shader.SetFloat("detail", 0.0f);
@@ -2652,33 +2746,7 @@ static int RunApp()
                 }
             }
             else if (action == Action::PlayTest)
-            {
-                StudioProject testProject = studioProject;
-                KlyroScriptRuntime scriptRuntime;
-                const KlyroScriptResult result =
-                    RunKlyroScript(testProject, &scriptRuntime);
-                if (result.ok)
-                {
-                    activeGameId = 0;
-                    activeGameGenre = "Studio";
-                    activeStudioBaseProject = studioProject;
-                    activeStudioProject = std::move(testProject);
-                    activeStudioScriptRuntime = std::move(scriptRuntime);
-                    activeStudioScript = true;
-                    hasScriptPlayerState = true;
-                    scriptCoins = 0;
-                            scriptTeam.clear();
-                    lastServerHealth = -1;
-                    enterGame(buildStudioWorld(activeStudioProject));
-                    character.SetShirtColor(AvatarColor(api.CurrentUser().avatarColor));
-                    runLocalJoinEvents();
-                }
-                else
-                {
-                    pageStatus = "KlyroScript error: " + result.error;
-                    pageStatusIsError = true;
-                }
-            }
+                startLocalStudioTest(studioProject, studioEditor.FakePlayerCount());
 #ifdef _WIN32
             hud.Begin(screenWidth, screenHeight);
             hud.SetVerticalOffset(0.0f);
@@ -2891,6 +2959,28 @@ static int RunApp()
         // --- Clicks on the in-game buttons and pause menu ---
         if (!homeScreen && mousePressed && !cursorCaptured)
         {
+            if (!menuOpen && activeStudioScript)
+            {
+                for (auto element = activeStudioProject.guiElements.rbegin();
+                     element != activeStudioProject.guiElements.rend(); ++element)
+                {
+                    if (element->type != "Button")
+                        continue;
+                    const StudioRect rect = ResolveStudioGuiLayout(
+                        *element, static_cast<float>(screenWidth),
+                        static_cast<float>(screenHeight));
+                    if (!inside(rect.x, rect.y, rect.width, rect.height))
+                        continue;
+                    if (element->scriptFunction.empty())
+                    {
+                        pageStatus = "GUI button has no script callback";
+                        pageStatusIsError = true;
+                    }
+                    else
+                        runStudioCallback(element->scriptFunction);
+                    break;
+                }
+            }
             if (menuOpen)
             {
                 const float menuTabWidth =
@@ -3450,6 +3540,22 @@ static int RunApp()
             }
             player.Update(input, deltaTime, colliders);
             character.Update(player.velocity, deltaTime, player.onGround);
+            for (size_t fakeIndex = 0;
+                 fakeIndex < localStudioFakePlayers.size(); ++fakeIndex)
+            {
+                LocalStudioFakePlayer& fake = localStudioFakePlayers[fakeIndex];
+                const glm::vec3 previousPosition = fake.position;
+                fake.ageSeconds += deltaTime;
+                const float phase = fake.ageSeconds * 0.65f +
+                    static_cast<float>(fakeIndex) * 1.57f;
+                fake.position = fake.spawnPosition + glm::vec3(
+                    std::sin(phase) * 5.0f, 0.0f,
+                    (std::cos(phase) - 1.0f) * 2.0f);
+                const glm::vec3 velocity = deltaTime > 0.0001f
+                    ? (fake.position - previousPosition) / deltaTime
+                    : glm::vec3(0.0f);
+                fake.character.Update(velocity, deltaTime, true);
+            }
 
             const bool keyE = window.IsKeyDown(GLFW_KEY_E);
             const bool keyQ = window.IsKeyDown(GLFW_KEY_Q);
@@ -3864,6 +3970,51 @@ static int RunApp()
         chatShowTimer = std::max(0.0f, chatShowTimer - deltaTime);
 
         combatState.Update(deltaTime);
+        if (!homeScreen && activeStudioScript &&
+            !activeStudioProject.animations.empty())
+        {
+            if (activeStudioAnimationTimes.size() !=
+                activeStudioProject.animations.size())
+                activeStudioAnimationTimes.assign(
+                    activeStudioProject.animations.size(), 0.0f);
+            bool animationChanged = false;
+            for (size_t animationIndex = 0;
+                 animationIndex < activeStudioProject.animations.size();
+                 ++animationIndex)
+            {
+                const StudioAnimation& animation =
+                    activeStudioProject.animations[animationIndex];
+                float& time = activeStudioAnimationTimes[animationIndex];
+                time += std::max(0.0f, deltaTime);
+                if (animation.loop && animation.durationSeconds > 0.0f)
+                    time = std::fmod(time, animation.durationSeconds);
+                else
+                    time = std::min(time, animation.durationSeconds);
+                for (const StudioAnimationTrack& track : animation.tracks)
+                {
+                    const auto part = std::find_if(
+                        activeStudioProject.parts.begin(),
+                        activeStudioProject.parts.end(),
+                        [&](const StudioPart& candidate)
+                        { return candidate.name == track.partName; });
+                    if (part == activeStudioProject.parts.end() ||
+                        track.keyframes.empty())
+                        continue;
+                    const StudioKeyframe frame =
+                        SampleStudioAnimation(animation, track, time);
+                    if (part->position != frame.position ||
+                        part->rotation != frame.rotation || part->size != frame.size)
+                    {
+                        part->position = frame.position;
+                        part->rotation = frame.rotation;
+                        part->size = frame.size;
+                        animationChanged = true;
+                    }
+                }
+            }
+            if (animationChanged)
+                buildStudioWorld(activeStudioProject);
+        }
         if (!homeScreen && activeStudioScript)
         {
             std::vector<std::string> dueFunctions;
@@ -3931,6 +4082,52 @@ static int RunApp()
                         break;
                     if (localRoundReset)
                         break;
+                }
+                for (size_t fakeIndex = 0;
+                     fakeIndex < localStudioFakePlayers.size() && !localRoundReset;
+                     ++fakeIndex)
+                {
+                    LocalStudioFakePlayer& fake = localStudioFakePlayers[fakeIndex];
+                    const Box fakeBox{
+                        fake.position - glm::vec3(player.radius, 0.0f, player.radius),
+                        fake.position + glm::vec3(player.radius, player.height,
+                                                  player.radius)};
+                    for (size_t eventIndex = 0;
+                         eventIndex < activeStudioScriptRuntime.touchEvents.size();
+                         ++eventIndex)
+                    {
+                        const KlyroScriptTouchEvent event =
+                            activeStudioScriptRuntime.touchEvents[eventIndex];
+                        bool touching = false;
+                        for (size_t i = 0;
+                             i < gameBlocks.size() && i < colliders.size(); ++i)
+                        {
+                            if (gameBlocks[i].name != event.partName)
+                                continue;
+                            const Box& target = colliders[i];
+                            touching =
+                                fakeBox.min.x < target.max.x &&
+                                fakeBox.max.x > target.min.x &&
+                                fakeBox.min.y <= target.max.y &&
+                                fakeBox.max.y > target.min.y &&
+                                fakeBox.min.z < target.max.z &&
+                                fakeBox.max.z > target.min.z;
+                            break;
+                        }
+                        const bool wasTouching =
+                            fake.touchingEvents.count(eventIndex) != 0;
+                        if (touching)
+                            fake.touchingEvents.insert(eventIndex);
+                        else
+                            fake.touchingEvents.erase(eventIndex);
+                        if (touching && !wasTouching)
+                        {
+                            localRoundReset = false;
+                            if (!runStudioCallback(event.functionName) ||
+                                localRoundReset)
+                                break;
+                        }
+                    }
                 }
             }
             localRoundReset = false;
@@ -4771,8 +4968,26 @@ static int RunApp()
                             static_cast<size_t>(studioSelectedPart) <
                                 studioProject.parts.size())
                         {
+                            const std::string removedName =
+                                studioProject.parts[static_cast<size_t>(
+                                    studioSelectedPart)].name;
                             studioProject.parts.erase(
                                 studioProject.parts.begin() + studioSelectedPart);
+                            for (StudioAnimation& animation : studioProject.animations)
+                            {
+                                animation.tracks.erase(
+                                    std::remove_if(animation.tracks.begin(),
+                                        animation.tracks.end(),
+                                        [&](const StudioAnimationTrack& track)
+                                        { return track.partName == removedName; }),
+                                    animation.tracks.end());
+                            }
+                            studioProject.animations.erase(
+                                std::remove_if(studioProject.animations.begin(),
+                                    studioProject.animations.end(),
+                                    [](const StudioAnimation& animation)
+                                    { return animation.tracks.empty(); }),
+                                studioProject.animations.end());
                             studioSelectedPart = studioProject.parts.empty()
                                 ? -1
                                 : std::min(studioSelectedPart,
@@ -4878,7 +5093,12 @@ static int RunApp()
                     else if (buttonIndex == 6)
                     {
                         StudioProject testProject = studioProject;
+                        const auto startedAt = std::chrono::steady_clock::now();
                         const KlyroScriptResult result = RunKlyroScript(testProject);
+                        studioEditor.RecordScriptProfile(
+                            std::chrono::duration<float, std::milli>(
+                                std::chrono::steady_clock::now() - startedAt).count(),
+                            result.ok, "Run script");
                         studioScriptOutput = result.output;
                         pageStatus = result.ok ? "KlyroScript ran successfully" :
                             "KlyroScript error: " + result.error;
@@ -4890,35 +5110,8 @@ static int RunApp()
                             launchGame(studioProject.publishedGameId, false);
                     }
                     else
-                    {
-                        StudioProject testProject = studioProject;
-                        KlyroScriptRuntime scriptRuntime;
-                        const KlyroScriptResult result =
-                            RunKlyroScript(testProject, &scriptRuntime);
-                        studioScriptOutput = result.output;
-                        if (!result.ok)
-                        {
-                            pageStatus = "KlyroScript error: " + result.error;
-                            pageStatusIsError = true;
-                        }
-                        else
-                        {
-                            activeGameId = 0;
-                            activeGameGenre = "Studio";
-                            activeStudioBaseProject = studioProject;
-                            activeStudioProject = std::move(testProject);
-                            activeStudioScriptRuntime = std::move(scriptRuntime);
-                            activeStudioScript = true;
-                            hasScriptPlayerState = true;
-                            scriptCoins = 0;
-                                            scriptTeam.clear();
-                            lastServerHealth = -1;
-                            enterGame(buildStudioWorld(activeStudioProject));
-                            character.SetShirtColor(
-                                AvatarColor(api.CurrentUser().avatarColor));
-                            runLocalJoinEvents();
-                        }
-                    }
+                        startLocalStudioTest(studioProject,
+                                             studioEditor.FakePlayerCount());
                 }
                 else if (mousePosition.x >= cardStartX + 156.0f &&
                          mousePosition.x <= cardStartX + contentWidth &&
@@ -5418,6 +5611,8 @@ static int RunApp()
         for (const auto& entry : remoteAvatars)
             entry.second.character.DrawDepth(
                 shadowShader, *cube, entry.second.position, headAlpha);
+        for (const LocalStudioFakePlayer& fake : localStudioFakePlayers)
+            fake.character.DrawDepth(shadowShader, *cube, fake.position, headAlpha);
         if (!homeScreen)
         {
             character.DrawDepth(shadowShader, *cube, player.position, headAlpha);
@@ -5472,6 +5667,8 @@ static int RunApp()
         for (const auto& entry : remoteAvatars)
             entry.second.character.Draw(
                 shader, *cube, entry.second.position, headAlpha);
+        for (const LocalStudioFakePlayer& fake : localStudioFakePlayers)
+            fake.character.Draw(shader, *cube, fake.position, headAlpha);
         if (!homeScreen)
         {
             character.Draw(shader, *cube, player.position, headAlpha);
@@ -5582,6 +5779,9 @@ static int RunApp()
                 std::string scriptState = "Coins " + std::to_string(scriptCoins);
                 if (!scriptTeam.empty())
                     scriptState += "   Team " + scriptTeam;
+                if (!localStudioFakePlayers.empty())
+                    scriptState += "   Test bots " +
+                        std::to_string(localStudioFakePlayers.size());
                 hud.DrawText(scriptState.substr(0, 34), healthX,
                              healthY - 47.0f * uiScale, 12.0f * uiScale,
                              ui::textSoft);
@@ -5703,6 +5903,90 @@ static int RunApp()
                 hud.DrawTextCentered(distanceText, markerX,
                                      markerY + 10.0f * uiScale, 11.0f * uiScale,
                                      ui::text);
+            }
+
+            if (activeStudioScript && !menuOpen && !combatState.IsDead())
+            {
+                for (const StudioGuiElement& element :
+                     activeStudioProject.guiElements)
+                {
+                    const StudioRect rect = ResolveStudioGuiLayout(
+                        element, static_cast<float>(screenWidth),
+                        static_cast<float>(screenHeight));
+                    if (rect.width <= 0.0f || rect.height <= 0.0f)
+                        continue;
+                    const glm::vec3 bright = glm::clamp(
+                        element.color * 1.35f, glm::vec3(0.0f), glm::vec3(1.0f));
+                    if (element.type == "Frame")
+                    {
+                        hud.Rect(rect.x, rect.y, rect.width, rect.height,
+                                 element.color, 0.82f, 8.0f * uiScale);
+                        hud.Rect(rect.x, rect.y, rect.width,
+                                 std::max(2.0f * uiScale, rect.height * 0.035f),
+                                 bright, 0.9f, 4.0f * uiScale);
+                    }
+                    else if (element.type == "Text")
+                    {
+                        const float fontSize = std::clamp(
+                            rect.height * 0.42f, 9.0f * uiScale, 24.0f * uiScale);
+                        hud.DrawTextCentered(element.text,
+                            rect.x + rect.width * 0.5f,
+                            rect.y + (rect.height - fontSize) * 0.5f,
+                            fontSize, bright);
+                    }
+                    else if (element.type == "Button")
+                    {
+                        hud.Rect(rect.x, rect.y, rect.width, rect.height,
+                                 element.color, 0.94f, 8.0f * uiScale);
+                        hud.Rect(rect.x + 2.0f * uiScale,
+                                 rect.y + 2.0f * uiScale,
+                                 std::max(0.0f, rect.width - 4.0f * uiScale),
+                                 std::max(0.0f, rect.height - 4.0f * uiScale),
+                                 bright, 0.22f, 6.0f * uiScale);
+                        const float fontSize = std::clamp(
+                            rect.height * 0.38f, 9.0f * uiScale, 20.0f * uiScale);
+                        hud.DrawTextCentered(element.text,
+                            rect.x + rect.width * 0.5f,
+                            rect.y + (rect.height - fontSize) * 0.5f,
+                            fontSize, glm::vec3(1.0f));
+                    }
+                    else if (element.type == "Image")
+                    {
+                        hud.Rect(rect.x, rect.y, rect.width, rect.height,
+                                 element.color, 0.94f, 5.0f * uiScale);
+                        const int cells = 4;
+                        const float cellWidth = rect.width / cells;
+                        const float cellHeight = rect.height / cells;
+                        for (int row = 0; row < cells; ++row)
+                        {
+                            for (int column = 0; column < cells; ++column)
+                            {
+                                bool patterned = false;
+                                if (element.image == "Checker")
+                                    patterned = (row + column) % 2 == 0;
+                                else if (element.image == "Stripes")
+                                    patterned = column % 2 == 0;
+                                else if (element.image == "Bricks")
+                                    patterned = row % 2 == 0 ||
+                                        (column + row % 2) % 3 == 0;
+                                else if (element.image == "Tiles")
+                                    patterned = row % 2 == 0 && column % 2 == 0;
+                                else
+                                    patterned = (row + column * 2) % 3 == 0;
+                                if (patterned)
+                                    hud.Rect(rect.x + column * cellWidth,
+                                             rect.y + row * cellHeight,
+                                             cellWidth + 0.5f * uiScale,
+                                             cellHeight + 0.5f * uiScale,
+                                             bright, 0.66f);
+                            }
+                        }
+                        hud.DrawText(element.image,
+                            rect.x + 4.0f * uiScale,
+                            rect.y + rect.height - 13.0f * uiScale,
+                            9.0f * uiScale, glm::vec3(1.0f));
+                    }
+                }
             }
 
             if (combatState.IsDead())

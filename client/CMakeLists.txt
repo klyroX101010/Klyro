@@ -205,6 +205,7 @@ add_executable(klyro-script-test
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/klyro_script_test.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/KlyroScript.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/StudioGeometry.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/StudioFeatures.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/StudioProject.cpp"
 )
 target_include_directories(klyro-script-test PRIVATE
@@ -244,6 +245,17 @@ target_link_libraries(klyro-studio-geometry-test PRIVATE
     ZLIB::ZLIB
 )
 add_test(NAME klyro-studio-geometry-test COMMAND klyro-studio-geometry-test)
+
+add_executable(klyro-studio-features-test
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/studio_features_test.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/StudioFeatures.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/StudioProject.cpp"
+)
+target_include_directories(klyro-studio-features-test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+target_link_libraries(klyro-studio-features-test PRIVATE glm::glm nlohmann_json::nlohmann_json)
+add_test(NAME klyro-studio-features-test COMMAND klyro-studio-features-test)
 
 add_executable(klyro-client-settings-test
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/client_settings_test.cpp"
