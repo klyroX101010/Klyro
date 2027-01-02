@@ -14,8 +14,10 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - Direct/group chat messages
 - Moderation reports and admin resolution
 - Admin-reviewed anti-cheat event reports with auditable warnings, chat/game restrictions, and bans
-- C++20 REST API with a Linux Docker deployment and SQLite persistence
-- SQLite persistence
+- C++20 REST API with a native Linux installer, SQLite development persistence,
+  and libpq/PostgreSQL production persistence
+- PostgreSQL migrations, connection pooling, Redis room state, staged cutover
+  tooling, multi-instance health/metrics, S3-compatible assets, and signed links
 - OpenGL 3D desktop client with first-person controls
 - Integrated 3D Studio editor with multi-select, grouping, grid snap, axis rotations, reusable prefab groups, materials, textures, local/cloud projects, and play-testing
 - KlyroScript, a bounded Lua-inspired language for building and changing scene parts, handling player events, and changing coins, health, teams, teleports, and rounds
@@ -42,7 +44,7 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - Windows artifacts include a portable folder and a native, self-contained `Klyro-Setup.exe` installer
 - Installed Windows clients check GitHub Releases at startup and show a branded progress window while downloading updates
 - Pull requests build the Windows client; semantic releases reuse that build workflow to produce Windows release assets without a duplicate push-triggered build
-- GitHub Actions builds use ccache for the backend, vcpkg binary and download caches plus optional ccache for the Windows client, Docker Buildx GitHub cache for backend images, and PR concurrency cancellation
+- GitHub Actions build and test the backend natively on Linux, publish an installable Linux release bundle, and use vcpkg binary and download caches plus optional ccache for the Windows client
 - CMake builds for the backend and Windows client
 
 ## Build
@@ -50,14 +52,7 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 ### Backend
 
 The backend is a C++20 service using SQLite, OpenSSL, cpp-httplib, and nlohmann-json.
-The Docker image applies the SQL migrations on startup and stores the database and
-uploaded assets under `/data`.
-
-```bash
-docker compose -f server/compose.yaml pull
-docker compose -f server/compose.yaml up -d
-curl http://127.0.0.1:8080/health
-```
+For development, build it locally with CMake:
 
 For a direct CMake build, install CMake, a C++20 compiler, pkg-config, SQLite3,
 OpenSSL, cpp-httplib, and nlohmann-json, then run:
@@ -76,10 +71,11 @@ the running executable is rebuilt or replaced on disk, the server shuts down its
 workers and re-executes itself with the same arguments and environment. C++
 changes still need a build step before the server can load them.
 
-In production, terminate TLS at a reverse proxy and set `PUBLIC_BASE_URL` to
-the public HTTPS origin. Set `DEVICE_ID_HMAC_SECRET` to a private random value
-of 32-4096 characters for opt-in device reports. Do not expose the container's
-plain HTTP port directly to the public internet.
+In production, use the native Linux installer below, terminate TLS at a reverse
+proxy, and set `PUBLIC_BASE_URL` to the public HTTPS origin. Set
+`DEVICE_ID_HMAC_SECRET` to a private random value of 32-4096 characters for
+opt-in device reports. Do not expose the server's plain HTTP port directly to
+the public internet.
 
 ### Windows client
 
@@ -483,93 +479,52 @@ The client **Settings** page stores camera sensitivity, field of view,
 shift-lock preference, and movement/jump/sprint key bindings in the user's
 settings directory. These controls are local to the client.
 
-## Linux Docker deployment
+## Native Linux server install
 
-The Docker Compose service runs the published native C++ API image and landing
-page, applies migrations at startup, and persists the database and uploaded
-assets in a named volume. The Railway deployment serves the site at
-<https://klyro-production-10d25636.up.railway.app>; its homepage lists public
-games through the same-origin API, and `/compare` describes current Roblox and
-Klyro features. The service listens on Railway's injected
-`PORT` (and falls back to 8080 locally). Set `PUBLIC_BASE_URL` to the Railway
-HTTPS origin. The public `server-url.txt` selects the API trusted by desktop
-clients, so protect changes to the default branch.
-
-To deploy new GHCR images on Railway without a manual step, open the service
-settings, go to **Source** → **Configure Auto Updates**, and select an update
-policy and maintenance window. Railway checks for a new image on the configured
-tag and redeploys the service. A manual redeploy picks up the new image at once.
-
-After a successful push to `main`, the C++ backend workflow publishes the image
-to GitHub Container Registry as
-`ghcr.io/klyrox101010/klyro-backend:latest` and
-`ghcr.io/klyrox101010/klyro-backend:sha-<commit>`. Pull the latest image with:
+The backend is published as a prebuilt x86_64 Linux release bundle; the host
+does not need a source build. On Ubuntu or Debian with systemd:
 
 ```bash
-docker pull ghcr.io/klyrox101010/klyro-backend:latest
+curl -fL https://raw.githubusercontent.com/klyroX101010/Klyro/main/server/install.sh \
+  -o klyro-install.sh
+sudo bash klyro-install.sh
 ```
 
-The Compose service uses this published image. Make the `klyro-backend` package
-public in GitHub Packages so the server and its updater can pull it without
-registry credentials.
+The installer installs runtime libraries, fetches and verifies the latest
+release bundle, and registers a `klyro` systemd service. It runs as an
+unprivileged account, stores SQLite data and local assets under
+`/var/lib/klyro`, and binds to `127.0.0.1:8080` by default. Configure the
+service in `/etc/klyro/klyro.env`; set `PUBLIC_BASE_URL` to the public HTTPS
+origin and configure an HTTPS reverse proxy before exposing it publicly.
+Validate configuration with
+`sudo python3 server/scripts/dry-run-config.py /etc/klyro/klyro.env`.
 
-### In-container self-update
-
-The server container updates itself from GitHub. At startup and every five
-minutes it reads
-`https://github.com/klyrox101010/Klyro/releases/download/server-latest/klyro-server-commit.txt`.
-When that commit differs from the commit in `/app/klyro-commit`, the server
-downloads `klyro-server-linux-x64.tar`, replaces its binary, website files, and
-migrations in `/app`, and reloads itself. The new migrations run during the
-reload. The C++ backend workflow builds this bundle and uploads it to the
-prerelease tagged `server-latest` on every push to `main`.
-
-The updater is on by default in Docker and Docker Compose. Set
-`KLYRO_SELF_UPDATE=0` to turn it off. These optional variables control it:
-
-- `KLYRO_UPDATE_REPOSITORY` (default `klyrox101010/Klyro`)
-- `KLYRO_UPDATE_TAG` (default `server-latest`)
-- `KLYRO_UPDATE_BASE_URL` (default `https://github.com`)
-- `KLYRO_UPDATE_INTERVAL_SECONDS` (default `300`)
-- `KLYRO_UPDATE_START_DELAY_SECONDS` (default `10`)
-- `KLYRO_UPDATE_COMMIT_FILE` (default `/app/klyro-commit` in the image)
-
-The image gives the `klyro` user ownership of `/app` so the server can replace
-these files. The update stays in the container writable layer. When the
-container is recreated from an older image, the server updates itself again on
-startup. Check logs with `docker compose logs api` for lines that start with
-`Klyro self-update:`.
-
-### Optional image updates on Linux
-
-The provided systemd timer is optional. The in-container updater works without
-it; use the timer when you also want the host to replace the Docker image. The
-timer checks GHCR every five minutes and updates only the API service when a new
-`latest` image is available. The Docker daemon and Compose plugin must be
-installed. Clone the repository to `/opt/klyro`, configure the Compose
-environment in `/opt/klyro/server/.env`, then install and enable the timer:
+Start/status/logs and health check:
 
 ```bash
-sudo git clone https://github.com/klyroX101010/Klyro.git /opt/klyro
-sudo install -m 0644 /opt/klyro/server/systemd/klyro-update.service /etc/systemd/system/
-sudo install -m 0644 /opt/klyro/server/systemd/klyro-update.timer /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now klyro-update.timer
-sudo systemctl start klyro-update.service
-systemctl list-timers klyro-update.timer
+sudo systemctl status klyro
+sudo journalctl -u klyro -f
+curl http://127.0.0.1:8080/ready
 ```
 
-For example, `/opt/klyro/server/.env` can contain:
+To update, run the same installer command again. Releases are installed into
+versioned directories and switched atomically; the previous release is retained
+for rollback:
 
-```dotenv
-PUBLIC_BASE_URL=https://api.example.com
-DEVICE_ID_HMAC_SECRET=replace-with-a-private-random-secret
-KLYRO_PORT=8080
+```bash
+sudo /usr/local/sbin/klyro-install --rollback
 ```
 
-Keep `.env` private (`chmod 600`). The timer pulls the image and runs Compose
-with `--no-build`; persistent database and uploaded assets remain in the named
-volume. Check update logs with `journalctl -u klyro-update.service`.
+For PostgreSQL, set `KLYRO_DATABASE_URL` and point `KLYRO_MIGRATIONS` to
+`/opt/klyro/current/migrations_postgres` in the environment file. Redis and
+S3-compatible object storage are separately operated services; configure
+`KLYRO_REDIS_URL` and the documented `KLYRO_ASSET_*` settings when used. The
+current backend still has local-file and SQLite behavior, so review
+[Phase 1 capacity and operations](server/docs/phase1-capacity.md) before using
+multi-instance deployment or treating object storage as the active asset path.
+The Railway-hosted site remains at
+<https://klyro-production-10d25636.up.railway.app>; it is independent of this
+Linux installer.
 
 For optional device identifier reports, provide `DEVICE_ID_HMAC_SECRET` in the
 deployment environment (never commit it). The client only submits those reports

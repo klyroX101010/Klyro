@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   linux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       CCACHE_DIR: /home/runner/.cache/ccache
     steps:
@@ -23,94 +23,60 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/ccache
-          key: ${{ runner.os }}-ccache-backend-${{ hashFiles('server/src/**', 'server/CMakeLists.txt', 'client/src/Studio/**', 'server/Dockerfile') }}
+          key: ${{ runner.os }}-ccache-backend-${{ hashFiles('server/src/**', 'server/CMakeLists.txt', 'client/src/Studio/**') }}
           restore-keys: |
             ${{ runner.os }}-ccache-backend-
       - name: Install backend dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake g++ ccache pkg-config libcpp-httplib-dev libssl-dev libsqlite3-dev nlohmann-json3-dev libglm-dev python3
+          sudo apt-get install -y cmake g++ ccache pkg-config libcpp-httplib-dev libssl-dev libsqlite3-dev libpq-dev nlohmann-json3-dev libglm-dev python3
+      - name: Check native installer syntax
+        run: bash -n server/install.sh
       - name: Configure
         run: cmake -S server -B build/server -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_C_COMPILER_LAUNCHER=ccache
       - name: Build
-        run: cmake --build build/server --parallel
+        run: cmake --build build/server --parallel 2
       - name: Test
         run: ctest --test-dir build/server --output-on-failure
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-      - name: Build Docker image
-        uses: docker/build-push-action@v7
+      - name: Package native Linux release
+        run: |
+          set -euo pipefail
+          mkdir -p update-bundle update-assets
+          cp build/server/klyro-backend update-bundle/
+          cp -R server/web update-bundle/
+          cp -R server/migrations update-bundle/
+          cp -R server/migrations_postgres update-bundle/
+          cp -R server/systemd update-bundle/
+          cp server/install.sh update-bundle/
+          printf '%s\n' "${GITHUB_SHA}" > update-bundle/klyro-commit
+          tar -C update-bundle -cf update-assets/klyro-server-linux-x64.tar \
+            klyro-backend install.sh klyro-commit web migrations migrations_postgres systemd
+          cd update-assets
+          sha256sum klyro-server-linux-x64.tar > klyro-server-linux-x64.tar.sha256
+          printf '%s\n' "${GITHUB_SHA}" > klyro-server-commit.txt
+          sha256sum --check klyro-server-linux-x64.tar.sha256
+          tar -tf klyro-server-linux-x64.tar | grep -Fxq 'install.sh'
+          tar -tf klyro-server-linux-x64.tar | grep -Fxq 'systemd/klyro.service'
+      - name: Upload native release bundle
+        uses: actions/upload-artifact@v4
         with:
-          context: .
-          file: server/Dockerfile
-          push: false
-          tags: klyro-backend:test
-          cache-from: type=gha,scope=klyro-backend
-          cache-to: type=gha,scope=klyro-backend,mode=max
+          name: klyro-server-linux-x64
+          path: update-assets/
+          if-no-files-found: error
+          retention-days: 2
 
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: linux
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
-      packages: write
     steps:
-      - uses: actions/checkout@v7
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v4
+      - uses: actions/download-artifact@v4
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Generate image tags
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ghcr.io/klyrox101010/klyro-backend
-          tags: |
-            type=raw,value=latest
-            type=sha,prefix=sha-
-      - name: Publish Docker image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: server/Dockerfile
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            KLYRO_COMMIT=${{ github.sha }}
-          cache-from: type=gha,scope=klyro-backend
-          cache-to: type=gha,scope=klyro-backend,mode=max
-      - name: Build server update bundle image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: server/Dockerfile
-          target: build
-          load: true
-          push: false
-          tags: klyro-backend-bundle
-          cache-from: type=gha,scope=klyro-backend
-      - name: Build server update bundle
-        run: |
-          set -euo pipefail
-          rm -rf update-bundle update-assets
-          mkdir -p update-bundle/web update-bundle/migrations update-assets
-          container_id="$(docker create klyro-backend-bundle)"
-          docker cp "${container_id}:/build/klyro-backend" update-bundle/klyro-backend
-          docker rm "${container_id}" >/dev/null
-          cp -R server/web/. update-bundle/web/
-          cp -R server/migrations/. update-bundle/migrations/
-          printf '%s\n' "${GITHUB_SHA}" > update-bundle/klyro-commit
-          printf '%s\n' "${GITHUB_SHA}" > update-assets/klyro-server-commit.txt
-          tar -C update-bundle -cf update-assets/klyro-server-linux-x64.tar \
-            klyro-backend klyro-commit web migrations
-          ls -lh update-assets
-      - name: Publish server update release
+          name: klyro-server-linux-x64
+          path: update-assets
+      - name: Publish native Linux release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -118,9 +84,10 @@ jobs:
           if ! gh release view server-latest >/dev/null 2>&1; then
             gh release create server-latest --prerelease \
               --title "Klyro server latest" \
-              --notes "Latest Klyro server build for in-container self-update."
+              --notes "Latest native x86_64 Linux server bundle. Install or update with server/install.sh."
           fi
           gh release upload server-latest \
             update-assets/klyro-server-linux-x64.tar \
+            update-assets/klyro-server-linux-x64.tar.sha256 \
             update-assets/klyro-server-commit.txt \
             --clobber

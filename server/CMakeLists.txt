@@ -12,10 +12,15 @@ find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(HTTPLIB REQUIRED IMPORTED_TARGET cpp-httplib)
 find_path(GLM_INCLUDE_DIR NAMES glm/glm.hpp REQUIRED)
+find_package(PostgreSQL QUIET)
+if(PostgreSQL_FOUND)
+    add_compile_definitions(KLYRO_HAVE_LIBPQ)
+endif()
 
 add_executable(klyro-backend
     src/main.cpp
     src/ApiServer.cpp
+    src/SharedRealtime.cpp
     src/GameLogic.cpp
     src/AgentIdentity.cpp
     src/AiDetections.cpp
@@ -29,7 +34,6 @@ add_executable(klyro-backend
     src/EdgeSensor.cpp
     src/ResponseActions.cpp
     src/Roles.cpp
-    src/SelfUpdate.cpp
     ../client/src/Studio/KlyroScript.cpp
     ../client/src/Studio/StudioProject.cpp
 )
@@ -47,6 +51,9 @@ target_link_libraries(klyro-backend
     Threads::Threads
     PkgConfig::HTTPLIB
 )
+if(PostgreSQL_FOUND)
+    target_link_libraries(klyro-backend PRIVATE PostgreSQL::PostgreSQL)
+endif()
 
 if(UNIX)
     target_compile_options(klyro-backend PRIVATE
