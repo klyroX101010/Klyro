@@ -183,6 +183,11 @@ with tempfile.TemporaryDirectory(prefix="klyro-assets-test-") as data_dir:
         assert headers.get("X-Content-Type-Options") == "nosniff"
         status, _ = direct_get(uploaded["contentUrl"])
         assert status == 403, status
+        legacy_content_url = uploaded["contentUrl"].replace(
+            "/assets/", "/assets/assets/", 1
+        )
+        status, _ = direct_get(legacy_content_url)
+        assert status == 403, status
         status, signed = json_request(
             base, "/api/v1/assets/{}/download-url".format(asset_id),
             token=owner_token,

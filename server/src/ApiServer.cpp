@@ -1763,7 +1763,9 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
 
     if (method == "GET" && path.rfind("/assets/", 0) == 0)
     {
-        const std::string key = path.substr(8);
+        const std::string pathKey = path.substr(8);
+        const std::string key = pathKey.rfind("assets/", 0) == 0
+            ? pathKey : "assets/" + pathKey;
         if (key.empty() || key.find("..") != std::string::npos ||
             key.find('\\') != std::string::npos)
         {
@@ -3886,7 +3888,7 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             while (!contentBase.empty() && contentBase.back() == '/')
                 contentBase.pop_back();
             db.Execute("UPDATE assets SET storage_key = ?, content_url = ? WHERE id = ?",
-                       key, contentBase + "/assets/" + key, *id);
+                       key, contentBase + "/" + key, *id);
         }
         else
         {
@@ -4021,7 +4023,7 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
         std::string base = publicBaseUrl;
         while (!base.empty() && base.back() == '/')
             base.pop_back();
-        const std::string contentUrl = base + "/assets/" + key;
+        const std::string contentUrl = base + "/" + key;
         const std::string hash = Sha256(request.body);
         db.Execute("UPDATE assets SET content_url = ?, storage_key = ?, size_bytes = ?, "
                    "content_hash = ? WHERE id = ?",
