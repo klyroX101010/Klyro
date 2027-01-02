@@ -443,30 +443,47 @@ prefabs. Terrain, meshes, animation, GUI tools, and team editing come next.
 
 **Depends on:** Phase 3 (the script API, for the GUI editor and play test).
 
-**Progress today:** Partly, about 25%. Parts, spawns, hazards, multi-select,
-grid snap, materials, prefabs, undo/redo, local and cloud projects work.
+**Progress now:** About 75%. Studio now includes the terrain, geometry,
+animation, GUI, collaboration, versioning, plugins, asset-library, local
+play-test, and profiling workflows below. Important limits remain: FBX import
+supports ASCII FBX only; animation targets named parts rather than a rig
+standard; GUI images use built-in patterns; collaboration updates are polled
+and dirty local scenes need an explicit reload; version history retains the
+latest 50 revisions; fake players share one runtime; and performance totals
+are estimates that exclude imported-mesh totals.
 
 ### Work items
-- Terrain: sculpt, paint, water, and height maps.
-- Mesh import (glTF and FBX). Validate files, limit size, and compress them.
-- Solid modeling: union, subtract, and intersect simple shapes.
-- A rig and animation standard. Add an animation editor with keyframes and
-  looping.
-- A GUI editor for in-game screens: frames, text, buttons, images, and layout
-  rules, connected to scripts.
-- Team Create: several editors in one place at the same time, with locking
-  on selected parts, presence cursors, and version history.
-- Version history with restore for every place.
-- Plugins with a permission prompt, and a shared asset library.
-- Multi-player local play test: spawn fake players to test scripts.
-- Performance tools in Studio: triangle count, draw calls, texture memory,
-  and a script profiler.
+- Terrain: sculpt, paint, water, and PGM height maps on a bounded terrain grid.
+- Mesh import: bounded, compressed embedded-buffer glTF/GLB and ASCII FBX;
+  external glTF buffers and binary FBX are not supported.
+- Solid modeling: union, subtract, and intersect simple shapes on a bounded
+  voxel grid; rotated operands are not supported.
+- Animation editor: keyframes and looping for named scene parts. A skeletal
+  rig or interoperable animation standard is not implemented.
+- GUI editor: frames, text, buttons, built-in-pattern images, normalized
+  layout, and script callbacks; arbitrary image imports are not supported.
+- Team Create: collaborators, part locks, presence/cursors, optimistic saves,
+  conflict handling, and polling-based updates; unsaved scenes require reload.
+- Version history: cloud restore is supported; retention is capped at the
+  latest 50 revisions rather than unlimited history.
+- Plugins and shared asset library: capability approvals and project assets
+  are supported; one-click Studio transfer does not use the S3 signed-URL
+  provider.
+- Local play test: up to four fake players; they share the preview runtime and
+  do not have isolated script/gameplay state.
+- Performance tools: script timing and scene statistics are shown; counts are
+  estimates and imported mesh totals are not included.
 
 ### Done when
 - A creator builds and publishes a two-player game with terrain, a mesh, an
   animated object, a GUI, and a script, without leaving Studio.
 - Two people edit the same place at the same time and see each other's edits.
 - Any past version can be restored in under a minute.
+
+**Acceptance status:** The authoring and restore workflows are implemented, but
+the strict completion checks are not yet fully met or verified: the rig,
+independent fake-player runtimes, unrestricted version retention, and live
+collaboration update delivery remain limited as described above.
 
 ### Risks
 - Real-time collaborative editing is hard. Start with part-level locking.
