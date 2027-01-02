@@ -78,6 +78,7 @@ find_package(glm REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(httplib CONFIG QUIET)
 find_package(OpenSSL REQUIRED)
+find_package(ZLIB REQUIRED)
 find_path(CGLTF_INCLUDE_DIR NAMES cgltf.h REQUIRED)
 find_path(STB_INCLUDE_DIR NAMES stb_image.h REQUIRED)
 
@@ -95,6 +96,7 @@ else()
         Threads::Threads
         OpenSSL::SSL
         OpenSSL::Crypto
+        ZLIB::ZLIB
     )
     set(KLYRO_HTTP_TARGET KlyroHttplib)
 endif()
@@ -136,6 +138,7 @@ target_link_libraries(klyro-client PRIVATE
     nlohmann_json::nlohmann_json
     OpenSSL::SSL
     OpenSSL::Crypto
+    ZLIB::ZLIB
 )
 if(KLYRO_ULTIMATE_ANTICHEAT_ENABLED)
     target_compile_definitions(klyro-client PRIVATE KLYRO_HAS_ULTIMATE_ANTICHEAT=1)
@@ -201,12 +204,19 @@ add_test(NAME klyro-combat-state-test COMMAND klyro-combat-state-test)
 add_executable(klyro-script-test
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/klyro_script_test.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/KlyroScript.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/StudioGeometry.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/StudioProject.cpp"
 )
 target_include_directories(klyro-script-test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CGLTF_INCLUDE_DIR}"
 )
-target_link_libraries(klyro-script-test PRIVATE glm::glm nlohmann_json::nlohmann_json)
+target_link_libraries(klyro-script-test PRIVATE
+    glm::glm
+    nlohmann_json::nlohmann_json
+    OpenSSL::Crypto
+    ZLIB::ZLIB
+)
 add_test(NAME klyro-script-test COMMAND klyro-script-test)
 
 add_executable(klyro-studio-history-test
@@ -217,6 +227,23 @@ target_include_directories(klyro-studio-history-test PRIVATE
 )
 target_link_libraries(klyro-studio-history-test PRIVATE glm::glm nlohmann_json::nlohmann_json)
 add_test(NAME klyro-studio-history-test COMMAND klyro-studio-history-test)
+
+add_executable(klyro-studio-geometry-test
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/studio_geometry_test.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/StudioGeometry.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/StudioProject.cpp"
+)
+target_include_directories(klyro-studio-geometry-test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CGLTF_INCLUDE_DIR}"
+)
+target_link_libraries(klyro-studio-geometry-test PRIVATE
+    glm::glm
+    nlohmann_json::nlohmann_json
+    OpenSSL::Crypto
+    ZLIB::ZLIB
+)
+add_test(NAME klyro-studio-geometry-test COMMAND klyro-studio-geometry-test)
 
 add_executable(klyro-client-settings-test
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/client_settings_test.cpp"

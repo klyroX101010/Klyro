@@ -385,6 +385,27 @@ Explorer labels grouped parts. Project files are saved under
 server-hosted Studio game; **LOAD CLOUD** reloads its saved scene. Use **CREATE
 > MY GAMES > EDIT** to open an owned published Studio project.
 
+**Terrain tools** opens a 32-unit square terrain editor with a 33 x 33 height
+grid and 32 x 32 paint cells. Select Raise, Lower, or Paint, then click the
+terrain in the 3D view; the brush has a fixed radius and bounded height range.
+Water toggles a flat water surface at height zero. Drop a PGM P2/P5 height map
+into Studio to import it, or use **Export height map** to write
+`Documents/KlyroStudio/terrain-heightmap.pgm`. Height-map imports are limited
+to 8 MiB and 2..129 pixels per side, then resampled to Studio's grid.
+
+Drop a `.gltf`, `.glb`, or ASCII `.fbx` file into Studio to import a mesh as a
+scene part. Imports are limited to 8 MiB, 100,000 vertices, and 100,000
+triangles; glTF buffers must be embedded (external buffer files are rejected).
+Only ASCII FBX is supported. Mesh geometry is normalized, zlib-compressed,
+size-limited, checksummed, and saved inside the project; the source file path
+is not retained. Mesh assets render in Studio and local play tests.
+
+Select exactly two unrotated box parts to use **Union**, **Subtract**, or
+**Intersect** in Properties. The result is a mesh generated on a bounded
+16-step-per-longest-axis voxel grid; rotated operands and non-overlapping
+intersections are rejected. Terrain edits, imported meshes, and solid-modeling
+results are included in Ctrl+Z/Y history and project save/load.
+
 **PLAY TEST** runs a local preview with a local script runtime. For a published
 project, **PLAY** creates a shared room on the server. The server validates the
 script when the project is saved, runs the startup script, handles `after`

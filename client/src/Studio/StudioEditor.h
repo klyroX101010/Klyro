@@ -3,14 +3,18 @@
 #include <GLFW/glfw3.h>
 #include <glm/gtc/matrix_transform.hpp>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "StudioHistory.h"
+#include "StudioGeometry.h"
 #include "../UI/UiKit.h"
 
 struct StudioEditor
@@ -27,6 +31,7 @@ struct StudioEditor
         saved = p;
         history.Reset();
         dragHistoryRecorded = false;
+        terrainEditing = false;
         ClearSelection();
         first = 0;
         prefabScroll = 0;
@@ -58,6 +63,7 @@ struct StudioEditor
             first = 0; prefabScroll = 0;
             history.Reset();
             dragHistoryRecorded = false;
+            terrainEditing = false;
             notice.clear(); noticeTimer = 0.0f;
             camera.position = {8, 8, 12}; camera.yaw = -124; camera.pitch = -28;
         }
@@ -79,6 +85,7 @@ struct StudioEditor
         const bool inView = mouse.x > left && mouse.x < w - right && mouse.y > top;
         auto count = [&] { return static_cast<int>(project.parts.size()); };
         NormalizeSelection(project);
+        ImportDroppedFiles(window, project);
 
         const bool controlDown =
             window.IsKeyDown(GLFW_KEY_LEFT_CONTROL) ||
@@ -133,6 +140,7 @@ struct StudioEditor
         {
             if (history.Undo(project))
             {
+                terrainEditing = terrainEditing && project.terrain.enabled;
                 ClearSelection();
                 SetNotice("Undo");
             }
@@ -141,6 +149,7 @@ struct StudioEditor
         {
             if (history.Redo(project))
             {
+                terrainEditing = terrainEditing && project.terrain.enabled;
                 ClearSelection();
                 SetNotice("Redo");
             }
@@ -354,7 +363,7 @@ struct StudioEditor
         }
 
         // ---- Click a part in the 3D view ----
-        if (click && !popup && inView && !usedClick && !looking)
+        if (click && !popup && inView && !usedClick && !looking && !terrainEditing)
         {
             const glm::vec4 farPoint = glm::inverse(vp) *
                 glm::vec4(mouse.x / w * 2 - 1, 1 - mouse.y / h * 2, 1, 1);
@@ -376,6 +385,30 @@ struct StudioEditor
                 SelectPart(picked, additiveSelect, project);
             else if (!additiveSelect)
                 ClearSelection();
+        }
+        if (click && !popup && inView && !usedClick && !looking &&
+            terrainEditing && project.terrain.enabled)
+        {
+            const glm::vec4 farPoint = glm::inverse(vp) *
+                glm::vec4(mouse.x / w * 2 - 1, 1 - mouse.y / h * 2, 1, 1);
+            const glm::vec3 direction = glm::normalize(
+                glm::vec3(farPoint) / farPoint.w - camera.position);
+            if (std::abs(direction.y) > 0.0001f)
+            {
+                const float distance = -camera.position.y / direction.y;
+                if (distance > 0.0f)
+                {
+                    const glm::vec3 point = camera.position + direction * distance;
+                    if (std::abs(point.x) <= 16.0f && std::abs(point.z) <= 16.0f)
+                    {
+                        history.Record(project);
+                        ApplyStudioTerrainBrush(project.terrain, terrainBrush,
+                            point.x, point.z, 1.5f, 2.5f, terrainPaint);
+                        SetNotice(terrainBrush == StudioTerrainBrush::Paint
+                            ? "Painted terrain" : "Sculpted terrain");
+                    }
+                }
+            }
         }
 
         // ---- Panels ----
@@ -433,9 +466,12 @@ struct StudioEditor
             std::snprintf(snapLabel, sizeof(snapLabel), "Grid snap: %.1f", snapSize);
         if (!popup && Button(hud, 12 * ui, top + 316 * ui, left - 24 * ui, 28 * ui,
                              snapLabel, snapSize > 0.0f)) CycleSnap();
+        if (!popup && Button(hud, 12 * ui, top + 348 * ui,
+                             left - 24 * ui, 28 * ui, "Terrain tools"))
+            popup = 5;
 
-        const float prefabHeaderY = top + 354 * ui;
-        const float prefabListY = top + 372 * ui;
+        const float prefabHeaderY = top + 386 * ui;
+        const float prefabListY = top + 404 * ui;
         const float prefabRowH = 24 * ui;
         const float prefabListBottom = h - 112 * ui;
         const int prefabRows = std::clamp(
@@ -564,6 +600,19 @@ struct StudioEditor
             y += 23 * ui;
             if (!popup && Button(hud, x, y, right - 24 * ui, 20 * ui, "Texture: " + p.texture))
                 CycleTexture(project, 1);
+            y += 24 * ui;
+            if (SelectedSorted(project).size() == 2)
+            {
+                const float buttonWidth = (right - 36 * ui) / 3.0f;
+                if (Button(hud, x, y, buttonWidth, 22 * ui, "Union"))
+                    ApplySolidOperation(project, StudioSolidOperation::Union);
+                if (Button(hud, x + buttonWidth + 4 * ui, y, buttonWidth,
+                           22 * ui, "Subtract"))
+                    ApplySolidOperation(project, StudioSolidOperation::Subtract);
+                if (Button(hud, x + 2 * (buttonWidth + 4 * ui), y, buttonWidth,
+                           22 * ui, "Intersect"))
+                    ApplySolidOperation(project, StudioSolidOperation::Intersect);
+            }
         }
         else
         {
@@ -609,6 +658,71 @@ struct StudioEditor
             loading -= std::min(dt, 0.05f);
             if (loading <= 0) { popup = 0; action = Action::PlayTest; }
         }
+        else if (popup == 5 && popupShown)
+        {
+            const float cardW = std::min(560.0f * ui, w - 48.0f * ui);
+            const float cardH = 310.0f * ui;
+            const float bx = (w - cardW) * 0.5f;
+            const float by = (h - cardH) * 0.5f;
+            hud.Rect(0, 0, w, h, glm::vec3(0), 0.62f);
+            ui::Card(hud, bx, by, cardW, cardH, ui::surface, 16.0f * ui);
+            hud.DrawText("Terrain tools", bx + 24 * ui, by + 22 * ui,
+                         19 * ui, ui::text);
+            hud.DrawText("33 x 33 height grid, 32 x 32 paint cells, 32-unit square",
+                         bx + 24 * ui, by + 52 * ui, 11 * ui, ui::muted);
+            auto toolButton = [&](float x, float y, float width,
+                                  const std::string& label, bool active)
+            { return Button(hud, x, y, width, 34 * ui, label, active); };
+            const float buttonY = by + 82 * ui;
+            const float buttonW = (cardW - 64 * ui) / 3.0f;
+            if (toolButton(bx + 24 * ui, buttonY, buttonW,
+                           project.terrain.enabled ? "Terrain: On" : "Terrain: Off",
+                           project.terrain.enabled))
+            {
+                history.Record(project);
+                project.terrain.enabled = !project.terrain.enabled;
+                terrainEditing = project.terrain.enabled;
+                SetNotice(project.terrain.enabled ? "Terrain enabled" : "Terrain hidden");
+            }
+            if (toolButton(bx + 32 * ui + buttonW, buttonY, buttonW,
+                           "Raise", terrainEditing &&
+                               terrainBrush == StudioTerrainBrush::Raise))
+                SelectTerrainBrush(project, StudioTerrainBrush::Raise);
+            if (toolButton(bx + 40 * ui + 2 * buttonW, buttonY, buttonW,
+                           "Lower", terrainEditing &&
+                               terrainBrush == StudioTerrainBrush::Lower))
+                SelectTerrainBrush(project, StudioTerrainBrush::Lower);
+            const float secondY = buttonY + 46 * ui;
+            if (toolButton(bx + 24 * ui, secondY, buttonW,
+                           "Paint", terrainEditing &&
+                               terrainBrush == StudioTerrainBrush::Paint))
+                SelectTerrainBrush(project, StudioTerrainBrush::Paint);
+            if (toolButton(bx + 32 * ui + buttonW, secondY, buttonW,
+                           "Water: " + std::string(project.terrain.waterEnabled ? "On" : "Off"),
+                           project.terrain.waterEnabled))
+            {
+                history.Record(project);
+                project.terrain.enabled = true;
+                project.terrain.waterEnabled = !project.terrain.waterEnabled;
+                SetNotice(project.terrain.waterEnabled ? "Water enabled" : "Water disabled");
+            }
+            static const char* paintNames[] = {
+                "Grass", "Dirt", "Sand", "Rock", "Water"};
+            const std::string paintLabel =
+                std::string("Paint: ") + paintNames[terrainPaint];
+            if (toolButton(bx + 40 * ui + 2 * buttonW, secondY,
+                           buttonW, paintLabel, false))
+                terrainPaint = static_cast<std::uint8_t>((terrainPaint + 1) % 5);
+            const float thirdY = secondY + 46 * ui;
+            if (toolButton(bx + 24 * ui, thirdY, buttonW * 2 + 8 * ui,
+                           "Export height map", false))
+                ExportHeightMap(project);
+            hud.DrawText("Import a PGM height map or mesh by dropping its file into Studio.",
+                         bx + 24 * ui, thirdY + 48 * ui, 11 * ui, ui::muted);
+            if (toolButton(bx + cardW - 144 * ui, by + cardH - 48 * ui,
+                           120 * ui, "Close", false))
+                popup = 0;
+        }
         else if (popup && popupShown)
         {
             const float bx = w / 2 - 260 * ui, by = h / 2 - 70 * ui;
@@ -636,6 +750,7 @@ struct StudioEditor
                 {
                     history.Record(project);
                     project = CreateObbyTutorialProject();
+                    terrainEditing = false;
                     ClearSelection(); prefabScroll = 0; first = 0; popup = 0;
                     SetNotice("Loaded Obby template");
                 }
@@ -643,6 +758,7 @@ struct StudioEditor
                 {
                     history.Record(project);
                     project = CreateRacingTemplateProject();
+                    terrainEditing = false;
                     ClearSelection(); prefabScroll = 0; first = 0; popup = 0;
                     SetNotice("Loaded Racing template");
                 }
@@ -650,6 +766,7 @@ struct StudioEditor
                 {
                     history.Record(project);
                     project = CreateShowcaseTemplateProject();
+                    terrainEditing = false;
                     ClearSelection(); prefabScroll = 0; first = 0; popup = 0;
                     SetNotice("Loaded Showcase template");
                 }
@@ -660,6 +777,7 @@ struct StudioEditor
                 if (choice(1, "Leave, don't save", ui::Tone::Danger))
                 {
                     project = saved;
+                    terrainEditing = false;
                     ClearSelection();
                     action = Action::Exit;
                     popup = 0;
@@ -678,6 +796,9 @@ private:
     bool click = false, popupShown = false, delWasDown = false, wasLooking = false;
     bool undoWasDown = false, redoWasDown = false;
     bool copyWasDown = false, pasteWasDown = false, dragHistoryRecorded = false;
+    bool terrainEditing = false;
+    StudioTerrainBrush terrainBrush = StudioTerrainBrush::Raise;
+    std::uint8_t terrainPaint = 1;
     float snapSize = 0.5f;
     StudioHistory history;
     std::vector<int> selection;
@@ -696,6 +817,189 @@ private:
     {
         notice = text;
         noticeTimer = 3.0f;
+    }
+
+    void SelectTerrainBrush(StudioProject& project, StudioTerrainBrush brush)
+    {
+        if (!project.terrain.enabled)
+        {
+            history.Record(project);
+            project.terrain.enabled = true;
+        }
+        terrainEditing = true;
+        terrainBrush = brush;
+        popup = 0;
+        SetNotice(brush == StudioTerrainBrush::Paint
+            ? "Terrain paint brush selected" : "Terrain sculpt brush selected");
+    }
+
+    void ExportHeightMap(const StudioProject& project)
+    {
+        const char* home = std::getenv(
+#ifdef _WIN32
+            "USERPROFILE"
+#else
+            "HOME"
+#endif
+        );
+        if (!home || *home == '\0')
+        {
+            SetNotice("Could not locate the user home directory");
+            return;
+        }
+        const std::filesystem::path path =
+            std::filesystem::path(home) / "Documents" / "KlyroStudio" /
+            "terrain-heightmap.pgm";
+        std::string error;
+        if (!ExportStudioHeightMap(path, project.terrain, error))
+        {
+            SetNotice(error);
+            return;
+        }
+        SetNotice("Height map exported to Documents/KlyroStudio");
+    }
+
+    void ImportDroppedFiles(Window& window, StudioProject& project)
+    {
+        for (const std::string& dropped : window.ConsumeDroppedFiles())
+        {
+            const std::filesystem::path path(dropped);
+            std::string extension = path.extension().string();
+            std::transform(extension.begin(), extension.end(), extension.begin(),
+                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            std::string error;
+            if (extension == ".pgm")
+            {
+                StudioTerrain imported = project.terrain;
+                if (!ImportStudioHeightMap(path, imported, error))
+                {
+                    SetNotice(error);
+                    continue;
+                }
+                history.Record(project);
+                project.terrain = std::move(imported);
+                SetNotice("Height map imported");
+                continue;
+            }
+            if (extension != ".gltf" && extension != ".glb" &&
+                extension != ".fbx")
+            {
+                SetNotice("Drop a PGM height map or glTF/GLB/ASCII FBX mesh");
+                continue;
+            }
+            if (project.parts.size() >= 256 || project.meshes.size() >= 64)
+            {
+                SetNotice("The project has reached its part or mesh asset limit");
+                continue;
+            }
+            std::string baseName = path.stem().string();
+            baseName.erase(std::remove_if(baseName.begin(), baseName.end(),
+                [](unsigned char c)
+                {
+                    return !((c >= 'a' && c <= 'z') ||
+                             (c >= 'A' && c <= 'Z') ||
+                             (c >= '0' && c <= '9') ||
+                             c == ' ' || c == '_' || c == '-');
+                }), baseName.end());
+            if (baseName.empty())
+                baseName = "Mesh";
+            if (baseName.size() > 40)
+                baseName.resize(40);
+            const std::string name = UniqueMeshName(project, baseName);
+            StudioMeshAsset asset;
+            StudioPart part;
+            if (!ImportStudioMeshFile(path, name, asset, part, error))
+            {
+                SetNotice(error);
+                continue;
+            }
+            const auto reused = std::find_if(project.meshes.begin(), project.meshes.end(),
+                [&](const StudioMeshAsset& existing)
+                { return existing.assetId == asset.assetId; });
+            const bool addAsset = reused == project.meshes.end();
+            if (!addAsset)
+                part.meshName = reused->name;
+            part.name = UniquePartName(project, part.name);
+            history.Record(project);
+            if (addAsset)
+                project.meshes.push_back(std::move(asset));
+            project.parts.push_back(std::move(part));
+            selected = static_cast<int>(project.parts.size()) - 1;
+            selection = {selected};
+            terrainEditing = false;
+            SetNotice(addAsset ? "Mesh imported and compressed" :
+                                 "Existing mesh asset inserted");
+        }
+    }
+
+    static std::string UniqueMeshName(const StudioProject& project,
+                                      const std::string& base)
+    {
+        const std::string root = base.substr(0, 40);
+        auto inUse = [&](const std::string& name)
+        {
+            return std::any_of(project.meshes.begin(), project.meshes.end(),
+                       [&](const StudioMeshAsset& asset) { return asset.name == name; }) ||
+                   std::any_of(project.parts.begin(), project.parts.end(),
+                       [&](const StudioPart& part) { return part.name == name; });
+        };
+        if (!inUse(root))
+            return root;
+        for (int suffix = 2; suffix < 100000; ++suffix)
+        {
+            const std::string ending = "_" + std::to_string(suffix);
+            const std::string candidate =
+                root.substr(0, 48 - ending.size()) + ending;
+            if (!inUse(candidate))
+                return candidate;
+        }
+        return "Mesh";
+    }
+
+    void ApplySolidOperation(StudioProject& project, StudioSolidOperation operation)
+    {
+        const std::vector<int> indices = SelectedSorted(project);
+        if (indices.size() != 2)
+        {
+            SetNotice("Select exactly two unrotated box parts");
+            return;
+        }
+        const std::string base = operation == StudioSolidOperation::Union ? "Union" :
+            operation == StudioSolidOperation::Subtract ? "Subtract" : "Intersect";
+        const std::string name = UniqueMeshName(project, base);
+        StudioMeshAsset asset;
+        StudioPart result;
+        std::string error;
+        if (!CreateStudioSolidResult(operation,
+                project.parts[static_cast<std::size_t>(indices[0])],
+                project.parts[static_cast<std::size_t>(indices[1])],
+                name, asset, result, error))
+        {
+            SetNotice(error);
+            return;
+        }
+        const auto reused = std::find_if(project.meshes.begin(), project.meshes.end(),
+            [&](const StudioMeshAsset& existing)
+            { return existing.assetId == asset.assetId; });
+        const bool addAsset = reused == project.meshes.end();
+        if (addAsset && project.meshes.size() >= 64)
+        {
+            SetNotice("The project has the maximum of 64 mesh assets");
+            return;
+        }
+        if (!addAsset)
+            result.meshName = reused->name;
+        history.Record(project);
+        for (auto index = indices.rbegin(); index != indices.rend(); ++index)
+            project.parts.erase(project.parts.begin() + *index);
+        result.name = UniquePartName(project, result.name);
+        if (addAsset)
+            project.meshes.push_back(std::move(asset));
+        project.parts.push_back(std::move(result));
+        selected = static_cast<int>(project.parts.size()) - 1;
+        selection = {selected};
+        drag = -1;
+        SetNotice(base + " created");
     }
 
     float Snap(float value) const

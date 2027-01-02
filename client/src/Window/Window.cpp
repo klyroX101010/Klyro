@@ -133,6 +133,26 @@ Window::Window(int width, int height, const char* title)
         if (auto* window = static_cast<Window*>(glfwGetWindowUserPointer(handle)))
             window->AppendTypedText(codepoint);
     });
+    glfwSetDropCallback(m_Handle, [](GLFWwindow* handle, int count,
+                                     const char** paths)
+    {
+        auto* window = static_cast<Window*>(glfwGetWindowUserPointer(handle));
+        if (!window)
+            return;
+        window->m_DroppedFiles.clear();
+        if (count < 1 || count > 16)
+            return;
+        for (int i = 0; i < count; ++i)
+        {
+            if (!paths[i])
+                continue;
+            std::size_t length = 0;
+            while (length <= 32768 && paths[i][length] != '\0')
+                ++length;
+            if (length > 0 && length <= 32768)
+                window->m_DroppedFiles.emplace_back(paths[i], length);
+        }
+    });
     glfwSetScrollCallback(m_Handle, [](GLFWwindow* handle, double, double yOffset)
     {
         if (auto* window = static_cast<Window*>(glfwGetWindowUserPointer(handle)))
@@ -166,6 +186,7 @@ Window::~Window()
         glfwSetWindowCloseCallback(m_Handle, nullptr);
         glfwSetCharCallback(m_Handle, nullptr);
         glfwSetScrollCallback(m_Handle, nullptr);
+        glfwSetDropCallback(m_Handle, nullptr);
         glfwSetWindowUserPointer(m_Handle, nullptr);
         glfwDestroyWindow(m_Handle);
         m_Handle = nullptr;
@@ -306,6 +327,13 @@ std::string Window::ConsumeTypedText()
     std::string text = std::move(m_TypedText);
     m_TypedText.clear();
     return text;
+}
+
+std::vector<std::string> Window::ConsumeDroppedFiles()
+{
+    std::vector<std::string> files = std::move(m_DroppedFiles);
+    m_DroppedFiles.clear();
+    return files;
 }
 
 void Window::SetClipboard(const std::string& text)

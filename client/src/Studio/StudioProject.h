@@ -3,8 +3,41 @@
 #include <glm/glm.hpp>
 #include <nlohmann/json.hpp>
 
+#include <array>
+#include <cstdint>
 #include <string>
 #include <vector>
+
+struct StudioMeshAsset
+{
+    std::string assetType = "mesh";
+    std::string assetId;
+    std::string name;
+    std::string sourceFormat;
+    std::string mimeType = "application/vnd.klyro.mesh";
+    std::string payloadEncoding = "zlib+base64";
+    std::uint32_t sizeBytes = 0;
+    std::uint32_t uncompressedSizeBytes = 0;
+    std::string sha256;
+    std::uint32_t vertexCount = 0;
+    std::uint32_t indexCount = 0;
+    std::string payload;
+};
+
+struct StudioTerrain
+{
+    static constexpr int Resolution = 33;
+    static constexpr int CellResolution = Resolution - 1;
+    static constexpr size_t HeightCount = Resolution * Resolution;
+    static constexpr size_t PaintCount = CellResolution * CellResolution;
+
+    bool enabled = false;
+    std::array<float, HeightCount> heights{};
+    std::array<std::uint8_t, PaintCount> paint{};
+    bool waterEnabled = false;
+    float waterLevel = 0.0f;
+    bool operator==(const StudioTerrain&) const = default;
+};
 
 struct StudioPart
 {
@@ -18,6 +51,7 @@ struct StudioPart
     std::string material = "Plastic";
     std::string texture = "None";
     std::string group{};
+    std::string meshName{};
 };
 
 struct StudioPrefab
@@ -34,6 +68,8 @@ struct StudioProject
     long long publishedGameId = 0;
     std::vector<StudioPart> parts;
     std::vector<StudioPrefab> prefabs;
+    StudioTerrain terrain;
+    std::vector<StudioMeshAsset> meshes;
 
     nlohmann::json ToJson() const;
     static bool FromJson(const nlohmann::json& data, StudioProject& project,

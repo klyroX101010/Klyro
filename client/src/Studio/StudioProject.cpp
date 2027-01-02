@@ -1,10 +1,10 @@
 #include "StudioProject.h"
+#include "StudioGeometry.h"
 
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <limits>
 #include <utility>
 
@@ -13,8 +13,10 @@ namespace {
 constexpr size_t MaxParts = 256;
 constexpr size_t MaxPrefabs = 24;
 constexpr size_t MaxPrefabParts = 64;
+constexpr size_t MaxMeshes = 64;
 constexpr size_t MaxScriptLength = 16384;
-constexpr size_t MaxProjectFileLength = 524288;
+constexpr size_t MaxProjectFileLength = 32 * 1024 * 1024;
+constexpr size_t MaxProjectMeshPayloadBytes = 16 * 1024 * 1024;
 
 bool ValidText(const std::string& value, size_t maxLength, bool allowEmpty)
 {
@@ -68,6 +70,22 @@ bool ReadVector(const nlohmann::json& data, const char* key, glm::vec3& result)
             return false;
         result[static_cast<glm::length_t>(i)] = static_cast<float>(value);
     }
+    return true;
+}
+
+bool ReadNonnegativeInteger(const nlohmann::json& value, std::uint64_t& result)
+{
+    if (value.is_number_unsigned())
+    {
+        result = value.get<std::uint64_t>();
+        return true;
+    }
+    if (!value.is_number_integer())
+        return false;
+    const long long signedValue = value.get<long long>();
+    if (signedValue < 0)
+        return false;
+    result = static_cast<std::uint64_t>(signedValue);
     return true;
 }
 
@@ -143,7 +161,8 @@ bool ValidPart(const StudioPart& part)
            part.damage >= 0 && part.damage <= 100 &&
            !(part.kind == "Hazard" && part.damage == 0) &&
            IsStudioMaterial(part.material) && IsStudioTexture(part.texture) &&
-           ValidSingleLineText(part.group, 48, true);
+           ValidSingleLineText(part.group, 48, true) &&
+           ValidSingleLineText(part.meshName, 48, true);
 }
 
 bool ParsePart(const nlohmann::json& item, StudioPart& part, std::string& error)
@@ -166,13 +185,8 @@ bool ParsePart(const nlohmann::json& item, StudioPart& part, std::string& error)
     }
     if (item.contains("damage"))
     {
-        if (!item["damage"].is_number_integer())
-        {
-            error = "Project scene part damage must be an integer";
-            return false;
-        }
-        const long long damage = item["damage"].get<long long>();
-        if (damage < 0 || damage > 100)
+        std::uint64_t damage = 0;
+        if (!ReadNonnegativeInteger(item["damage"], damage) || damage > 100)
         {
             error = "Project scene part damage is out of range";
             return false;
@@ -206,6 +220,15 @@ bool ParsePart(const nlohmann::json& item, StudioPart& part, std::string& error)
         }
         part.group = item["group"].get<std::string>();
     }
+    if (item.contains("meshName"))
+    {
+        if (!item["meshName"].is_string())
+        {
+            error = "Project scene part mesh name must be text";
+            return false;
+        }
+        part.meshName = item["meshName"].get<std::string>();
+    }
     if (!ReadVector(item, "position", part.position) ||
         !ReadVector(item, "size", part.size) ||
         !ReadVector(item, "rotation", part.rotation) ||
@@ -228,18 +251,53 @@ bool ValidateProject(const StudioProject& project, std::string& error)
         !ValidText(project.description, 2000, true) ||
         !ValidText(project.script, MaxScriptLength, true) ||
         project.publishedGameId < 0 || project.parts.size() > MaxParts ||
-        project.prefabs.size() > MaxPrefabs)
+        project.prefabs.size() > MaxPrefabs || project.meshes.size() > MaxMeshes)
     {
         error = "Project fields are invalid or exceed their size limits";
         return false;
     }
 
+    if (!ValidateStudioTerrain(project.terrain, error))
+        return false;
+    size_t totalCompressedMeshBytes = 0;
+    size_t totalUncompressedMeshBytes = 0;
+    for (size_t i = 0; i < project.meshes.size(); ++i)
+    {
+        const StudioMeshAsset& asset = project.meshes[i];
+        if (!ValidateStudioMeshAsset(asset, error))
+            return false;
+        totalCompressedMeshBytes += asset.sizeBytes;
+        totalUncompressedMeshBytes += asset.uncompressedSizeBytes;
+        if (totalCompressedMeshBytes > MaxProjectMeshPayloadBytes ||
+            totalUncompressedMeshBytes > MaxProjectMeshPayloadBytes)
+        {
+            error = "Project mesh payloads exceed the 16 MiB total limit";
+            return false;
+        }
+        for (size_t previous = 0; previous < i; ++previous)
+        {
+            if (project.meshes[previous].name == asset.name ||
+                (!asset.assetId.empty() &&
+                 project.meshes[previous].assetId == asset.assetId))
+            {
+                error = "Mesh names and non-empty asset IDs must be unique";
+                return false;
+            }
+        }
+    }
+    auto validMeshReference = [&](const StudioPart& part)
+    {
+        if (part.meshName.empty())
+            return true;
+        return std::any_of(project.meshes.begin(), project.meshes.end(),
+            [&](const StudioMeshAsset& asset) { return asset.name == part.meshName; });
+    };
     for (size_t i = 0; i < project.parts.size(); ++i)
     {
         const StudioPart& part = project.parts[i];
-        if (!ValidPart(part))
+        if (!ValidPart(part) || !validMeshReference(part))
         {
-            error = "A scene part has invalid values";
+            error = "A scene part has invalid values or references a missing mesh";
             return false;
         }
         for (size_t previous = 0; previous < i; ++previous)
@@ -271,9 +329,9 @@ bool ValidateProject(const StudioProject& project, std::string& error)
         for (size_t partIndex = 0; partIndex < prefab.parts.size(); ++partIndex)
         {
             const StudioPart& part = prefab.parts[partIndex];
-            if (!ValidPart(part))
+            if (!ValidPart(part) || !validMeshReference(part))
             {
-                error = "A prefab part has invalid values";
+                error = "A prefab part has invalid values or references a missing mesh";
                 return false;
             }
             for (size_t previous = 0; previous < partIndex; ++previous)
@@ -320,6 +378,7 @@ nlohmann::json PartToJson(const StudioPart& part)
         {"material", part.material},
         {"texture", part.texture},
         {"group", part.group},
+        {"meshName", part.meshName},
     };
 }
 
@@ -344,6 +403,33 @@ nlohmann::json StudioProject::ToJson() const
         });
     }
 
+    nlohmann::json serializedHeights = nlohmann::json::array();
+    for (float height : terrain.heights)
+        serializedHeights.push_back(height);
+    nlohmann::json serializedPaint = nlohmann::json::array();
+    for (std::uint8_t paint : terrain.paint)
+        serializedPaint.push_back(paint);
+    nlohmann::json serializedMeshes = nlohmann::json::array();
+    for (const StudioMeshAsset& asset : meshes)
+    {
+        serializedMeshes.push_back({
+            {"assetType", asset.assetType},
+            {"assetId", asset.assetId},
+            {"name", asset.name},
+            {"sourceFormat", asset.sourceFormat},
+            {"mimeType", asset.mimeType},
+            {"sizeBytes", asset.sizeBytes},
+            {"sha256", asset.sha256},
+            {"metadata", {
+                {"payloadEncoding", asset.payloadEncoding},
+                {"uncompressedSizeBytes", asset.uncompressedSizeBytes},
+                {"vertexCount", asset.vertexCount},
+                {"indexCount", asset.indexCount},
+            }},
+            {"payload", asset.payload},
+        });
+    }
+
     return {
         {"version", 1},
         {"name", name},
@@ -351,6 +437,14 @@ nlohmann::json StudioProject::ToJson() const
         {"script", script},
         {"parts", PartsToJson(parts)},
         {"prefabs", std::move(serializedPrefabs)},
+        {"terrain", {
+            {"enabled", terrain.enabled},
+            {"heights", std::move(serializedHeights)},
+            {"paint", std::move(serializedPaint)},
+            {"waterEnabled", terrain.waterEnabled},
+            {"waterLevel", terrain.waterLevel},
+        }},
+        {"meshes", std::move(serializedMeshes)},
     };
 }
 
@@ -379,6 +473,137 @@ bool StudioProject::FromJson(const nlohmann::json& data, StudioProject& project,
         parsed.description = data["description"].get<std::string>();
     }
     parsed.script = data["script"].get<std::string>();
+    if (data.contains("terrain"))
+    {
+        const nlohmann::json& terrainData = data["terrain"];
+        if (!terrainData.is_object() ||
+            !terrainData.contains("enabled") ||
+            !terrainData["enabled"].is_boolean() ||
+            !terrainData.contains("heights") ||
+            !terrainData["heights"].is_array() ||
+            terrainData["heights"].size() != StudioTerrain::HeightCount ||
+            !terrainData.contains("paint") ||
+            !terrainData["paint"].is_array() ||
+            terrainData["paint"].size() != StudioTerrain::PaintCount ||
+            !terrainData.contains("waterEnabled") ||
+            !terrainData["waterEnabled"].is_boolean() ||
+            !terrainData.contains("waterLevel") ||
+            !terrainData["waterLevel"].is_number())
+        {
+            error = "Project terrain has invalid or missing fields";
+            return false;
+        }
+        parsed.terrain.enabled = terrainData["enabled"].get<bool>();
+        parsed.terrain.waterEnabled = terrainData["waterEnabled"].get<bool>();
+        const double waterLevel = terrainData["waterLevel"].get<double>();
+        if (!std::isfinite(waterLevel) ||
+            waterLevel < static_cast<double>(std::numeric_limits<float>::lowest()) ||
+            waterLevel > static_cast<double>(std::numeric_limits<float>::max()))
+        {
+            error = "Project terrain water level is invalid";
+            return false;
+        }
+        parsed.terrain.waterLevel = static_cast<float>(waterLevel);
+        for (size_t i = 0; i < StudioTerrain::HeightCount; ++i)
+        {
+            if (!terrainData["heights"][i].is_number())
+            {
+                error = "Project terrain height samples must be numbers";
+                return false;
+            }
+            const double height = terrainData["heights"][i].get<double>();
+            if (!std::isfinite(height) ||
+                height < static_cast<double>(std::numeric_limits<float>::lowest()) ||
+                height > static_cast<double>(std::numeric_limits<float>::max()))
+            {
+                error = "Project terrain contains an invalid height sample";
+                return false;
+            }
+            parsed.terrain.heights[i] = static_cast<float>(height);
+        }
+        for (size_t i = 0; i < StudioTerrain::PaintCount; ++i)
+        {
+            std::uint64_t paint = 0;
+            if (!ReadNonnegativeInteger(terrainData["paint"][i], paint) ||
+                paint > 255)
+            {
+                error = "Project terrain paint sample is outside the supported range";
+                return false;
+            }
+            parsed.terrain.paint[i] = static_cast<std::uint8_t>(paint);
+        }
+    }
+    if (data.contains("meshes"))
+    {
+        if (!data["meshes"].is_array() || data["meshes"].size() > MaxMeshes)
+        {
+            error = "Project meshes must be a list of at most 64 assets";
+            return false;
+        }
+        for (const nlohmann::json& item : data["meshes"])
+        {
+            if (!item.is_object() ||
+                !item.contains("assetType") || !item["assetType"].is_string() ||
+                !item.contains("assetId") || !item["assetId"].is_string() ||
+                !item.contains("name") || !item["name"].is_string() ||
+                !item.contains("sourceFormat") || !item["sourceFormat"].is_string() ||
+                !item.contains("mimeType") || !item["mimeType"].is_string() ||
+                !item.contains("sizeBytes") ||
+                !item.contains("sha256") || !item["sha256"].is_string() ||
+                !item.contains("metadata") || !item["metadata"].is_object() ||
+                !item.contains("payload") || !item["payload"].is_string())
+            {
+                error = "Project contains an invalid mesh asset";
+                return false;
+            }
+            const nlohmann::json& metadata = item["metadata"];
+            if (!metadata.contains("payloadEncoding") ||
+                !metadata["payloadEncoding"].is_string() ||
+                !metadata.contains("uncompressedSizeBytes") ||
+                !metadata.contains("vertexCount") ||
+                !metadata.contains("indexCount"))
+            {
+                error = "Project mesh metadata is incomplete";
+                return false;
+            }
+            StudioMeshAsset asset;
+            asset.assetType = item["assetType"].get<std::string>();
+            asset.assetId = item["assetId"].get<std::string>();
+            asset.name = item["name"].get<std::string>();
+            asset.sourceFormat = item["sourceFormat"].get<std::string>();
+            asset.mimeType = item["mimeType"].get<std::string>();
+            asset.payloadEncoding = metadata["payloadEncoding"].get<std::string>();
+            std::uint64_t sizeBytes = 0;
+            std::uint64_t uncompressedSizeBytes = 0;
+            std::uint64_t vertexCount = 0;
+            std::uint64_t indexCount = 0;
+            if (!ReadNonnegativeInteger(item["sizeBytes"], sizeBytes) ||
+                !ReadNonnegativeInteger(metadata["uncompressedSizeBytes"],
+                                        uncompressedSizeBytes) ||
+                !ReadNonnegativeInteger(metadata["vertexCount"], vertexCount) ||
+                !ReadNonnegativeInteger(metadata["indexCount"], indexCount))
+            {
+                error = "Project mesh asset counts must be nonnegative integers";
+                return false;
+            }
+            if (sizeBytes > std::numeric_limits<std::uint32_t>::max() ||
+                uncompressedSizeBytes > std::numeric_limits<std::uint32_t>::max() ||
+                vertexCount > std::numeric_limits<std::uint32_t>::max() ||
+                indexCount > std::numeric_limits<std::uint32_t>::max())
+            {
+                error = "Project mesh asset counts exceed the supported range";
+                return false;
+            }
+            asset.sizeBytes = static_cast<std::uint32_t>(sizeBytes);
+            asset.uncompressedSizeBytes =
+                static_cast<std::uint32_t>(uncompressedSizeBytes);
+            asset.vertexCount = static_cast<std::uint32_t>(vertexCount);
+            asset.indexCount = static_cast<std::uint32_t>(indexCount);
+            asset.sha256 = item["sha256"].get<std::string>();
+            asset.payload = item["payload"].get<std::string>();
+            parsed.meshes.push_back(std::move(asset));
+        }
+    }
     if (data["parts"].size() > MaxParts)
     {
         error = "Project contains too many scene parts";
@@ -586,8 +811,13 @@ bool LoadStudioProjectLocally(const std::string& name, StudioProject& project,
         error = "Could not open the project file";
         return false;
     }
-    const std::string contents((std::istreambuf_iterator<char>(file)),
-                               std::istreambuf_iterator<char>());
+    std::string contents(static_cast<std::size_t>(size), '\0');
+    file.read(contents.data(), static_cast<std::streamsize>(contents.size()));
+    if (!file || file.peek() != std::char_traits<char>::eof())
+    {
+        error = "Project file changed or could not be read completely";
+        return false;
+    }
     const nlohmann::json data = nlohmann::json::parse(contents, nullptr, false);
     if (data.is_discarded())
     {

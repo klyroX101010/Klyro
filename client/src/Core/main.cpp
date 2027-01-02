@@ -92,6 +92,7 @@ struct WorldBlock
     std::string name;
     std::string material = "Plastic";
     std::string texture = "None";
+    bool renderVisible = true;
 };
 
 static glm::mat4 BlockMatrix(const WorldBlock& block)
@@ -384,6 +385,8 @@ static int RunApp()
             gameBlocks.back().name = part.name;
             gameBlocks.back().material = part.material;
             gameBlocks.back().texture = part.texture;
+            gameBlocks.back().renderVisible =
+                part.meshName.empty() || !activeStudioScript;
 
             const glm::vec3 half = part.size * 0.5f;
             colliders.back() = {
@@ -396,6 +399,22 @@ static int RunApp()
             {
                 spawn = part.position + glm::vec3(0.0f, part.size.y * 0.5f, 0.0f);
                 hasSpawn = true;
+            }
+        }
+        if (project.terrain.enabled)
+        {
+            for (int z = 0; z < StudioTerrain::CellResolution; ++z)
+            for (int x = 0; x < StudioTerrain::CellResolution; ++x)
+            {
+                const float worldX = static_cast<float>(x) - 15.5f;
+                const float worldZ = static_cast<float>(z) - 15.5f;
+                const float top = SampleStudioTerrainHeight(
+                    project.terrain, worldX, worldZ);
+                const float bottom = -16.0f;
+                addGameBlock({worldX, bottom, worldZ},
+                    {1.0f, std::max(0.05f, top - bottom), 1.0f},
+                    {0.30f, 0.62f, 0.28f});
+                gameBlocks.back().renderVisible = false;
             }
         }
         return spawn;
@@ -592,6 +611,159 @@ static int RunApp()
     int studioScriptScroll = 0;
     bool studioDraggingPart = false;
     StudioEditor studioEditor;
+    struct CachedStudioMesh
+    {
+        std::string sha256;
+        std::unique_ptr<Mesh> mesh;
+    };
+    std::map<std::string, CachedStudioMesh> studioMeshCache;
+    auto getStudioMesh = [&](const StudioProject& project,
+                             const std::string& meshName) -> Mesh*
+    {
+        const auto asset = std::find_if(project.meshes.begin(), project.meshes.end(),
+            [&](const StudioMeshAsset& candidate) { return candidate.name == meshName; });
+        if (asset == project.meshes.end())
+            return nullptr;
+        CachedStudioMesh& cached = studioMeshCache[asset->name];
+        if (!cached.mesh || cached.sha256 != asset->sha256)
+        {
+            std::vector<StudioMeshVertex> sourceVertices;
+            std::vector<std::uint32_t> sourceIndices;
+            std::string error;
+            if (!DecodeStudioMesh(*asset, sourceVertices, sourceIndices, error))
+            {
+                cached.mesh.reset();
+                cached.sha256 = asset->sha256;
+                return nullptr;
+            }
+            std::vector<Vertex> vertices;
+            vertices.reserve(sourceVertices.size());
+            for (const StudioMeshVertex& source : sourceVertices)
+                vertices.push_back({source.position, source.normal, source.uv});
+            std::vector<unsigned int> indices(sourceIndices.begin(), sourceIndices.end());
+            cached.mesh = std::make_unique<Mesh>(vertices, indices);
+            cached.sha256 = asset->sha256;
+        }
+        return cached.mesh.get();
+    };
+    struct CachedStudioTerrain
+    {
+        bool valid = false;
+        StudioTerrain source;
+        std::array<std::unique_ptr<Mesh>, 5> chunks;
+        std::unique_ptr<Mesh> water;
+    } studioTerrainCache;
+    auto updateStudioTerrainCache = [&](const StudioTerrain& terrain)
+    {
+        if (studioTerrainCache.valid && studioTerrainCache.source == terrain)
+            return;
+        studioTerrainCache.source = terrain;
+        studioTerrainCache.valid = true;
+        studioTerrainCache.chunks = {};
+        studioTerrainCache.water.reset();
+        if (!terrain.enabled)
+            return;
+        std::array<std::vector<StudioMeshVertex>, 5> chunkVertices;
+        std::array<std::vector<std::uint32_t>, 5> chunkIndices;
+        BuildStudioTerrainGeometry(terrain, chunkVertices, chunkIndices);
+        for (std::size_t i = 0; i < chunkVertices.size(); ++i)
+        {
+            if (chunkVertices[i].empty())
+                continue;
+            std::vector<Vertex> vertices;
+            vertices.reserve(chunkVertices[i].size());
+            for (const StudioMeshVertex& source : chunkVertices[i])
+                vertices.push_back({source.position, source.normal, source.uv});
+            std::vector<unsigned int> indices(
+                chunkIndices[i].begin(), chunkIndices[i].end());
+            studioTerrainCache.chunks[i] =
+                std::make_unique<Mesh>(vertices, indices);
+        }
+        if (terrain.waterEnabled)
+        {
+            const glm::vec3 normal(0.0f, 1.0f, 0.0f);
+            const std::vector<Vertex> vertices = {
+                {{-16.0f, terrain.waterLevel, -16.0f}, normal, {0.0f, 0.0f}},
+                {{16.0f, terrain.waterLevel, -16.0f}, normal, {1.0f, 0.0f}},
+                {{16.0f, terrain.waterLevel, 16.0f}, normal, {1.0f, 1.0f}},
+                {{-16.0f, terrain.waterLevel, 16.0f}, normal, {0.0f, 1.0f}},
+            };
+            const std::vector<unsigned int> indices = {0, 2, 1, 0, 3, 2};
+            studioTerrainCache.water =
+                std::make_unique<Mesh>(vertices, indices);
+        }
+    };
+    auto drawStudioGeometry = [&](const StudioProject& project,
+                                  Shader& targetShader, bool depthOnly)
+    {
+        for (auto cached = studioMeshCache.begin();
+             cached != studioMeshCache.end();)
+        {
+            const bool present = std::any_of(
+                project.meshes.begin(), project.meshes.end(),
+                [&](const StudioMeshAsset& asset)
+                { return asset.name == cached->first; });
+            if (!present)
+                cached = studioMeshCache.erase(cached);
+            else
+                ++cached;
+        }
+        updateStudioTerrainCache(project.terrain);
+        for (const StudioPart& part : project.parts)
+        {
+            if (part.meshName.empty())
+                continue;
+            Mesh* mesh = getStudioMesh(project, part.meshName);
+            if (!mesh)
+                continue;
+            const WorldBlock block{
+                part.position - glm::vec3(0.0f, part.size.y * 0.5f, 0.0f),
+                part.size, part.color, part.rotation};
+            if (!depthOnly)
+            {
+                Material material;
+                ApplyStudioSurface(material, part);
+                material.Apply(targetShader);
+            }
+            targetShader.SetMat4("model", BlockMatrix(block));
+            mesh->Draw();
+        }
+        if (!project.terrain.enabled)
+            return;
+        static const glm::vec3 terrainColors[5] = {
+            {0.30f, 0.62f, 0.28f}, {0.48f, 0.32f, 0.19f},
+            {0.82f, 0.72f, 0.45f}, {0.44f, 0.47f, 0.50f},
+            {0.12f, 0.48f, 0.78f},
+        };
+        for (std::size_t i = 0; i < studioTerrainCache.chunks.size(); ++i)
+        {
+            if (!studioTerrainCache.chunks[i])
+                continue;
+            if (!depthOnly)
+            {
+                Material material;
+                material.color = terrainColors[i];
+                material.specStrength = 0.08f;
+                material.shininess = 18.0f;
+                material.Apply(targetShader);
+            }
+            targetShader.SetMat4("model", glm::mat4(1.0f));
+            studioTerrainCache.chunks[i]->Draw();
+        }
+        if (studioTerrainCache.water)
+        {
+            if (!depthOnly)
+            {
+                Material material;
+                material.color = {0.10f, 0.42f, 0.82f};
+                material.specStrength = 0.72f;
+                material.shininess = 72.0f;
+                material.Apply(targetShader);
+            }
+            targetShader.SetMat4("model", glm::mat4(1.0f));
+            studioTerrainCache.water->Draw();
+        }
+    };
     std::string studioScriptOutput;
     long long selectedMessageFriend = 0;
     bool marketplaceSelected = false;
@@ -2004,6 +2176,8 @@ static int RunApp()
                 shader.SetFloat("detail", 1.0f);
                 for (const StudioPart& part : studioProject.parts)
                 {
+                    if (!part.meshName.empty())
+                        continue;
                     Material material;
                     ApplyStudioSurface(material, part);
                     material.Apply(shader);
@@ -2013,6 +2187,7 @@ static int RunApp()
                     cube->Draw();
                 }
                 shader.SetFloat("detail", 0.0f);
+                drawStudioGeometry(studioProject, shader, false);
             };
             using Action = StudioEditor::Action;
             const Action action = studioEditor.Frame(window, hud, studioProject, pageStatus,
@@ -4790,9 +4965,13 @@ static int RunApp()
         sunShadow.BeginPass();
         for (const WorldBlock& block : gameBlocks)
         {
+            if (!block.renderVisible)
+                continue;
             shadowShader.SetMat4("model", BlockMatrix(block));
             cube->Draw();
         }
+        if (activeStudioScript)
+            drawStudioGeometry(activeStudioProject, shadowShader, true);
         for (const auto& entry : remoteAvatars)
             entry.second.character.DrawDepth(
                 shadowShader, *cube, entry.second.position, headAlpha);
@@ -4835,6 +5014,8 @@ static int RunApp()
         shader.SetFloat("detail", 1.0f);
         for (const WorldBlock& block : gameBlocks)
         {
+            if (!block.renderVisible)
+                continue;
             Material material;
             ApplyStudioSurface(material, block.material, block.texture, block.color);
             material.Apply(shader);
@@ -4842,6 +5023,8 @@ static int RunApp()
             cube->Draw();
         }
         shader.SetFloat("detail", 0.0f);
+        if (activeStudioScript)
+            drawStudioGeometry(activeStudioProject, shader, false);
 
         for (const auto& entry : remoteAvatars)
             entry.second.character.Draw(
