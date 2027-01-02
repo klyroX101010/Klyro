@@ -504,17 +504,16 @@ For example:
 sudo klyro setup --domain api.example.com
 ```
 
-The backend remains bound to localhost behind Caddy. The `klyro` dashboard and
-commands are listed by `klyro help`; setup adds a dedicated Klyro site to
-Caddy's existing configuration rather than replacing it. The basic commands
-are:
+The backend remains bound to localhost behind Caddy. Run `klyro` in an
+interactive terminal for a full-screen console: move with the arrow keys (or
+`j`/`k`), press Enter to run an action, and `q` to quit. It shows service,
+release, HTTPS, and readiness status, and offers health checks, service
+controls, logs, HTTPS setup, updates, and rollback. `klyro status` prints a
+plain-text snapshot; `klyro help` lists commands. HTTPS setup adds a dedicated
+Klyro site to Caddy's existing configuration rather than replacing it.
 
 ```bash
 klyro
-klyro status
-klyro health
-klyro logs
-klyro restart
 ```
 
 To update, run the same installer command again. Releases are installed into

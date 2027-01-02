@@ -81,6 +81,212 @@ show_dashboard() {
     printf 'Run `klyro setup --domain api.example.com` to configure Caddy HTTPS.\n\n'
 }
 
+terminal_state=""
+
+restore_terminal() {
+    if [[ -n "$terminal_state" ]]; then
+        stty "$terminal_state" 2>/dev/null || true
+    fi
+    printf '\033[0m\033[?25h'
+}
+
+draw_terminal_ui() {
+    local selected="$1"
+    local width="$2"
+    local inner state public_url commit caddy_state port readiness index
+    local -a options=(
+        "Check API health"
+        "Start Klyro service"
+        "Stop Klyro service"
+        "Restart Klyro service"
+        "View Klyro logs"
+        "Configure HTTPS with Caddy"
+        "Update server release"
+        "Roll back previous release"
+        "Quit"
+    )
+    local blue=$'\033[44;97m'
+    local cyan=$'\033[36m'
+    local dim=$'\033[2m'
+    local reverse=$'\033[7m'
+    local reset=$'\033[0m'
+
+    inner=$((width - 4))
+    state="$(systemctl is-active "$service" 2>/dev/null || true)"
+    state="${state:-unknown}"
+    public_url="$(config_value PUBLIC_BASE_URL)"
+    commit="$(cat /usr/local/share/klyro/klyro-commit 2>/dev/null ||
+        cat /opt/klyro/current/klyro-commit 2>/dev/null || printf 'unknown')"
+    caddy_state="$(systemctl is-active caddy 2>/dev/null || true)"
+    caddy_state="${caddy_state:-not installed}"
+    port="$(config_value KLYRO_PORT)"
+    port="${port:-8080}"
+    if curl --fail --silent --max-time 1 "http://127.0.0.1:${port}/ready" >/dev/null 2>&1; then
+        readiness="READY"
+    else
+        readiness="NOT READY"
+    fi
+
+    printf '\033[2J\033[H'
+    printf '%s %-*.*s %s\n' "$blue" "$inner" "$inner" \
+        "KLYRO SERVER CONSOLE  |  $(hostname)" "$reset"
+    printf '+%*s+\n' "$inner" '' | tr ' ' '-'
+    printf '| %-*.*s |\n' "$inner" "$inner" "SERVICE  ${state}    RELEASE  ${commit}"
+    printf '| %-*.*s |\n' "$inner" "$inner" "API      ${readiness}    http://127.0.0.1:${port}/ready"
+    printf '| %-*.*s |\n' "$inner" "$inner" "HTTPS    ${caddy_state}    ${public_url:-not configured}"
+    printf '+%*s+\n' "$inner" '' | tr ' ' '-'
+    printf '\n%s  Use UP/DOWN arrows to select, ENTER to run, q to quit%s\n\n' "$cyan" "$reset"
+
+    for index in "${!options[@]}"; do
+        line="  ${options[$index]}"
+        if [[ "$index" -eq "$selected" ]]; then
+            printf '%s> %-*s%s\n' "$reverse" "$((inner - 1))" "$line" "$reset"
+        else
+            printf '  %-*s\n' "$((inner - 1))" "$line"
+        fi
+    done
+    printf '\n'
+    printf '%s%-*s%s\n' "$dim" "$inner" "Klyro service controls  |  Logs stay on this machine" "$reset"
+}
+
+perform_terminal_action() {
+    local selection="$1"
+    local domain
+    case "$selection" in
+        0)
+            port="$(config_value KLYRO_PORT)"
+            port="${port:-8080}"
+            curl --fail --show-error --max-time 5 \
+                "http://127.0.0.1:${port}/ready"
+            ;;
+        1)
+            as_root systemctl start "$service"
+            ;;
+        2)
+            as_root systemctl stop "$service"
+            ;;
+        3)
+            as_root systemctl restart "$service"
+            ;;
+        4)
+            as_root journalctl -u "$service" -n 60 --no-pager
+            ;;
+        5)
+            read -r -p "Domain for automatic HTTPS (example: api.example.com): " domain
+            if [[ -n "$domain" ]]; then
+                as_root "$0" setup --domain "$domain"
+            else
+                printf 'HTTPS setup cancelled.\n'
+            fi
+            ;;
+        6)
+            as_root "$installer"
+            ;;
+        7)
+            as_root "$installer" --rollback
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
+run_terminal_ui() {
+    local selected=0
+    local width=80
+    local key next_key third_key
+    local -a options=(
+        "Check API health"
+        "Start Klyro service"
+        "Stop Klyro service"
+        "Restart Klyro service"
+        "View Klyro logs"
+        "Configure HTTPS with Caddy"
+        "Update server release"
+        "Roll back previous release"
+        "Quit"
+    )
+
+    if [[ ! -t 0 || ! -t 1 ]]; then
+        show_dashboard
+        return
+    fi
+    command -v stty >/dev/null 2>&1 || {
+        show_dashboard
+        return
+    }
+
+    terminal_state="$(stty -g)" || fail "could not read terminal settings"
+    trap 'restore_terminal' EXIT
+    trap 'restore_terminal; exit 130' INT
+    trap 'restore_terminal; exit 143' TERM
+    width="${COLUMNS:-80}"
+    [[ "$width" =~ ^[0-9]+$ ]] || width=80
+    if (( width > 100 )); then width=100; fi
+    if (( width < 60 )); then width=60; fi
+
+    while true; do
+        draw_terminal_ui "$selected" "$width"
+        stty -echo -icanon min 1 time 0
+        printf '\033[?25l'
+        key=""
+        if ! IFS= read -r -s -n 1 key; then
+            break
+        fi
+        if [[ "$key" == $'\033' ]]; then
+            next_key=""
+            third_key=""
+            IFS= read -r -s -n 1 -t 0.1 next_key || true
+            IFS= read -r -s -n 1 -t 0.1 third_key || true
+            if [[ "$next_key" == "[" || "$next_key" == "O" ]]; then
+                case "$third_key" in
+                    A)
+                        if (( selected > 0 )); then selected=$((selected - 1)); fi
+                        ;;
+                    B)
+                        if (( selected < ${#options[@]} - 1 )); then
+                            selected=$((selected + 1))
+                        fi
+                        ;;
+                esac
+            fi
+            continue
+        fi
+
+        case "$key" in
+            k)
+                if (( selected > 0 )); then selected=$((selected - 1)); fi
+                ;;
+            j)
+                if (( selected < ${#options[@]} - 1 )); then
+                    selected=$((selected + 1))
+                fi
+                ;;
+            q|Q)
+                break
+                ;;
+            "")
+                if [[ "$selected" -eq $((${#options[@]} - 1)) ]]; then
+                    break
+                fi
+                restore_terminal
+                printf '\033[2J\033[H'
+                if perform_terminal_action "$selected"; then
+                    :
+                else
+                    printf '\nAction failed (exit %s).\n' "$?"
+                fi
+                printf '\nPress Enter to return to the dashboard.'
+                IFS= read -r _ || true
+                printf '\n'
+                ;;
+        esac
+    done
+    restore_terminal
+    trap - EXIT INT TERM
+    printf '\033[2J\033[H'
+}
+
 wait_ready() {
     local port="$1"
     local attempt
@@ -195,10 +401,12 @@ usage() {
     cat <<'HELP'
 Usage: klyro [COMMAND]
 
-No command opens the server dashboard.
+Run with no command to open the interactive console.
 
 Commands:
-  status, dashboard       Show service, release, URL, Caddy, and readiness
+  (no command)            Open the interactive arrow-key dashboard
+  status                  Show service, release, URL, Caddy, and readiness
+  dashboard               Open the interactive dashboard (plain text without a TTY)
   health                  Query the local /ready endpoint
   setup [--domain NAME]   Install/configure Caddy automatic HTTPS
   start | stop | restart  Control the systemd service
@@ -213,7 +421,10 @@ HELP
 command_name="${1:-dashboard}"
 shift || true
 case "$command_name" in
-    dashboard|status)
+    dashboard)
+        run_terminal_ui
+        ;;
+    status)
         show_dashboard
         ;;
     health)
