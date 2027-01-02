@@ -335,21 +335,39 @@ static int RunApp()
     const bool settingsLoaded = LoadClientSettings(clientSettings, settingsError);
     auto shadowResolutionForQuality = [](int quality)
     {
-        switch (std::clamp(quality, 0, 2))
+        switch (std::clamp(quality, 0, 3))
         {
         case 0: return 1024;
         case 1: return 2048;
-        default: return 4096;
+        case 2: return 4096;
+        default: return 8192;
         }
     };
+    auto shadowQualityName = [](int quality)
+    {
+        static const char* names[] = {"Low", "Medium", "High", "Ultra"};
+        return names[std::clamp(quality, 0, 3)];
+    };
 
-    // Low, medium, and high quality use progressively sharper shadow maps.
-    ShadowMap sunShadow(shadowResolutionForQuality(clientSettings.graphicsQuality),
-                        50.0f, 100.0f);
+    // Start at Low and step up so unsupported Ultra settings can fall back.
+    ShadowMap sunShadow(shadowResolutionForQuality(0), 50.0f, 100.0f);
     if (!sunShadow.IsValid())
     {
         return -1;
     }
+    const int requestedShadowQuality =
+        std::clamp(clientSettings.graphicsQuality, 0, 3);
+    int appliedShadowQuality = 0;
+    for (int quality = 1; quality <= requestedShadowQuality; ++quality)
+    {
+        if (!sunShadow.SetResolution(shadowResolutionForQuality(quality)))
+            break;
+        appliedShadowQuality = quality;
+    }
+    const bool shadowQualityFallback =
+        appliedShadowQuality != requestedShadowQuality;
+    if (shadowQualityFallback)
+        clientSettings.graphicsQuality = appliedShadowQuality;
 
     // --- Ground: our own big plane, with the asset's textures tiled over it ---
     const float groundHalfSize = 300.0f;
@@ -870,16 +888,37 @@ static int RunApp()
         pageStatus = "Settings saved";
         pageStatusIsError = false;
     };
+    if (shadowQualityFallback)
+    {
+        const std::string warning =
+            std::string(shadowQualityName(requestedShadowQuality)) +
+            " shadow quality is not available; using " +
+            shadowQualityName(appliedShadowQuality) + ".";
+        if (!settingsLoaded)
+        {
+            pageStatus += " " + warning;
+        }
+        else
+        {
+            std::string error;
+            if (!SaveClientSettings(clientSettings, error))
+                pageStatus = warning + " Could not save fallback settings: " + error;
+            else
+                pageStatus = warning;
+        }
+        pageStatusIsError = true;
+    }
     auto setGraphicsQuality = [&](int quality)
     {
-        const int requestedQuality = std::clamp(quality, 0, 2);
+        const int requestedQuality = std::clamp(quality, 0, 3);
         if (requestedQuality == clientSettings.graphicsQuality)
             return;
         if (!sunShadow.SetResolution(
                 shadowResolutionForQuality(requestedQuality)))
         {
             pageStatus =
-                "Could not apply shadow quality; the previous setting remains active.";
+                std::string(shadowQualityName(requestedQuality)) +
+                " shadow quality is unavailable; the current setting was kept.";
             pageStatusIsError = true;
             return;
         }
@@ -6382,10 +6421,9 @@ static int RunApp()
                                     clientSettings.fieldOfView)),
                                 fovRowY);
 
-                    const char* qualityNames[] = {"Low", "Medium", "High"};
                     const float qualityRowY = menuSettingsRowY + 172.0f * ui;
                     drawStepper("Shadow quality",
-                                qualityNames[clientSettings.graphicsQuality],
+                                shadowQualityName(clientSettings.graphicsQuality),
                                 qualityRowY);
 
                     const float effectsRowY = menuSettingsRowY + 212.0f * ui;

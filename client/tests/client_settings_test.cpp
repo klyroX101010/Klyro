@@ -19,6 +19,20 @@ int main()
     assert(parsed.chatEnabled == defaults.chatEnabled);
     assert(parsed.masterVolume == defaults.masterVolume);
 
+    ClientSettings ultra = defaults;
+    ultra.graphicsQuality = 3;
+    const nlohmann::json ultraJson = ultra.ToJson();
+    assert(ultraJson["graphicsQuality"] == 2);
+    assert(ultraJson["ultraShadowQuality"] == true);
+    assert(ClientSettings::FromJson(ultraJson, parsed, error));
+    assert(parsed.graphicsQuality == 3);
+
+    nlohmann::json legacyQuality = defaults.ToJson();
+    legacyQuality.erase("ultraShadowQuality");
+    legacyQuality["graphicsQuality"] = 2;
+    assert(ClientSettings::FromJson(legacyQuality, parsed, error));
+    assert(parsed.graphicsQuality == 2);
+
     nlohmann::json versionOne = defaults.ToJson();
     versionOne["version"] = 1;
     versionOne.erase("graphicsQuality");
@@ -43,6 +57,14 @@ int main()
 
     invalid = defaults.ToJson();
     invalid["graphicsQuality"] = 9;
+    assert(!ClientSettings::FromJson(invalid, parsed, error));
+
+    invalid = defaults.ToJson();
+    invalid["ultraShadowQuality"] = "true";
+    assert(!ClientSettings::FromJson(invalid, parsed, error));
+
+    invalid = defaults.ToJson();
+    invalid["ultraShadowQuality"] = true;
     assert(!ClientSettings::FromJson(invalid, parsed, error));
 
     invalid = defaults.ToJson();

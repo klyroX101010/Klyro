@@ -60,8 +60,7 @@ Klyro has these parts today:
 
 ## Progress
 
-Last updated: 2027-01-02, branch `klyrox101010-complete-phase-one`
-(PR [#82](https://github.com/klyroX101010/Klyro/pull/82)).
+Last updated: 2027-01-02, branch `klyrox101010-complete-phase-one`.
 
 Percent numbers are rough estimates of the work items in this file. Update this
 section when a milestone or phase item is done.
@@ -86,7 +85,7 @@ None yet. M0 is the current target.
 | 7. Discovery and growth | Not started | ~0% | No recommendation, search, or creator analytics. The admin console exists but is not a creator dashboard | Recommendation, search, creator analytics, dashboard, ads, localization |
 | 8. Trust, safety, compliance | Partly | ~30% | Reports, moderation, sanctions, bans, Klyro Captcha (`Captcha*`), bot detection (`AgentIdentity.*`), AI detections (`AiDetections.*`), edge sensor (`EdgeSensor.*`), decoys (`Decoys.*`), response actions and WAF (`ResponseActions.*`), admin console, docs in `docs/` | Age checks, chat filter for young players, appeals, two-factor sign-in, data export and delete, independent audit, legal review |
 | 9. Reliability and release | Partly | ~10% | 4 client unit tests (`client/tests/`), Studio and combat tests, smoke test scripts, crash log, native server release workflow | Staging, load tests, client and server integration tests, service targets, staged rollouts |
-| 10. Rendering, avatars, audio | Partly | ~15% | Shaders (`Shader.*`), textures (`Texture.*`), materials (`Material.*`), configurable 1024/2048/4096 shadow maps (`ShadowMap.*`), sky (`Sky.*`), models and meshes (`Model.*`, `Mesh.*`), HUD and UI kit (`Hud.h`, `UiKit.h`) | Physically based rendering, rigged avatars, clothing, 3D sound, animation, post effects, platform tuning |
+| 10. Rendering, avatars, audio | Partly | ~15% | Shaders (`Shader.*`), textures (`Texture.*`), materials (`Material.*`), configurable 1024/2048/4096/8192 shadow maps (`ShadowMap.*`), sky (`Sky.*`), models and meshes (`Model.*`, `Mesh.*`), HUD and UI kit (`Hud.h`, `UiKit.h`) | Physically based rendering, rigged avatars, clothing, 3D sound, animation, post effects, platform tuning |
 | 11. Remaining product areas | Partly | ~5% | API keys with scopes (`docs/api-keys.md`), roles and permissions (`Roles.*`), admin console, client settings (`ClientSettings.*`), crash log | Accessibility, membership, multi-place games, global data, creator APIs, events, notifications, parental controls, copyright, support, cost plan |
 | 12. Data, analytics, experimentation | Not started | ~0% | No event pipeline, warehouse, dashboards, or A/B tests | Event schema, warehouse load, first dashboards, privacy rules |
 | 13. Community, docs, education | Partly | ~10% | `README.md` API and Studio docs, `docs/` pages, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `ROADMAP.md`, PR template | Docs site, templates, community hub, academy, status page |
@@ -824,16 +823,17 @@ devices in the room.
 **Depends on:** Phase 5 (shared rendering core). Runs beside Phases 2-5.
 
 **Progress today:** Partly, about 15%. Shaders, textures, materials, sky,
-meshes, HUD, and the UI kit exist. Low/Medium/High settings now select 1024,
-2048, or 4096 pixel shadow maps. PBR, post effects, animation, and 3D sound
-remain open.
+meshes, HUD, and the UI kit exist. Low/Medium/High/Ultra settings select 1024,
+2048, 4096, or 8192 pixel shadow maps, with fallback to the highest available
+tier if allocation fails. PBR, post effects, animation, and 3D sound remain
+open.
 
 ### Work items
 - Physically based rendering (materials that react to light in a realistic
   way), better shadows, and post effects with quality presets.
-  **Implemented slice:** saved Low/Medium/High settings select 1024, 2048, or
-  4096 pixel shadow maps. PBR, post effects, and platform-specific tuning
-  remain open.
+  **Implemented slice:** saved Low/Medium/High/Ultra settings select 1024,
+  2048, 4096, or 8192 pixel shadow maps, with allocation fallback. PBR, post
+  effects, and platform-specific tuning remain open.
 - An avatar system: rigged characters, body parts, clothing layers, and
   accessories from the UGC marketplace.
 - Lighting tools for creators: point, spot, and surface lights, fog, and sky

@@ -76,6 +76,14 @@ bool ShadowMap::SetResolution(int size)
         std::cerr << "Unsupported shadow map resolution: " << size << '\n';
         return false;
     }
+    GLint maxTextureSize = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTextureSize);
+    if (size > maxTextureSize)
+    {
+        std::cerr << "Shadow map resolution exceeds the device limit: "
+                  << size << " > " << maxTextureSize << '\n';
+        return false;
+    }
     if (size == m_Size)
         return true;
 
