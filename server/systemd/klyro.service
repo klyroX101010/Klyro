@@ -9,6 +9,7 @@ User=klyro
 Group=klyro
 WorkingDirectory=/var/lib/klyro
 EnvironmentFile=/etc/klyro/klyro.env
+Environment=LD_LIBRARY_PATH=/opt/klyro/current/lib
 ExecStart=/opt/klyro/current/klyro-backend
 Restart=on-failure
 RestartSec=3

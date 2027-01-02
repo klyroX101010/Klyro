@@ -97,6 +97,9 @@ tar --extract --file "$temp_dir/$archive_name" --directory "$stage_dir" \
    -d "$stage_dir/migrations_postgres" &&
    -f "$stage_dir/systemd/klyro.service" &&
    -f "$stage_dir/install.sh" ]] || fail "release archive is incomplete"
+httplib_libraries=("$stage_dir"/lib/libcpp-httplib.so.*)
+[[ -f "${httplib_libraries[0]:-}" ]] ||
+    fail "release archive is missing the cpp-httplib runtime library"
 commit="$(cat "$stage_dir/klyro-commit")"
 [[ "$commit" =~ ^[[:xdigit:]]{7,64}$ ]] || fail "release archive has an invalid commit"
 
@@ -157,6 +160,32 @@ else
         fi
         fail "server failed to start; inspect journalctl -u $service_name"
     fi
+fi
+
+server_port="$(sed -n 's/^KLYRO_PORT=//p' "$config_file" | tail -n 1)"
+server_port="${server_port//\"/}"
+server_port="${server_port//\'/}"
+server_port="${server_port:-8080}"
+if [[ ! "$server_port" =~ ^[0-9]{1,5}$ ]]; then
+    fail "KLYRO_PORT in $config_file must be an integer from 1 to 65535"
+fi
+ready=0
+for attempt in {1..20}; do
+    if systemctl is-active --quiet "$service_name" &&
+       curl --fail --silent --max-time 2 \
+           "http://127.0.0.1:${server_port}/ready" >/dev/null; then
+        ready=1
+        break
+    fi
+    sleep 1
+done
+if [[ "$ready" -ne 1 ]]; then
+    systemctl stop "$service_name" 2>/dev/null || true
+    if [[ -n "$old_release" && -d "$old_release" ]]; then
+        set_link "$old_release" "$install_root/current"
+        systemctl restart "$service_name" || true
+    fi
+    fail "server did not become ready; inspect journalctl -u $service_name"
 fi
 
 printf 'Klyro %s is installed and running.\n' "$commit"

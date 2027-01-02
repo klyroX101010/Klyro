@@ -19,6 +19,8 @@ sudo bash klyro-install.sh
 The installer creates `/etc/klyro/klyro.env`, a service account, and the
 `klyro.service` systemd unit. It binds the API to `127.0.0.1:8080` by default;
 put a TLS-terminating reverse proxy in front of it before public exposure.
+The release bundle includes the matching cpp-httplib shared library so it does
+not depend on the distribution's potentially different library ABI.
 Replace `PUBLIC_BASE_URL=https://example.invalid` with the actual HTTPS origin,
 then verify configuration and readiness:
 
