@@ -19,7 +19,7 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
   and libpq/PostgreSQL production persistence
 - PostgreSQL migrations, connection pooling, Redis room state, staged cutover
   tooling, multi-instance health/metrics, S3-compatible assets, and signed links
-- OpenGL 3D desktop client with first-person controls
+- OpenGL 3D desktop client with first-person controls and Low/Medium/High shadow quality
 - Integrated 3D Studio editor with multi-select, grouping, grid snap, axis rotations, reusable prefab groups, materials, textures, local/cloud projects, and play-testing
 - KlyroScript, a bounded Lua-inspired language for building and changing scene parts, handling player events, and changing coins, health, teams, teleports, and rounds
 - Roblox-style Klyro homepage with navigation, sidebar, recommended game cards, search, genre filter, Popular/New/Top rated sorting, and click-to-launch games
@@ -580,8 +580,9 @@ statement count are bounded. Local play test callbacks change only the local
 preview.
 
 The client **Settings** page stores camera sensitivity, field of view,
-shift-lock preference, and movement/jump/sprint key bindings in the user's
-settings directory. These controls are local to the client.
+shift-lock preference, shadow quality, and movement/jump/sprint key bindings
+in the user's settings directory. Low, Medium, and High use 1024, 2048, and
+4096 pixel shadow maps, respectively. These controls are local to the client.
 
 ## Native Linux server install
 

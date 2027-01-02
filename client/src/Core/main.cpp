@@ -330,9 +330,22 @@ static int RunApp()
     };
     drawStartupSplash("Preparing your experience...");
 
-    // 4096 x 4096 depth texture covering 100 x 100 units around the player.
-    // On a weaker graphics card, try 2048.
-    ShadowMap sunShadow(4096, 50.0f, 100.0f);
+    ClientSettings clientSettings;
+    std::string settingsError;
+    const bool settingsLoaded = LoadClientSettings(clientSettings, settingsError);
+    auto shadowResolutionForQuality = [](int quality)
+    {
+        switch (std::clamp(quality, 0, 2))
+        {
+        case 0: return 1024;
+        case 1: return 2048;
+        default: return 4096;
+        }
+    };
+
+    // Low, medium, and high quality use progressively sharper shadow maps.
+    ShadowMap sunShadow(shadowResolutionForQuality(clientSettings.graphicsQuality),
+                        50.0f, 100.0f);
     if (!sunShadow.IsValid())
     {
         return -1;
@@ -832,6 +845,11 @@ static int RunApp()
     float previewYaw = 3.14159f;  // the model's front is -Z, so turn it to the camera
     std::string pageStatus;
     bool pageStatusIsError = false;
+    if (!settingsLoaded)
+    {
+        pageStatus = "Settings could not be loaded: " + settingsError;
+        pageStatusIsError = true;
+    }
     bool reportOpen = false;
     std::string reportTargetType;
     long long reportTargetId = 0;
@@ -840,13 +858,6 @@ static int RunApp()
     std::string reportFeedback;
     bool reportFeedbackIsError = false;
     std::map<long long, int> myGameRatings;
-    ClientSettings clientSettings;
-    std::string settingsError;
-    if (!LoadClientSettings(clientSettings, settingsError))
-    {
-        pageStatus = "Settings could not be loaded: " + settingsError;
-        pageStatusIsError = true;
-    }
     auto saveClientSettings = [&]()
     {
         std::string error;
@@ -858,6 +869,22 @@ static int RunApp()
         }
         pageStatus = "Settings saved";
         pageStatusIsError = false;
+    };
+    auto setGraphicsQuality = [&](int quality)
+    {
+        const int requestedQuality = std::clamp(quality, 0, 2);
+        if (requestedQuality == clientSettings.graphicsQuality)
+            return;
+        if (!sunShadow.SetResolution(
+                shadowResolutionForQuality(requestedQuality)))
+        {
+            pageStatus =
+                "Could not apply shadow quality; the previous setting remains active.";
+            pageStatusIsError = true;
+            return;
+        }
+        clientSettings.graphicsQuality = requestedQuality;
+        saveClientSettings();
     };
 
     // --- In-game menu + chat (Roblox style) ---
@@ -3262,15 +3289,11 @@ static int RunApp()
                         const float musicRowY = menuSettingsRowY + 372.0f * ui;
                         if (inside(minusX, qualityRowY, controlW, controlH))
                         {
-                            clientSettings.graphicsQuality =
-                                std::clamp(clientSettings.graphicsQuality - 1, 0, 2);
-                            saveClientSettings();
+                            setGraphicsQuality(clientSettings.graphicsQuality - 1);
                         }
                         else if (inside(plusX, qualityRowY, controlW, controlH))
                         {
-                            clientSettings.graphicsQuality =
-                                std::clamp(clientSettings.graphicsQuality + 1, 0, 2);
-                            saveClientSettings();
+                            setGraphicsQuality(clientSettings.graphicsQuality + 1);
                         }
                         else if (inside(screenWidth - menuMargin - 120.0f * ui,
                                         effectsRowY, 120.0f * ui, controlH))
@@ -6361,7 +6384,7 @@ static int RunApp()
 
                     const char* qualityNames[] = {"Low", "Medium", "High"};
                     const float qualityRowY = menuSettingsRowY + 172.0f * ui;
-                    drawStepper("Graphics quality",
+                    drawStepper("Shadow quality",
                                 qualityNames[clientSettings.graphicsQuality],
                                 qualityRowY);
 
