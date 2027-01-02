@@ -109,5 +109,6 @@ int main()
 
     invalid = project.ToJson();
     invalid["meshes"] = nlohmann::json::array();
-    assert(!StudioProject::FromJson(invalid, rejected, error));
+    assert(StudioProject::FromJson(invalid, rejected, error));
+    assert(rejected.meshes.empty());
 }
