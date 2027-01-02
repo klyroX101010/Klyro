@@ -1,6 +1,8 @@
 #include "StudioGeometry.h"
 
+#ifndef KLYRO_STUDIO_GEOMETRY_NO_GLTF_IMPORT
 #include <cgltf.h>
+#endif
 #include <zlib.h>
 
 #include <algorithm>
@@ -289,6 +291,7 @@ bool NormalizeGeometry(std::vector<StudioMeshVertex>& vertices,
     return true;
 }
 
+#ifndef KLYRO_STUDIO_GEOMETRY_NO_GLTF_IMPORT
 void GenerateNormals(std::vector<StudioMeshVertex>& vertices,
                      const std::vector<std::uint32_t>& indices)
 {
@@ -313,7 +316,9 @@ void GenerateNormals(std::vector<StudioMeshVertex>& vertices,
             vertex.normal = glm::normalize(vertex.normal);
     }
 }
+#endif
 
+#ifndef KLYRO_STUDIO_GEOMETRY_NO_GLTF_IMPORT
 bool ParseNumericArray(std::string_view contents, std::size_t begin,
                        std::vector<double>& values, std::size_t maximum)
 {
@@ -611,6 +616,7 @@ bool ImportGltf(const std::filesystem::path& path, const std::string& contents,
         GenerateNormals(vertices, indices);
     return true;
 }
+#endif
 
 bool ParsePgmToken(const std::string& contents, std::size_t& offset,
                    std::string& token)
@@ -915,6 +921,7 @@ bool DecodeStudioMesh(const StudioMeshAsset& asset,
     return true;
 }
 
+#ifndef KLYRO_STUDIO_GEOMETRY_NO_GLTF_IMPORT
 bool ImportStudioMeshFile(const std::filesystem::path& path,
                           const std::string& name, StudioMeshAsset& asset,
                           StudioPart& part, std::string& error)
@@ -966,6 +973,7 @@ bool ImportStudioMeshFile(const std::filesystem::path& path,
     part = std::move(imported);
     return true;
 }
+#endif
 
 bool CreateStudioSolidResult(StudioSolidOperation operation,
                              const StudioPart& first, const StudioPart& second,

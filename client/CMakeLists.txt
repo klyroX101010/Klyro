@@ -203,6 +203,7 @@ add_test(NAME klyro-combat-state-test COMMAND klyro-combat-state-test)
 
 add_executable(klyro-script-test
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/klyro_script_test.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Rendering/CgltfImplementation.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/KlyroScript.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/StudioGeometry.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/StudioFeatures.cpp"
@@ -222,6 +223,7 @@ add_test(NAME klyro-script-test COMMAND klyro-script-test)
 
 add_executable(klyro-studio-plugin-test
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/studio_plugin_test.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Rendering/CgltfImplementation.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/StudioPlugin.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/KlyroScript.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/StudioGeometry.cpp"
@@ -251,6 +253,7 @@ add_test(NAME klyro-studio-history-test COMMAND klyro-studio-history-test)
 
 add_executable(klyro-studio-geometry-test
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/studio_geometry_test.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Rendering/CgltfImplementation.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/StudioGeometry.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/StudioFeatures.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/StudioProject.cpp"
@@ -269,6 +272,7 @@ add_test(NAME klyro-studio-geometry-test COMMAND klyro-studio-geometry-test)
 
 add_executable(klyro-studio-features-test
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/studio_features_test.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Rendering/CgltfImplementation.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/StudioGeometry.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/StudioFeatures.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Studio/StudioProject.cpp"

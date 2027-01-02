@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(nlohmann_json REQUIRED)
 find_package(SQLite3 REQUIRED)
 find_package(OpenSSL REQUIRED)
+find_package(ZLIB REQUIRED)
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(HTTPLIB REQUIRED IMPORTED_TARGET cpp-httplib)
@@ -44,12 +45,17 @@ target_include_directories(klyro-backend SYSTEM PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../client/src/Studio"
     "${GLM_INCLUDE_DIR}"
 )
+set_source_files_properties(
+    "${CMAKE_CURRENT_SOURCE_DIR}/../client/src/Studio/StudioGeometry.cpp"
+    PROPERTIES COMPILE_DEFINITIONS KLYRO_STUDIO_GEOMETRY_NO_GLTF_IMPORT
+)
 target_link_libraries(klyro-backend
     PRIVATE
     nlohmann_json::nlohmann_json
     SQLite::SQLite3
     OpenSSL::Crypto
     OpenSSL::SSL
+    ZLIB::ZLIB
     Threads::Threads
     PkgConfig::HTTPLIB
 )
