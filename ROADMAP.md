@@ -48,7 +48,7 @@ Klyro has these parts today:
 | Area | What exists | Main gap |
 |---|---|---|
 | Backend | C++20 REST API, native Linux installer, SQLite/PostgreSQL storage, Railway site | One API process per installed service; no production load-capacity evidence |
-| Desktop client | Windows OpenGL client, first-person controls, UI pages, Studio, play test | Windows only, no physics engine, no animation system |
+| Desktop client | Windows OpenGL client, first-person controls, UI pages, Studio, play test, branded startup splash, genre-aware Discover artwork | Windows only, no physics engine, no animation system |
 | Multiplayer | Shared rooms over Server-Sent Events (the server pushes updates), sync endpoint, proximity chat | Clients send their own positions; the server only rejects some moves |
 | Scripting | KlyroScript: small, bounded, non-Turing-complete command set | No functions with return values, no client scripts, no data stores |
 | Studio | Parts, spawns, hazards, multi-select, grid snap, materials, textures, prefabs, undo/redo, local and cloud projects | No terrain, meshes, animation, GUI editor, team editing |
@@ -60,7 +60,8 @@ Klyro has these parts today:
 
 ## Progress
 
-Last updated: 2027-01-01, branch `freebuff/2aa8b75e4f8723e2982ba828`.
+Last updated: 2027-01-02, branch `klyrox101010-complete-phase-one`
+(PR [#81](https://github.com/klyroX101010/Klyro/pull/81)).
 
 Percent numbers are rough estimates of the work items in this file. Update this
 section when a milestone or phase item is done.
@@ -80,7 +81,7 @@ None yet. M0 is the current target.
 | 2. Server-authoritative game servers | Partly | ~10% | Room join and leave, position sync endpoint, server checks on some moves (`GameLogic.*`), ray cast (`Raycast.h`), proximity chat, UltimateAntiCheat integration, crash log | Server tick loop, server-owned movement and physics, prediction and correction, room scheduler |
 | 3. Real scripting language | Partly | ~10% | KlyroScript command set with limits (`KlyroScript.*`), unit tests (`client/tests/klyro_script_test.cpp`), script docs in `README.md` | Full Lua-style language, sandbox, server and client scripts, data stores, debugger |
 | 4. Studio depth | Partly | ~25% | Parts, spawns, hazards, multi-select, grid snap, materials, textures, prefabs, undo/redo (`StudioEditor.h`, `StudioHistory.*`), local and cloud projects (`StudioProject.*`), play test, Studio docs in `README.md` | Terrain, mesh import, solid modeling, animation editor, GUI editor, Team Create, version history, plugins |
-| 5. Platforms | Partly | ~5% | Windows desktop client with OpenGL, first-person controls, UI pages, welcome intro (`WelcomeAnimation.h`), settings, auth session store | Web player, macOS, Linux, phone apps, controller and touch input, voice chat |
+| 5. Platforms | Partly | ~5% | Windows desktop client with OpenGL, first-person controls, UI pages, branded startup splash and genre-aware Discover artwork (`client/src/Core/main.cpp`), welcome intro (`WelcomeAnimation.h`), settings, auth session store | Web player, macOS, Linux, phone apps, controller and touch input, voice chat |
 | 6. Economy and real money | Partly | ~10% | Coins, play rewards, marketplace catalog and UI (`MarketPlace.h`), game passes (speed, jump), avatar color | Ledger, paid currency, real checkout, payouts, UGC marketplace, fraud tools |
 | 7. Discovery and growth | Not started | ~0% | No recommendation, search, or creator analytics. The admin console exists but is not a creator dashboard | Recommendation, search, creator analytics, dashboard, ads, localization |
 | 8. Trust, safety, compliance | Partly | ~30% | Reports, moderation, sanctions, bans, Klyro Captcha (`Captcha*`), bot detection (`AgentIdentity.*`), AI detections (`AiDetections.*`), edge sensor (`EdgeSensor.*`), decoys (`Decoys.*`), response actions and WAF (`ResponseActions.*`), admin console, docs in `docs/` | Age checks, chat filter for young players, appeals, two-factor sign-in, data export and delete, independent audit, legal review |
@@ -122,7 +123,7 @@ point.
 | Studio editor and projects | `client/src/Studio/StudioEditor.h`, `StudioProject.*`, `StudioHistory.*` | 4 |
 | KlyroScript | `client/src/Studio/KlyroScript.*` | 3 |
 | Client rendering | `client/src/Rendering/`, `client/assets/Shaders/` | 5, 10 |
-| Client UI and intro | `client/src/UI/` | 5, 11 |
+| Client UI and startup experience | `client/src/Core/main.cpp`, `client/src/UI/` | 5, 11 |
 | Client networking | `client/src/Net/` | 2, 5 |
 | Client tests | `client/tests/` | 9 |
 
@@ -522,8 +523,10 @@ join the same rooms with the same account and progress.
 **Depends on:** Phase 2 (stable network protocol), Phase 4 (stable asset
 format).
 
-**Progress today:** Partly, about 5%. A Windows OpenGL client exists. There
-is no web, macOS, Linux, or phone build.
+**Progress today:** Partly, about 5%. A Windows OpenGL client exists with a
+branded splash during startup and deterministic, genre-aware vector artwork
+for Discover game cards (merged in [PR #81](https://github.com/klyroX101010/Klyro/pull/81)).
+There is no web, macOS, Linux, or phone build.
 
 ### Work items
 - A web player on WebGL 2, then WebGPU where available. Share the asset format

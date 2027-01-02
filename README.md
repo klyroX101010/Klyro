@@ -7,6 +7,7 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - User registration and secure token-based login
 - User profiles, admin roles, and per-area permissions
 - Game creation, discovery, visits, and server assignment
+- Discover cards use deterministic, genre-aware vector cover art
 - Shared server-backed game rooms with live multiplayer avatar presence, push room updates over Server-Sent Events, proximity chat, and server-side KlyroScript game logic that runs startup scripts, `after`/`every` timers, touch/use/join/leave callbacks, gameplay effects, and round resets and broadcasts the shared scene
 - Asset moderation, inventory, purchasing, and balances
 - Friend requests and friendships
@@ -42,7 +43,7 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - Calibri-compatible Carlito UI font bundled with the desktop client
 - Windows builds launch directly into the GUI without a command prompt window
 - Windows artifacts include a portable folder and a native, self-contained `Klyro-Setup.exe` installer
-- Installed Windows clients check GitHub Releases at startup and show a branded progress window while downloading updates
+- Installed Windows clients check GitHub Releases at startup and show a branded progress window while downloading updates, then display a Klyro splash during graphics and API initialization
 - Pull requests build the Windows client; semantic releases reuse that build workflow to produce Windows release assets without a duplicate push-triggered build
 - GitHub Actions build and test the backend natively on Linux, publish an installable Linux release bundle, and use vcpkg binary and download caches plus optional ccache for the Windows client
 - CMake builds for the backend and Windows client
