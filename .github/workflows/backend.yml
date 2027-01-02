@@ -41,8 +41,16 @@ jobs:
       - name: Package native Linux release
         run: |
           set -euo pipefail
-          mkdir -p update-bundle update-assets
+          mkdir -p update-bundle/lib update-assets
           cp build/server/klyro-backend update-bundle/
+          httplib_library="$(ldd build/server/klyro-backend | awk '$1 ~ /^libcpp-httplib\.so/ && $2 == "=>" {print $3; exit}')"
+          test -n "$httplib_library" && test -f "$httplib_library"
+          install -m 0644 "$httplib_library" "update-bundle/lib/$(basename "$httplib_library")"
+          LD_LIBRARY_PATH="$PWD/update-bundle/lib" ldd -r build/server/klyro-backend > "$RUNNER_TEMP/klyro-backend-ldd.txt"
+          if grep -Eq 'not found|undefined symbol:' "$RUNNER_TEMP/klyro-backend-ldd.txt"; then
+            cat "$RUNNER_TEMP/klyro-backend-ldd.txt"
+            exit 1
+          fi
           cp -R server/web update-bundle/
           cp -R server/migrations update-bundle/
           cp -R server/migrations_postgres update-bundle/
@@ -50,13 +58,14 @@ jobs:
           cp server/install.sh update-bundle/
           printf '%s\n' "${GITHUB_SHA}" > update-bundle/klyro-commit
           tar -C update-bundle -cf update-assets/klyro-server-linux-x64.tar \
-            klyro-backend install.sh klyro-commit web migrations migrations_postgres systemd
+            klyro-backend install.sh klyro-commit lib web migrations migrations_postgres systemd
           cd update-assets
           sha256sum klyro-server-linux-x64.tar > klyro-server-linux-x64.tar.sha256
           printf '%s\n' "${GITHUB_SHA}" > klyro-server-commit.txt
           sha256sum --check klyro-server-linux-x64.tar.sha256
           tar -tf klyro-server-linux-x64.tar > archive-contents.txt
           grep -Fxq 'install.sh' archive-contents.txt
+          grep -Fq 'lib/libcpp-httplib.so.' archive-contents.txt
           grep -Fxq 'systemd/klyro.service' archive-contents.txt
           rm archive-contents.txt
       - name: Upload native release bundle
