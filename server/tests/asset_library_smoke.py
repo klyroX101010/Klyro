@@ -144,24 +144,33 @@ with tempfile.TemporaryDirectory(prefix="klyro-assets-test-") as data_dir:
         )
         assert status == 400, (status, bad_mesh)
 
+        vertex_records = [
+            (0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0),
+            (0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0),
+        ]
+        canonical_mesh = b"".join(struct.pack("<8f", *vertex)
+                                  for vertex in vertex_records)
+        canonical_mesh += struct.pack("<3I", 0, 1, 2)
+        payload = zlib.compress(canonical_mesh)
+        digest = hashlib.sha256(payload).hexdigest()
+
         status, created = json_request(
             base, "/api/v1/assets", "POST",
-            {"name": "Opaque mesh", "description": "mesh payload",
+            {"name": "Triangle mesh", "description": "mesh payload",
              "assetType": "mesh", "sourceFormat": "glTF",
              "mimeType": "application/vnd.klyro.mesh",
              "metadata": {"payloadEncoding": "zlib+base64",
-                          "uncompressedSizeBytes": 108,
+                          "uncompressedSizeBytes": len(canonical_mesh),
                           "vertexCount": 3, "indexCount": 3}},
             owner_token,
         )
         assert status == 201 and created["assetId"] == str(created["id"]), (status, created)
         asset_id = created["id"]
-        payload = b"opaque compressed mesh payload\x00\x01"
         status, uploaded = bytes_request(
             base, "/api/v1/assets/{}/upload".format(asset_id),
             payload, owner_token,
         )
-        digest = hashlib.sha256(payload).hexdigest()
         assert status == 200 and uploaded["sha256"] == digest, (status, uploaded)
         assert uploaded["sizeBytes"] == len(payload)
 
@@ -237,7 +246,7 @@ with tempfile.TemporaryDirectory(prefix="klyro-assets-test-") as data_dir:
                 "sizeBytes": len(payload), "sha256": digest,
                 "metadata": {
                     "payloadEncoding": "zlib+base64",
-                    "uncompressedSizeBytes": 108,
+                    "uncompressedSizeBytes": len(canonical_mesh),
                     "vertexCount": 3, "indexCount": 3,
                 },
                 "payload": base64.b64encode(payload).decode(),
@@ -279,16 +288,8 @@ with tempfile.TemporaryDirectory(prefix="klyro-assets-test-") as data_dir:
         )
         assert status == 400, status
 
-        vertex_records = [
-            (0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0),
-            (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0),
-            (0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0),
-        ]
-        canonical_mesh = b"".join(struct.pack("<8f", *vertex)
-                                  for vertex in vertex_records)
-        canonical_mesh += struct.pack("<3I", 0, 1, 2)
-        compressed_mesh = zlib.compress(canonical_mesh)
-        mesh_hash = hashlib.sha256(compressed_mesh).hexdigest()
+        compressed_mesh = payload
+        mesh_hash = digest
         mesh_asset_id = "local-sha256-" + mesh_hash
         valid_project = {
             "version": 1, "name": "Reusable mesh", "description": "",
