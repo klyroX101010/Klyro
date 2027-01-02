@@ -257,6 +257,10 @@ static int RunApp()
     {
         return -1;
     }
+    glViewport(0, 0, window.GetWidth(), window.GetHeight());
+    glClearColor(ui::bg.r, ui::bg.g, ui::bg.b, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    window.SwapBuffers();
 
     const std::string assetDir = ResolveAssetDir();
     if (assetDir.empty())
@@ -288,6 +292,43 @@ static int RunApp()
     {
         return -1;
     }
+    auto drawStartupSplash = [&](const char* status)
+    {
+        const int width = window.GetWidth();
+        const int height = window.GetHeight();
+        if (width <= 0 || height <= 0)
+        {
+            window.PollEvents();
+            return;
+        }
+        const float scale = std::max(0.7f, static_cast<float>(height) / 720.0f);
+        const float centerX = static_cast<float>(width) * 0.5f;
+        const float centerY = static_cast<float>(height) * 0.5f;
+
+        glViewport(0, 0, width, height);
+        glClearColor(ui::bg.r, ui::bg.g, ui::bg.b, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        hud.SetVerticalOffset(0.0f);
+        hud.Begin(width, height);
+        hud.Rect(centerX - 28.0f * scale, centerY - 94.0f * scale,
+                 56.0f * scale, 56.0f * scale, ui::accent, 1.0f, 16.0f * scale);
+        hud.DrawTextCentered("K", centerX, centerY - 79.0f * scale,
+                             38.0f * scale, ui::text);
+        hud.DrawTextCentered("KLYRO", centerX, centerY - 12.0f * scale,
+                             22.0f * scale, ui::text);
+        hud.DrawTextCentered(status, centerX, centerY + 19.0f * scale,
+                             12.0f * scale, ui::muted);
+        const float progressWidth = 180.0f * scale;
+        hud.Rect(centerX - progressWidth * 0.5f, centerY + 43.0f * scale,
+                 progressWidth, 4.0f * scale, ui::border, 1.0f, 2.0f * scale);
+        hud.Rect(centerX - progressWidth * 0.5f, centerY + 43.0f * scale,
+                 progressWidth * 0.34f, 4.0f * scale, ui::accent, 1.0f,
+                 2.0f * scale);
+        hud.End();
+        window.SwapBuffers();
+        window.PollEvents();
+    };
+    drawStartupSplash("Preparing your experience...");
 
     // 4096 x 4096 depth texture covering 100 x 100 units around the player.
     // On a weaker graphics card, try 2048.
@@ -475,6 +516,7 @@ static int RunApp()
     window.SetCursorCaptured(false);
     glEnable(GL_DEPTH_TEST);
 
+    drawStartupSplash("Connecting to Klyro...");
     CombatState combatState;
     glm::vec3 combatSpawnPosition{0.0f, 0.0f, 9.0f};
     float hazardDamageCooldown = 0.0f;
@@ -7023,6 +7065,79 @@ static int RunApp()
                     }
                     return std::string("?");
                 };
+                auto drawGameArtwork = [&](const KlyroGame& game, float x, float y,
+                                            float width, float height,
+                                            const glm::vec3& tint, float radius)
+                {
+                    unsigned int seed = static_cast<unsigned int>(game.id);
+                    for (unsigned char c : game.name)
+                        seed = seed * 33u + c;
+
+                    const glm::vec3 deep(tint.r * 0.30f, tint.g * 0.34f,
+                                         tint.b * 0.44f);
+                    const glm::vec3 highlight(
+                        std::min(1.0f, tint.r * 1.28f + 0.12f),
+                        std::min(1.0f, tint.g * 1.22f + 0.10f),
+                        std::min(1.0f, tint.b * 1.12f + 0.08f));
+                    hud.Rect(x, y, width, height, tint, 1.0f, radius);
+                    hud.Rect(x, y + height * 0.66f, width, height * 0.34f,
+                             deep, 0.86f, radius);
+
+                    const float sunSize = std::min(width, height) * 0.19f;
+                    const float sunX = x + width *
+                        (0.60f + static_cast<float>(seed % 8u) * 0.02f);
+                    hud.Rect(sunX, y + height * 0.16f, sunSize, sunSize,
+                             highlight, 0.88f, sunSize * 0.5f);
+
+                    const std::string genre = lowerAscii(game.genre);
+                    const bool blockyWorld =
+                        genre.find("block") != std::string::npos ||
+                        genre.find("sandbox") != std::string::npos;
+                    if (blockyWorld)
+                    {
+                        for (int i = 0; i < 4; ++i)
+                        {
+                            const unsigned int variation = (seed >> (i * 3)) & 3u;
+                            const float blockWidth = width * (0.11f + 0.025f * variation);
+                            const float blockHeight =
+                                height * (0.16f + 0.055f * ((variation + i) % 4u));
+                            const float blockX = x + width * (0.07f + 0.21f * i);
+                            const float blockY = y + height * 0.67f - blockHeight;
+                            const glm::vec3 blockColor =
+                                i % 2 == 0 ? highlight : tint;
+                            hud.Rect(blockX, blockY, blockWidth, blockHeight,
+                                     blockColor, 0.82f, radius * 0.20f);
+                            hud.Rect(blockX + blockWidth * 0.14f,
+                                     blockY + blockHeight * 0.18f,
+                                     blockWidth * 0.18f, blockHeight * 0.16f,
+                                     ui::text, 0.58f, radius * 0.08f);
+                        }
+                    }
+                    else
+                    {
+                        for (int i = 0; i < 3; ++i)
+                        {
+                            const float hillWidth = width * (0.38f + i * 0.03f);
+                            const float hillHeight =
+                                height * (0.13f + ((seed >> (i * 2)) & 3u) * 0.035f);
+                            const float hillX = x + width * (0.02f + i * 0.27f);
+                            hud.Rect(hillX, y + height * 0.67f - hillHeight,
+                                     hillWidth, hillHeight, i == 1 ? highlight : tint,
+                                     0.72f, radius * 0.45f);
+                        }
+                    }
+
+                    const float badgeSize = std::min(width, height) * 0.29f;
+                    const float badgeX = x + width - badgeSize - 7.0f * ui;
+                    const float badgeY = y + 7.0f * ui;
+                    hud.Rect(badgeX, badgeY, badgeSize, badgeSize, deep,
+                             0.82f, badgeSize * 0.28f);
+                    hud.DrawTextCentered(initialFor(game.name),
+                                         badgeX + badgeSize * 0.5f,
+                                         badgeY + badgeSize * 0.5f -
+                                             badgeSize * 0.28f,
+                                         badgeSize * 0.60f, ui::text, 0.94f);
+                };
 
                 // ---- Discover header ----
                 hud.DrawText("Discover", cardStartX, discoverTitleY,
@@ -7088,21 +7203,10 @@ static int RunApp()
                              contentWidth * 0.55f - 17.0f * ui,
                              discoverHeroHeight - 2.0f * ui, heroTint, 0.09f,
                              15.0f * ui);
-                    hud.Rect(discoverHeroArtX, discoverHeroY + 12.0f * ui,
-                             discoverHeroArtSize, discoverHeroArtSize, heroTint,
-                             1.0f, 13.0f * ui);
-                    hud.Rect(discoverHeroArtX + discoverHeroArtSize * 0.44f,
-                             discoverHeroY + 12.0f * ui + discoverHeroArtSize * 0.44f,
-                             discoverHeroArtSize * 0.56f - 2.0f * ui,
-                             discoverHeroArtSize * 0.56f - 2.0f * ui,
-                             glm::vec3(heroTint.r * 0.52f, heroTint.g * 0.52f,
-                                       heroTint.b * 0.56f),
-                             0.55f, 12.0f * ui);
-                    hud.DrawTextCentered(initialFor(hero.name),
-                        discoverHeroArtX + discoverHeroArtSize * 0.5f,
-                        discoverHeroY + 12.0f * ui +
-                            discoverHeroArtSize * 0.5f - 36.0f * ui,
-                        52.0f * ui, glm::vec3(1.0f), 0.92f);
+                    drawGameArtwork(hero, discoverHeroArtX,
+                                    discoverHeroY + 12.0f * ui,
+                                    discoverHeroArtSize, discoverHeroArtSize,
+                                    heroTint, 13.0f * ui);
 
                     const float heroTextWidth = std::max(160.0f * ui,
                         discoverHeroArtX - cardStartX - 48.0f * ui);
@@ -7202,16 +7306,8 @@ static int RunApp()
                     const float thumbY = y + 8.0f * ui;
                     const float thumbW = discoverCardWidth - 16.0f * ui;
                     const float thumbH = discoverThumbHeight - 6.0f * ui;
-                    hud.Rect(thumbX, thumbY, thumbW, thumbH, tint, 1.0f, 9.0f * ui);
-                    hud.Rect(thumbX, thumbY + thumbH * 0.52f, thumbW,
-                             thumbH * 0.48f,
-                             glm::vec3(tint.r * 0.50f, tint.g * 0.50f,
-                                       tint.b * 0.56f),
-                             0.55f, 9.0f * ui);
-                    hud.DrawTextCentered(initialFor(game.name),
-                                         thumbX + thumbW * 0.5f,
-                                         thumbY + thumbH * 0.5f - 22.0f * ui,
-                                         40.0f * ui, glm::vec3(1.0f), 0.88f);
+                    drawGameArtwork(game, thumbX, thumbY, thumbW, thumbH,
+                                    tint, 9.0f * ui);
                     ui::Badge(hud, game.genre, thumbX + 8.0f * ui,
                               thumbY + 8.0f * ui, glm::vec3(0.03f, 0.04f, 0.06f),
                               ui::text, 9.5f * ui, 17.0f * ui, 7.0f * ui);
