@@ -69,6 +69,70 @@ glm::mat4 ShadowMap::Update(const glm::vec3& center, const glm::vec3& toSun) con
     return projection * view;
 }
 
+bool ShadowMap::SetResolution(int size)
+{
+    if (size < 512 || size > 8192)
+    {
+        std::cerr << "Unsupported shadow map resolution: " << size << '\n';
+        return false;
+    }
+    if (size == m_Size)
+        return true;
+
+    unsigned int depth = 0;
+    unsigned int fbo = 0;
+    glGenTextures(1, &depth);
+    if (depth == 0)
+    {
+        std::cerr << "Could not allocate shadow map texture\n";
+        return false;
+    }
+
+    glBindTexture(GL_TEXTURE_2D, depth);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, size, size, 0,
+                 GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+    const float border[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, border);
+
+    glGenFramebuffers(1, &fbo);
+    if (fbo == 0)
+    {
+        glDeleteTextures(1, &depth);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        std::cerr << "Could not allocate shadow map framebuffer\n";
+        return false;
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                           GL_TEXTURE_2D, depth, 0);
+    glDrawBuffer(GL_NONE);
+    glReadBuffer(GL_NONE);
+    const bool complete =
+        glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    if (!complete)
+    {
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteTextures(1, &depth);
+        std::cerr << "Shadow map framebuffer is incomplete at resolution "
+                  << size << '\n';
+        return false;
+    }
+
+    glDeleteFramebuffers(1, &m_Fbo);
+    glDeleteTextures(1, &m_Depth);
+    m_Fbo = fbo;
+    m_Depth = depth;
+    m_Size = size;
+    return true;
+}
+
 void ShadowMap::BeginPass() const
 {
     glBindFramebuffer(GL_FRAMEBUFFER, m_Fbo);

@@ -7,6 +7,7 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - User registration and secure token-based login
 - User profiles, admin roles, and per-area permissions
 - Game creation, discovery, visits, and server assignment
+- Discover cards use deterministic, genre-aware vector cover art
 - Shared server-backed game rooms with live multiplayer avatar presence, push room updates over Server-Sent Events, proximity chat, and server-side KlyroScript game logic that runs startup scripts, `after`/`every` timers, touch/use/join/leave callbacks, gameplay effects, and round resets and broadcasts the shared scene
 - Asset moderation, inventory, purchasing, and balances
 - Friend requests and friendships
@@ -18,7 +19,7 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
   and libpq/PostgreSQL production persistence
 - PostgreSQL migrations, connection pooling, Redis room state, staged cutover
   tooling, multi-instance health/metrics, S3-compatible assets, and signed links
-- OpenGL 3D desktop client with first-person controls
+- OpenGL 3D desktop client with first-person controls and Low/Medium/High shadow quality
 - Integrated 3D Studio editor with multi-select, grouping, grid snap, axis rotations, reusable prefab groups, materials, textures, local/cloud projects, and play-testing
 - KlyroScript, a bounded Lua-inspired language for building and changing scene parts, handling player events, and changing coins, health, teams, teleports, and rounds
 - Roblox-style Klyro homepage with navigation, sidebar, recommended game cards, search, genre filter, Popular/New/Top rated sorting, and click-to-launch games
@@ -42,7 +43,7 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - Calibri-compatible Carlito UI font bundled with the desktop client
 - Windows builds launch directly into the GUI without a command prompt window
 - Windows artifacts include a portable folder and a native, self-contained `Klyro-Setup.exe` installer
-- Installed Windows clients check GitHub Releases at startup and show a branded progress window while downloading updates
+- Installed Windows clients check GitHub Releases at startup and show a branded progress window while downloading updates, then display a Klyro splash during graphics and API initialization
 - Pull requests build the Windows client; semantic releases reuse that build workflow to produce Windows release assets without a duplicate push-triggered build
 - GitHub Actions build and test the backend natively on Linux, publish an installable Linux release bundle, and use vcpkg binary and download caches plus optional ccache for the Windows client
 - CMake builds for the backend and Windows client
@@ -579,8 +580,9 @@ statement count are bounded. Local play test callbacks change only the local
 preview.
 
 The client **Settings** page stores camera sensitivity, field of view,
-shift-lock preference, and movement/jump/sprint key bindings in the user's
-settings directory. These controls are local to the client.
+shift-lock preference, shadow quality, and movement/jump/sprint key bindings
+in the user's settings directory. Low, Medium, and High use 1024, 2048, and
+4096 pixel shadow maps, respectively. These controls are local to the client.
 
 ## Native Linux server install
 

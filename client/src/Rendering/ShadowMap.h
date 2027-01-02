@@ -19,6 +19,7 @@ public:
     // turns the world positions into the suns view
     glm::mat4 Update(const glm::vec3& center, const glm::vec3& toSun) const;
 
+    bool SetResolution(int size);
     void BeginPass() const;                       // start drawing into the shadow map
     void EndPass(int width, int height) const;    // go back to the screen
     void BindTexture(unsigned int unit) const;
