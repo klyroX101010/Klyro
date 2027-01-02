@@ -26,16 +26,16 @@ firewall. Caddy obtains and renews TLS certificates automatically; the backend
 stays restricted to localhost.
 The release bundle includes the matching cpp-httplib shared library so it does
 not depend on the distribution's potentially different library ABI.
-The installed `klyro` command displays a status dashboard and manages service
-operations:
+Run `klyro` in an interactive terminal to open the full-screen console. Use the
+arrow keys (or `j`/`k`) to navigate, Enter to perform an action, and `q` to
+quit. The menu provides health checks, service controls, logs, Caddy HTTPS
+setup, release updates, and rollback. For scripts and non-interactive shells,
+`klyro status` prints a text snapshot.
 
 ```bash
 klyro
-klyro health
-klyro logs
-klyro restart
-klyro update
-klyro rollback
+klyro status
+klyro help
 ```
 
 Check `klyro logs caddy` if HTTPS is not yet available; certificate issuance

@@ -34,6 +34,8 @@ jobs:
         run: bash -n server/install.sh
       - name: Check Klyro CLI syntax
         run: bash -n server/bin/klyro
+      - name: Test interactive Klyro dashboard
+        run: python3 server/tests/klyro_tui_smoke.py
       - name: Configure
         run: cmake -S server -B build/server -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_C_COMPILER_LAUNCHER=ccache
       - name: Build
