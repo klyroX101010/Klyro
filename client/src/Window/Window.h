@@ -2,6 +2,7 @@
 
 #include <glm/glm.hpp>
 #include <string>
+#include <vector>
 
 struct GLFWwindow;
 
@@ -27,6 +28,7 @@ public:
     glm::vec2 GetMousePosition() const;
     void AppendTypedText(unsigned int codepoint);
     std::string ConsumeTypedText();
+    std::vector<std::string> ConsumeDroppedFiles();
     void SetClipboard(const std::string& text);
     std::string GetClipboard() const;
 
@@ -42,6 +44,7 @@ private:
     bool m_FirstMouse = true;
     float m_ScrollDelta = 0.0f;
     std::string m_TypedText;
+    std::vector<std::string> m_DroppedFiles;
 #ifdef _WIN32
     unsigned long long m_LastChromeClick = 0;
 #endif

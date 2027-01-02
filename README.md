@@ -230,8 +230,8 @@ release branch with pull requests and the validation check.
 | Captcha compatibility | `GET /api/pow/challenge`, `POST /api/verify`, `POST /api/score`, `POST /api/token/verify`, `POST /siteverify`, `POST /turnstile/v0/siteverify`, `POST /recaptcha/api/siteverify`, widget script aliases `GET /turnstile/v0/api.js`, `GET /1/api.js`, `GET /recaptcha/api.js` |
 | Users | `GET /api/v1/users`, `GET/PATCH /api/v1/users/:id`, `GET /api/v1/users/me` |
 | Games | `GET/POST /api/v1/games`, `GET/PATCH/DELETE /api/v1/games/:id`, `GET /api/v1/games/code/:code`, `GET /game/:code`, `POST /api/v1/games/:id/visit`, `POST /api/v1/games/:id/join`, `POST /api/v1/games/:id/sync`, `POST /api/v1/games/:id/use`, `POST /api/v1/games/:id/leave`, `GET /api/v1/games/:id/events` |
-| Studio projects | `GET/PUT /api/v1/games/:id/project` |
-| Assets | `GET/POST /api/v1/assets`, `POST /api/v1/assets/:id/upload`, `POST /api/v1/assets/:id/purchase`, `GET /assets/:key` |
+| Studio projects and collaboration | `GET/PUT /api/v1/games/:id/project`, `GET /api/v1/games/:id/versions`, `POST /api/v1/games/:id/versions/:version/restore`, `GET/POST /api/v1/games/:id/collaboration`, `POST /api/v1/games/:id/collaboration/leave`, `POST /api/v1/games/:id/collaboration/locks`, `POST /api/v1/games/:id/collaboration/locks/release`, `POST /api/v1/games/:id/collaborators`, `DELETE /api/v1/games/:id/collaborators/:userId` |
+| Assets | `GET/POST /api/v1/assets`, `GET /api/v1/assets/library`, `POST /api/v1/assets/:id/upload`, `GET /api/v1/assets/:id/content`, `GET /api/v1/assets/:id/upload-url`, `GET /api/v1/assets/:id/download-url`, `POST /api/v1/assets/:id/purchase`, `GET /assets/:key` |
 | Friends | `GET /api/v1/friends`, `GET /api/v1/friends/requests`, `POST /api/v1/friends/:id`, `POST /api/v1/friends/:id/accept` |
 | Groups | `GET/POST /api/v1/groups`, `POST /api/v1/groups/:id/join` |
 | Messages | `GET/POST /api/v1/messages` |
@@ -385,6 +385,77 @@ Explorer labels grouped parts. Project files are saved under
 server-hosted Studio game; **LOAD CLOUD** reloads its saved scene. Use **CREATE
 > MY GAMES > EDIT** to open an owned published Studio project.
 
+**Terrain tools** opens a 32-unit square terrain editor with a 33 x 33 height
+grid and 32 x 32 paint cells. Select Raise, Lower, or Paint, then click the
+terrain in the 3D view; the brush has a fixed radius and bounded height range.
+Water toggles a flat water surface at height zero. Drop a PGM P2/P5 height map
+into Studio to import it, or use **Export height map** to write
+`Documents/KlyroStudio/terrain-heightmap.pgm`. Height-map imports are limited
+to 8 MiB and 2..129 pixels per side, then resampled to Studio's grid.
+
+Drop a `.gltf`, `.glb`, or ASCII `.fbx` file into Studio to import a mesh as a
+scene part. Imports are limited to 8 MiB, 100,000 vertices, and 100,000
+triangles; glTF buffers must be embedded (external buffer files are rejected).
+Only ASCII FBX is supported. Mesh geometry is normalized, zlib-compressed,
+size-limited, checksummed, and saved inside the project; the source file path
+is not retained. Mesh assets render in Studio and local play tests.
+
+Select exactly two unrotated box parts to use **Union**, **Subtract**, or
+**Intersect** in Properties. The result is a mesh generated on a bounded
+16-step-per-longest-axis voxel grid; rotated operands and non-overlapping
+intersections are rejected. Terrain edits, imported meshes, and solid-modeling
+results are included in Ctrl+Z/Y history and project save/load.
+Published places support Team Create. The **Team** toolbar action exchanges
+presence and 3D cursor updates; presence expires after 60 seconds without a
+heartbeat. Select a part and choose **Lock selected part** to hold a 30-second
+lease, renewed while the editor is active. The server rejects edits to a part
+locked by another editor and rejects stale project revisions instead of
+overwriting another editor's save. Owner-managed collaborators can be granted
+`viewer` or `editor` permission with
+`POST /api/v1/games/:id/collaborators` and
+`{"userId": 123, "permission": "editor"}`; only editors may save, lock, or
+restore versions. Private places are visible to explicitly added collaborators.
+
+Each cloud save creates a restorable version. **History** lists the newest
+versions and restoring one creates a new revision. Project saves accept an
+`expectedRevision` integer from the preceding cloud load/save; mismatches return
+HTTP 409. Each project is limited to 512 KiB and retains its latest 50 versions.
+The Studio automatically reloads another editor's save when the local scene is
+clean; if there are unsaved local edits, choose **Reload cloud** explicitly.
+The **Plugins** manager reads version-1 `.klyro-plugin.json` manifests from
+`Documents/KlyroStudio/Plugins`. A manifest declares a stable ID, name/version,
+description, requested capabilities, and a KlyroScript body. The manager lists
+each requested capability and asks for explicit approval before a plugin can
+run; changing any manifest content invalidates its saved approval. Available
+capabilities are `scene.read`, `scene.edit`, and `studio.output`. Plugins run
+only in the bounded KlyroScript interpreter; native libraries, arbitrary
+executables, filesystem access, and network access are not supported. The
+manager can write a sample manifest to demonstrate the flow. Approvals are
+stored in `Documents/KlyroStudio/plugin-permissions.json`.
+
+The **Asset library** lists the signed-in creator's uploads and assets in their
+inventory, plus free approved listings. **Publish project** uploads the current
+project as a reusable `studio-project` asset; new submissions remain pending
+moderation. Project assets can be opened from the library, and other asset IDs
+can be copied for geometry/import integrations. Asset metadata is format
+neutral (`assetType`, `sourceFormat`, MIME type, size, SHA-256, JSON metadata)
+and uploaded payloads are opaque. The API limits payloads to 25 MiB and accepts
+only its supported inert JSON, mesh, glTF, image, audio, or octet-stream MIME
+types. Only creators, inventory owners, and users of free approved assets can
+retrieve stored payloads; local stored content is integrity-checked before
+delivery. For `mesh` assets, `sourceFormat` is `glTF`, `FBX`, or `CSG`,
+`mimeType` is `application/vnd.klyro.mesh`, and `metadata` must include
+`payloadEncoding: "zlib+base64"`, `uncompressedSizeBytes`, `vertexCount`, and
+`indexCount`. The stored/uploaded body is the base64-decoded zlib stream;
+`sizeBytes` and `sha256` describe those stored bytes. The library's string
+`assetId` is the project reference (decimal for a shared asset or
+`local-sha256-<digest>` for an unuploaded local mesh); numeric `id` is only for
+REST path calls. A project upload is rejected if a part's non-empty `meshName`
+does not match a mesh in its `meshes` array.
+The desktop Studio publisher currently uploads through the server's local asset
+store; deployments using the S3 signed-URL provider need an external upload
+adapter and cannot use Studio's one-click publish/retrieve flow yet.
+
 **PLAY TEST** runs a local preview with a local script runtime. For a published
 project, **PLAY** creates a shared room on the server. The server validates the
 script when the project is saved, runs the startup script, handles `after`
@@ -397,6 +468,38 @@ project when a script calls `endRound()`. Players still simulate their own
 movement and collision, so movement and physics are not authoritative. Local
 **PLAY TEST** applies the same script effects to the local player and does not
 affect the published room.
+
+The full-screen editor's **Animation**, **GUI**, and **Stats** workspaces add
+local authoring tools. Animation clips keyframe named scene parts' position,
+rotation, and size; the editor previews interpolation and looping, and local
+play tests run saved clips. GUI elements use normalized screen coordinates and
+support frames, text, buttons, built-in patterned image tiles, and Absolute,
+Center, StretchHorizontal, StretchVertical, or Stretch layout. Select a button's
+script callback from functions declared in the project script. In a local play
+test, the Stats workspace selects zero to four fake players; they spawn near the
+start, run `onJoin` callbacks, and trigger `onTouch` callbacks as they move.
+These simulated players share the preview's script runtime and gameplay state.
+The GUI workspace previews the layout over the scene and lets you select an
+element directly in the canvas.
+
+The Stats workspace reports primitive-scene triangles and draw calls, procedural
+texture memory, and measured startup/event-script time (last, average, peak, and
+failures). Triangle count is 12 per box plus the two-triangle ground; scene draw
+calls are one per box plus ground. Built-in material patterns are shader-based
+and allocate no texture images. Imported mesh totals are not included yet.
+
+Version 1 project JSON accepts optional `animations` and `guiElements` arrays.
+Animation entries contain `name`, `durationSeconds`, `loop`, and `tracks`;
+tracks identify a `partName` and contain ordered `keyframes` with
+`timeSeconds`, `position`, `rotation`, and `size`. GUI entries contain `id`,
+`type`, normalized `x`, `y`, `width`, and `height`, `text`, `image`, `color`,
+`layout`, and `scriptFunction`. Limits are 32 clips, 256 tracks per clip, 128
+keyframes per track, and 64 GUI elements. Older version 1 projects without
+these fields still load. `StudioPart.meshName` is also retained when present.
+The client preserves the geometry extension keys `terrain` and `meshes` while
+loading and saving the project. Mesh entries retain their `assetType`,
+`assetId`, `name`, `sourceFormat`, `mimeType`, `sizeBytes`, `sha256`,
+`metadata`, and `payload` fields.
 
 KlyroScript has a deliberately small, non-Turing-complete command set. Scripts
 run locally during previews and on the server for shared rooms. They have

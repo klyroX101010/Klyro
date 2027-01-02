@@ -82,4 +82,23 @@ int main()
     assert(project.prefabs.empty());
     assert(history.Redo(project));
     assert(project.prefabs.size() == 1 && project.prefabs[0].name == "Tower");
+
+    history.Reset();
+    project.terrain.enabled = false;
+    project.terrain.heights[0] = 0.0f;
+    project.meshes.clear();
+    history.Record(project);
+    project.terrain.enabled = true;
+    project.terrain.heights[0] = 3.0f;
+    StudioMeshAsset mesh;
+    mesh.name = "Imported";
+    project.meshes.push_back(mesh);
+    assert(history.Undo(project));
+    assert(!project.terrain.enabled);
+    assert(project.terrain.heights[0] == 0.0f);
+    assert(project.meshes.empty());
+    assert(history.Redo(project));
+    assert(project.terrain.enabled);
+    assert(project.terrain.heights[0] == 3.0f);
+    assert(project.meshes.size() == 1 && project.meshes[0].name == "Imported");
 }

@@ -14,6 +14,7 @@
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
@@ -22,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cctype>
 #include <cmath>
@@ -129,6 +131,12 @@ std::string HmacSha256(std::string_view secret, std::string_view value)
     return Hex(digest.data(), length);
 }
 
+bool ConstantTimeEquals(std::string_view left, std::string_view right)
+{
+    return left.size() == right.size() &&
+           CRYPTO_memcmp(left.data(), right.data(), left.size()) == 0;
+}
+
 std::string PasswordHash(const std::string& password, const std::string& salt)
 {
     std::array<unsigned char, 32> digest{};
@@ -204,6 +212,24 @@ bool ValidUrl(const Json& value)
         return false;
     const std::string text = value.get<std::string>();
     return text.rfind("https://", 0) == 0 || text.rfind("http://", 0) == 0;
+}
+
+bool ValidAssetMimeType(const Json& value)
+{
+    static const std::set<std::string> Allowed = {
+        "application/octet-stream",
+        "application/json",
+        "application/vnd.klyro.mesh",
+        "model/gltf-binary",
+        "model/gltf+json",
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "audio/ogg",
+        "audio/wav",
+        "audio/mpeg",
+    };
+    return value.is_string() && Allowed.contains(value.get<std::string>());
 }
 
 Json ReadBody(const httplib::Request& request)
@@ -529,6 +555,44 @@ bool ValidProject(const Json& project)
         project["parts"].size() > 256)
         return false;
     std::set<std::string> names;
+    std::set<std::string> meshNames;
+    if (project.contains("meshes"))
+    {
+        if (!project["meshes"].is_array() || project["meshes"].size() > 128)
+            return false;
+        for (const Json& mesh : project["meshes"])
+        {
+            if (!mesh.is_object() ||
+                !ValidText(mesh.value("name", Json()), 64, false, true))
+                return false;
+            const std::string name = mesh["name"].get<std::string>();
+            if (!meshNames.insert(name).second)
+                return false;
+            if (mesh.contains("assetId"))
+            {
+                if (!mesh["assetId"].is_string())
+                    return false;
+                const std::string assetId = mesh["assetId"].get<std::string>();
+                const bool localId = assetId.rfind("local-sha256-", 0) == 0 &&
+                    assetId.size() == 77 &&
+                    std::all_of(assetId.begin() + 13, assetId.end(),
+                        [](unsigned char ch)
+                        {
+                            return (ch >= '0' && ch <= '9') ||
+                                   (ch >= 'a' && ch <= 'f');
+                        });
+                std::int64_t parsedLibraryId = 0;
+                const auto parsed = std::from_chars(
+                    assetId.data(), assetId.data() + assetId.size(), parsedLibraryId);
+                const bool libraryId = !assetId.empty() && assetId.size() <= 19 &&
+                    parsed.ec == std::errc{} &&
+                    parsed.ptr == assetId.data() + assetId.size() &&
+                    parsedLibraryId > 0;
+                if (!assetId.empty() && !localId && !libraryId)
+                    return false;
+            }
+        }
+    }
     for (const Json& part : project["parts"])
     {
         if (!part.is_object() || !ValidText(part.value("name", Json()), 48, false, true) ||
@@ -537,10 +601,326 @@ bool ValidProject(const Json& project)
             !ValidVector(part.value("rotation", Json()), -36000, 36000) ||
             !ValidVector(part.value("color", Json()), 0, 1))
             return false;
+        if (part.contains("meshName"))
+        {
+            if (!ValidText(part["meshName"], 64, true, true))
+                return false;
+            const std::string meshName = part["meshName"].get<std::string>();
+            if (!meshName.empty() && !meshNames.contains(meshName))
+                return false;
+        }
         if (!names.insert(part["name"].get<std::string>()).second)
             return false;
     }
     return true;
+}
+
+bool CanViewStudioProject(Database& db, std::int64_t gameId, const AuthUser& auth)
+{
+    const Json game = db.One("SELECT owner_id FROM games WHERE id = ?", gameId);
+    if (game.is_null())
+        return false;
+    if (game.value("owner_id", 0LL) == auth.id || auth.role == "admin")
+        return true;
+    return !db.One(
+        "SELECT 1 FROM game_collaborators WHERE game_id = ? AND user_id = ? "
+        "AND permission IN ('viewer', 'editor')",
+        gameId, auth.id).is_null();
+}
+
+bool CanEditStudioProject(Database& db, std::int64_t gameId, const AuthUser& auth)
+{
+    const Json game = db.One("SELECT owner_id FROM games WHERE id = ?", gameId);
+    if (game.is_null())
+        return false;
+    if (game.value("owner_id", 0LL) == auth.id || auth.role == "admin")
+        return true;
+    return !db.One(
+        "SELECT 1 FROM game_collaborators WHERE game_id = ? AND user_id = ? "
+        "AND permission = 'editor'",
+        gameId, auth.id).is_null();
+}
+
+Json StudioCollaborationState(Database& db, std::int64_t gameId)
+{
+    Json presence = Json::array();
+    for (const Json& row : db.Rows(
+             "SELECT p.user_id, u.username, u.display_name, p.selected_part, "
+             "p.cursor_json, p.updated_at FROM studio_presence p "
+             "JOIN users u ON u.id = p.user_id WHERE p.game_id = ? "
+             "AND p.expires_at > ? ORDER BY p.updated_at DESC",
+             gameId, Now()))
+    {
+        Json cursor = Json::parse(row.value("cursor_json", ""), nullptr, false);
+        if (cursor.is_discarded() || !cursor.is_object())
+            cursor = Json::object();
+        presence.push_back({
+            {"userId", row["user_id"]},
+            {"username", row.value("username", "")},
+            {"displayName", row.value("display_name", "")},
+            {"selectedPart", row.value("selected_part", "")},
+            {"cursor", std::move(cursor)},
+            {"updatedAt", row["updated_at"]},
+        });
+    }
+
+    Json locks = Json::array();
+    for (const Json& row : db.Rows(
+             "SELECT l.part_name, l.user_id, u.username, l.expires_at "
+             "FROM studio_part_locks l JOIN users u ON u.id = l.user_id "
+             "WHERE l.game_id = ? AND l.expires_at > ? ORDER BY l.part_name",
+             gameId, Now()))
+    {
+        locks.push_back({
+            {"partName", row["part_name"]},
+            {"userId", row["user_id"]},
+            {"username", row.value("username", "")},
+            {"expiresAt", row["expires_at"]},
+        });
+    }
+    const Json project = db.One(
+        "SELECT revision FROM game_projects WHERE game_id = ?", gameId);
+    return {{"presence", std::move(presence)}, {"locks", std::move(locks)},
+            {"revision", project.is_null()
+                ? 0LL : project.value("revision", 0LL)}};
+}
+
+bool ChangedPartIsLockedByOther(Database& db, std::int64_t gameId,
+                                std::int64_t userId, const Json& current,
+                                const Json& proposed, std::string& lockedPart)
+{
+    std::map<std::string, Json> before;
+    std::map<std::string, Json> after;
+    for (const Json& part : current.value("parts", Json::array()))
+        before.emplace(part.value("name", ""), part);
+    for (const Json& part : proposed.value("parts", Json::array()))
+        after.emplace(part.value("name", ""), part);
+
+    for (const auto& [name, oldPart] : before)
+    {
+        const auto next = after.find(name);
+        if (next != after.end() && next->second == oldPart)
+            continue;
+        const Json lock = db.One(
+            "SELECT user_id FROM studio_part_locks WHERE game_id = ? "
+            "AND part_name = ? AND expires_at > ?",
+            gameId, name, Now());
+        if (!lock.is_null() && lock.value("user_id", 0LL) != userId)
+        {
+            lockedPart = name;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SameOptionalJson(bool leftPresent, const Json& left,
+                      bool rightPresent, const Json& right)
+{
+    return leftPresent == rightPresent && (!leftPresent || left == right);
+}
+
+bool IsNamedJsonArray(const Json& value)
+{
+    if (!value.is_array())
+        return false;
+    std::set<std::string> names;
+    for (const Json& item : value)
+    {
+        if (!item.is_object() || !item.contains("name") ||
+            !item["name"].is_string() ||
+            !names.insert(item["name"].get<std::string>()).second)
+            return false;
+    }
+    return true;
+}
+
+bool CanAccessLibraryAsset(Database& db, const AuthUser& user, std::int64_t assetId)
+{
+    const Json asset = db.One(
+        "SELECT creator_id, state, price, asset_type FROM assets WHERE id = ?", assetId);
+    if (asset.is_null())
+        return false;
+    if (asset.value("asset_type", "") != "mesh")
+        return false;
+    if (asset.value("creator_id", 0LL) == user.id)
+        return true;
+    if (!db.One("SELECT asset_id FROM inventory WHERE user_id = ? AND asset_id = ?",
+                user.id, assetId).is_null())
+        return true;
+    return asset.value("state", "") == "approved" &&
+           asset.value("price", 0LL) == 0;
+}
+
+bool ProjectMeshAssetsAuthorized(Database& db, const AuthUser& user,
+                                 const Json& project, std::string& error)
+{
+    if (!project.contains("meshes"))
+        return true;
+    for (const Json& mesh : project["meshes"])
+    {
+        if (!mesh.contains("assetId") || mesh["assetId"] == "")
+            continue;
+        const std::string assetId = mesh["assetId"].get<std::string>();
+        if (assetId.rfind("local-sha256-", 0) == 0)
+            continue;
+        std::int64_t numericId = 0;
+        const auto parsed = std::from_chars(
+            assetId.data(), assetId.data() + assetId.size(), numericId);
+        if (parsed.ec != std::errc{} ||
+            parsed.ptr != assetId.data() + assetId.size() ||
+            numericId <= 0 ||
+            !CanAccessLibraryAsset(db, user, numericId))
+        {
+            error = "Studio project references an asset unavailable to this account";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool MergeOptionalJson(bool hasBase, const Json& base,
+                       bool hasProposed, const Json& proposed,
+                       bool hasCurrent, const Json& current,
+                       Json& merged, const std::string& path,
+                       std::string& conflict);
+
+bool MergeNamedJsonArray(const Json& base, const Json& proposed,
+                         const Json& current, Json& merged,
+                         const std::string& path, std::string& conflict)
+{
+    std::map<std::string, Json> baseByName;
+    std::map<std::string, Json> proposedByName;
+    std::map<std::string, Json> currentByName;
+    for (const Json& item : base)
+        baseByName.emplace(item["name"].get<std::string>(), item);
+    for (const Json& item : proposed)
+        proposedByName.emplace(item["name"].get<std::string>(), item);
+    for (const Json& item : current)
+        currentByName.emplace(item["name"].get<std::string>(), item);
+
+    std::set<std::string> allNames;
+    for (const auto& [name, unused] : baseByName)
+    {
+        (void)unused;
+        allNames.insert(name);
+    }
+    for (const auto& [name, unused] : proposedByName)
+    {
+        (void)unused;
+        allNames.insert(name);
+    }
+    for (const auto& [name, unused] : currentByName)
+    {
+        (void)unused;
+        allNames.insert(name);
+    }
+
+    std::vector<std::string> order;
+    std::set<std::string> seen;
+    for (const Json& item : current)
+    {
+        const std::string name = item["name"].get<std::string>();
+        if (seen.insert(name).second)
+            order.push_back(name);
+    }
+    for (const Json& item : proposed)
+    {
+        const std::string name = item["name"].get<std::string>();
+        if (seen.insert(name).second)
+            order.push_back(name);
+    }
+
+    std::map<std::string, Json> result;
+    for (const std::string& name : allNames)
+    {
+        const auto before = baseByName.find(name);
+        const auto proposal = proposedByName.find(name);
+        const auto latest = currentByName.find(name);
+        Json item;
+        if (!MergeOptionalJson(
+                before != baseByName.end(),
+                before == baseByName.end() ? Json() : before->second,
+                proposal != proposedByName.end(),
+                proposal == proposedByName.end() ? Json() : proposal->second,
+                latest != currentByName.end(),
+                latest == currentByName.end() ? Json() : latest->second,
+                item, path + "[" + name + "]", conflict))
+            return false;
+        if (!item.is_discarded())
+            result.emplace(name, std::move(item));
+    }
+
+    merged = Json::array();
+    for (const std::string& name : order)
+    {
+        const auto item = result.find(name);
+        if (item != result.end())
+            merged.push_back(item->second);
+    }
+    return true;
+}
+
+bool MergeOptionalJson(bool hasBase, const Json& base,
+                       bool hasProposed, const Json& proposed,
+                       bool hasCurrent, const Json& current,
+                       Json& merged, const std::string& path,
+                       std::string& conflict)
+{
+    if (SameOptionalJson(hasBase, base, hasProposed, proposed))
+    {
+        if (hasCurrent)
+            merged = current;
+        else
+            merged = Json(Json::value_t::discarded);
+        return true;
+    }
+    if (SameOptionalJson(hasBase, base, hasCurrent, current) ||
+        SameOptionalJson(hasProposed, proposed, hasCurrent, current))
+    {
+        if (hasProposed)
+            merged = proposed;
+        else
+            merged = Json(Json::value_t::discarded);
+        return true;
+    }
+
+    if (hasBase && hasProposed && hasCurrent &&
+        base.is_object() && proposed.is_object() && current.is_object())
+    {
+        merged = Json::object();
+        std::set<std::string> keys;
+        for (auto it = base.begin(); it != base.end(); ++it)
+            keys.insert(it.key());
+        for (auto it = proposed.begin(); it != proposed.end(); ++it)
+            keys.insert(it.key());
+        for (auto it = current.begin(); it != current.end(); ++it)
+            keys.insert(it.key());
+        for (const std::string& key : keys)
+        {
+            const bool before = base.contains(key);
+            const bool proposal = proposed.contains(key);
+            const bool latest = current.contains(key);
+            Json child;
+            if (!MergeOptionalJson(
+                    before, before ? base[key] : Json(),
+                    proposal, proposal ? proposed[key] : Json(),
+                    latest, latest ? current[key] : Json(),
+                    child, path.empty() ? key : path + "." + key, conflict))
+                return false;
+            if (!child.is_discarded())
+                merged[key] = std::move(child);
+        }
+        return true;
+    }
+
+    if (hasBase && hasProposed && hasCurrent &&
+        IsNamedJsonArray(base) && IsNamedJsonArray(proposed) &&
+        IsNamedJsonArray(current))
+        return MergeNamedJsonArray(base, proposed, current, merged, path, conflict);
+
+    conflict = path.empty() ? "project" : path;
+    return false;
 }
 
 std::optional<std::int64_t> PathId(const std::string& path, const std::string& pattern)
@@ -1259,7 +1639,13 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
                            {"use", "/api/v1/games/:id/use"},
                            {"leave", "/api/v1/games/:id/leave"},
                            {"events", "/api/v1/games/:id/events"}}},
-            {"assets", "/api/v1/assets"},
+            {"assets", {{"marketplace", "/api/v1/assets"},
+                        {"library", "/api/v1/assets/library"},
+                        {"create", "/api/v1/assets"},
+                        {"upload", "/api/v1/assets/:id/upload"},
+                        {"content", "/api/v1/assets/:id/content"},
+                        {"uploadUrl", "/api/v1/assets/:id/upload-url"},
+                        {"downloadUrl", "/api/v1/assets/:id/download-url"}}},
             {"assetUpload", "/api/v1/assets/:id/upload"},
             {"friends", "/api/v1/friends"},
             {"groups", "/api/v1/groups"},
@@ -1377,12 +1763,66 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
 
     if (method == "GET" && path.rfind("/assets/", 0) == 0)
     {
-        const std::string key = path.substr(8);
+        const std::string pathKey = path.substr(8);
+        const std::string key = pathKey.rfind("assets/", 0) == 0
+            ? pathKey : "assets/" + pathKey;
         if (key.empty() || key.find("..") != std::string::npos ||
             key.find('\\') != std::string::npos)
         {
             Error(response, 404, "Asset not found");
             return;
+        }
+        const Json asset = db.One(
+            "SELECT state, price, storage_key, size_bytes, content_hash, mime_type "
+            "FROM assets WHERE storage_key = ?", key);
+        if (asset.is_null())
+        {
+            Error(response, 404, "Asset not found");
+            return;
+        }
+        const bool publicFree = asset.value("state", "") == "approved" &&
+                                asset.value("price", 0LL) == 0;
+        if (!publicFree)
+        {
+            if (!request.has_param("expires") || !request.has_param("signature"))
+            {
+                Error(response, 403, "A signed asset URL is required");
+                return;
+            }
+            const std::string expiresText = request.get_param_value("expires");
+            const std::string signature = request.get_param_value("signature");
+            if (expiresText.empty() || expiresText.size() > 12 ||
+                !std::all_of(expiresText.begin(), expiresText.end(),
+                    [](unsigned char ch) { return ch >= '0' && ch <= '9'; }))
+            {
+                Error(response, 403, "Signed asset URL is invalid or expired");
+                return;
+            }
+            long long expiresAt = 0;
+            try
+            {
+                expiresAt = std::stoll(expiresText);
+            }
+            catch (...)
+            {
+                Error(response, 403, "Signed asset URL is invalid or expired");
+                return;
+            }
+            const long long nowSeconds =
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+            const char* signingSecret =
+                std::getenv("KLYRO_ASSET_SIGNING_SECRET");
+            const std::string secret = signingSecret && *signingSecret
+                ? signingSecret : "klyro-local-development-asset-signing";
+            const bool validSignature = ConstantTimeEquals(
+                signature, HmacSha256(secret, key + ":" + expiresText));
+            if (!validSignature || expiresAt < nowSeconds ||
+                expiresAt > nowSeconds + 900)
+            {
+                Error(response, 403, "Signed asset URL is invalid or expired");
+                return;
+            }
         }
         const char* provider = std::getenv("KLYRO_ASSET_PROVIDER");
         if (provider && std::string(provider) == "s3")
@@ -1411,6 +1851,15 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             Error(response, 404, "Asset not found");
             return;
         }
+        std::error_code fileError;
+        const std::uintmax_t size = std::filesystem::file_size(file, fileError);
+        constexpr std::uintmax_t MaxAssetBytes = 25 * 1024 * 1024;
+        if (fileError || size == 0 || size > MaxAssetBytes ||
+            size != static_cast<std::uintmax_t>(asset.value("size_bytes", 0LL)))
+        {
+            Error(response, 500, "Stored asset size is invalid");
+            return;
+        }
         std::ifstream input(file, std::ios::binary);
         if (!input)
         {
@@ -1419,7 +1868,19 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
         }
         const std::string body((std::istreambuf_iterator<char>(input)),
                                std::istreambuf_iterator<char>());
-        response.set_content(body, "application/octet-stream");
+        if (body.size() != size || Sha256(body) != asset.value("content_hash", ""))
+        {
+            Error(response, 500, "Stored asset integrity check failed");
+            return;
+        }
+        const std::string mimeType = asset.value("mime_type", "");
+        if (!ValidAssetMimeType(mimeType))
+        {
+            Error(response, 500, "Stored asset file type is invalid");
+            return;
+        }
+        response.set_header("X-Content-Type-Options", "nosniff");
+        response.set_content(body, mimeType);
         return;
     }
 
@@ -1969,17 +2430,22 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
         if (!RequireAuth(db, request, response, auth))
             return;
         const Json game = db.One("SELECT owner_id, is_private FROM games WHERE id = ?", *id);
-        if (game.is_null() ||
-            (game.value("is_private", 0) != 0 && game.value("owner_id", 0LL) != auth.id &&
-             auth.role != "admin"))
+        if (game.is_null())
         {
             Error(response, 404, "Game not found");
             return;
         }
         if (method == "GET")
         {
+            if (!CanViewStudioProject(db, *id, auth) &&
+                (game.value("is_private", 0) != 0 ||
+                 IsRestricted(db, auth.id, "game_restriction")))
+            {
+                Error(response, 404, "Game not found");
+                return;
+            }
             const Json row = db.One(
-                "SELECT project_json, updated_at FROM game_projects WHERE game_id = ?", *id);
+                "SELECT project_json, updated_at, revision FROM game_projects WHERE game_id = ?", *id);
             if (row.is_null())
             {
                 Error(response, 404, "Game project not found");
@@ -1991,12 +2457,13 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
                 Error(response, 500, "Stored game project is invalid");
                 return;
             }
-            Success(response, {{"project", project}, {"updatedAt", row["updated_at"]}});
+            Success(response, {{"project", project}, {"updatedAt", row["updated_at"]},
+                               {"revision", row.value("revision", 1LL)}});
             return;
         }
-        if (game.value("owner_id", 0LL) != auth.id && auth.role != "admin")
+        if (!CanEditStudioProject(db, *id, auth))
         {
-            Error(response, 403, "Cannot edit this game");
+            Error(response, 403, "Cannot edit this Studio project");
             return;
         }
         const Json body = ReadBody(request);
@@ -2013,24 +2480,621 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
                                      : "Invalid Studio project: " + logicError);
             return;
         }
-        const std::string project = body["project"].dump();
+        std::string project = body["project"].dump();
+        if (!ProjectMeshAssetsAuthorized(db, auth, body["project"], logicError))
+        {
+            Error(response, 403, logicError);
+            return;
+        }
         if (project.size() > 524288)
         {
             Error(response, 413, "Studio project exceeds the 512 KB limit");
             return;
         }
         const std::string updatedAt = Now();
-        db.Execute("INSERT INTO game_projects(game_id, project_json, updated_at) VALUES(?, ?, ?) "
-                   "ON CONFLICT(game_id) DO UPDATE SET project_json = excluded.project_json, "
-                   "updated_at = excluded.updated_at",
-                   *id, project, updatedAt);
-        if (!gameLogic.ResetRoom(*id, body["project"], logicError))
+        const bool hasExpectedRevision = body.contains("expectedRevision");
+        long long expectedRevision = -1;
+        if (hasExpectedRevision)
+        {
+            if (!body["expectedRevision"].is_number_integer() ||
+                body["expectedRevision"].get<long long>() < 0)
+            {
+                Error(response, 400, "expectedRevision must be a non-negative integer");
+                return;
+            }
+            expectedRevision = body["expectedRevision"].get<long long>();
+        }
+
+        long long nextRevision = 0;
+        db.Exec("BEGIN");
+        try
+        {
+            db.Execute("UPDATE game_projects SET revision = revision WHERE game_id = ?",
+                       *id);
+            const Json currentRow = db.One(
+                "SELECT project_json, revision FROM game_projects WHERE game_id = ?", *id);
+            const long long currentRevision = currentRow.is_null()
+                ? 0LL : currentRow.value("revision", 1LL);
+            Json projectToSave = body["project"];
+            if (hasExpectedRevision && expectedRevision != currentRevision)
+            {
+                if (!body.contains("baseProject") ||
+                    !ValidProject(body["baseProject"]) ||
+                    body["baseProject"].dump().size() > 524288)
+                {
+                    db.Exec("ROLLBACK");
+                    Error(response, 409,
+                          "Studio project changed; reload before saving");
+                    return;
+                }
+                const Json savedBase = db.One(
+                    "SELECT project_json FROM game_project_versions "
+                    "WHERE game_id = ? AND revision = ?",
+                    *id, expectedRevision);
+                Json savedBaseProject = Json(Json::value_t::discarded);
+                if (!savedBase.is_null())
+                    savedBaseProject = Json::parse(
+                        savedBase.value("project_json", ""), nullptr, false);
+                if (savedBaseProject.is_discarded() ||
+                    savedBaseProject != body["baseProject"])
+                {
+                    db.Exec("ROLLBACK");
+                    Error(response, 409,
+                          "Base snapshot does not match the saved revision; reload before saving");
+                    return;
+                }
+                std::string conflictPath;
+                if (currentRow.is_null() ||
+                    !MergeOptionalJson(
+                        true, body["baseProject"], true, body["project"],
+                        true, Json::parse(currentRow.value("project_json", ""),
+                                          nullptr, false),
+                        projectToSave, "", conflictPath))
+                {
+                    db.Exec("ROLLBACK");
+                    Error(response, 409,
+                          "Concurrent Studio edits overlap at " + conflictPath);
+                    return;
+                }
+                if (!ValidProject(projectToSave) ||
+                    !GameLogic::ValidateProject(projectToSave, logicError))
+                {
+                    db.Exec("ROLLBACK");
+                    Error(response, 409,
+                          "Merged Studio project is no longer valid; reload before saving");
+                    return;
+                }
+            }
+            project = projectToSave.dump();
+            if (project.size() > 524288)
+            {
+                db.Exec("ROLLBACK");
+                Error(response, 413, "Studio project exceeds the 512 KB limit");
+                return;
+            }
+            if (!currentRow.is_null())
+            {
+                const Json currentProject = Json::parse(
+                    currentRow.value("project_json", ""), nullptr, false);
+                if (currentProject.is_discarded())
+                {
+                    db.Exec("ROLLBACK");
+                    Error(response, 500, "Stored game project is invalid");
+                    return;
+                }
+                std::string lockedPart;
+                if (ChangedPartIsLockedByOther(db, *id, auth.id, currentProject,
+                                               projectToSave, lockedPart))
+                {
+                    db.Exec("ROLLBACK");
+                    Error(response, 409, "Scene part is locked by another editor: " +
+                                         lockedPart);
+                    return;
+                }
+            }
+            nextRevision = currentRevision + 1;
+            if (currentRow.is_null())
+            {
+                const int inserted = db.Execute(
+                    "INSERT INTO game_projects(game_id, project_json, updated_at, revision) "
+                    "VALUES(?, ?, ?, 1) ON CONFLICT(game_id) DO NOTHING",
+                    *id, project, updatedAt);
+                if (inserted == 0)
+                {
+                    db.Exec("ROLLBACK");
+                    Error(response, 409, "Studio project changed; reload before saving");
+                    return;
+                }
+            }
+            else
+            {
+                const int changed = db.Execute(
+                    "UPDATE game_projects SET project_json = ?, updated_at = ?, revision = ? "
+                    "WHERE game_id = ? AND revision = ?",
+                    project, updatedAt, nextRevision, *id, currentRevision);
+                if (changed == 0)
+                {
+                    db.Exec("ROLLBACK");
+                    Error(response, 409, "Studio project changed; reload before saving");
+                    return;
+                }
+            }
+            db.Execute(
+                "INSERT INTO game_project_versions(game_id, user_id, revision, "
+                "project_json, created_at) VALUES(?, ?, ?, ?, ?)",
+                *id, auth.id, nextRevision, project, updatedAt);
+            db.Execute(
+                "DELETE FROM game_project_versions WHERE game_id = ? AND id NOT IN "
+                "(SELECT id FROM game_project_versions WHERE game_id = ? "
+                "ORDER BY id DESC LIMIT 50)",
+                *id, *id);
+            db.Exec("COMMIT");
+        }
+        catch (...)
+        {
+            try { db.Exec("ROLLBACK"); } catch (...) {}
+            throw;
+        }
+        const Json projectToSave = Json::parse(project, nullptr, false);
+        if (projectToSave.is_discarded() ||
+            !gameLogic.ResetRoom(*id, projectToSave, logicError))
         {
             Error(response, 500, "Studio game logic error: " + logicError);
             return;
         }
         realtime.Notify(*id);
-        Success(response, {{"message", "Project saved"}, {"updatedAt", updatedAt}});
+        Success(response, {{"message", "Project saved"}, {"updatedAt", updatedAt},
+                           {"revision", nextRevision}, {"project", projectToSave}});
+        return;
+    }
+
+    if (const auto id = PathId(path, R"(/api/v1/games/([0-9]+)/versions)");
+        id && method == "GET")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        const Json game = db.One("SELECT is_private FROM games WHERE id = ?", *id);
+        if (game.is_null())
+        {
+            Error(response, 404, "Game not found");
+            return;
+        }
+        if (!CanViewStudioProject(db, *id, auth) &&
+            (game.value("is_private", 0) != 0 ||
+             IsRestricted(db, auth.id, "game_restriction")))
+        {
+            Error(response, 404, "Game not found");
+            return;
+        }
+        Json versions = Json::array();
+        for (const Json& row : db.Rows(
+                 "SELECT v.id, v.user_id, u.username, u.display_name, v.created_at "
+                 "FROM game_project_versions v JOIN users u ON u.id = v.user_id "
+                 "WHERE v.game_id = ? ORDER BY v.id DESC LIMIT 50",
+                 *id))
+        {
+            versions.push_back({
+                {"id", row["id"]},
+                {"userId", row["user_id"]},
+                {"username", row.value("username", "")},
+                {"displayName", row.value("display_name", "")},
+                {"createdAt", row["created_at"]},
+            });
+        }
+        Success(response, {{"versions", std::move(versions)}});
+        return;
+    }
+
+    if (const auto versionId = PathId(
+            path, R"(/api/v1/games/[0-9]+/versions/([0-9]+)/restore)");
+        versionId && method == "POST")
+    {
+        std::smatch match;
+        if (!std::regex_match(path, match, std::regex(
+                R"(/api/v1/games/([0-9]+)/versions/([0-9]+)/restore)")))
+        {
+            Error(response, 404, "Version not found");
+            return;
+        }
+        std::int64_t gameId = 0;
+        try { gameId = std::stoll(match[1].str()); }
+        catch (...) { Error(response, 404, "Version not found"); return; }
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!CanEditStudioProject(db, gameId, auth))
+        {
+            Error(response, 403, "Cannot restore this Studio project");
+            return;
+        }
+        const Json body = ReadBody(request);
+        if (!body.is_object() || !body.contains("expectedRevision") ||
+            !body["expectedRevision"].is_number_integer() ||
+            body["expectedRevision"].get<long long>() < 0)
+        {
+            Error(response, 400, "expectedRevision must be a non-negative integer");
+            return;
+        }
+        const Json version = db.One(
+            "SELECT project_json FROM game_project_versions WHERE id = ? AND game_id = ?",
+            *versionId, gameId);
+        if (version.is_null())
+        {
+            Error(response, 404, "Version not found");
+            return;
+        }
+        Json restored = Json::parse(version.value("project_json", ""), nullptr, false);
+        if (restored.is_discarded() || !ValidProject(restored))
+        {
+            Error(response, 500, "Stored Studio version is invalid");
+            return;
+        }
+        std::string logicError;
+        if (!GameLogic::ValidateProject(restored, logicError))
+        {
+            Error(response, 500, "Stored Studio version is invalid");
+            return;
+        }
+
+        const std::string updatedAt = Now();
+        const long long expectedRevision =
+            body["expectedRevision"].get<long long>();
+        long long nextRevision = 0;
+        db.Exec("BEGIN");
+        try
+        {
+            db.Execute("UPDATE game_projects SET revision = revision WHERE game_id = ?",
+                       gameId);
+            const Json current = db.One(
+                "SELECT project_json, revision FROM game_projects WHERE game_id = ?",
+                gameId);
+            if (current.is_null())
+            {
+                db.Exec("ROLLBACK");
+                Error(response, 404, "Game project not found");
+                return;
+            }
+            const long long currentRevision = current.value("revision", 1LL);
+            if (expectedRevision != currentRevision)
+            {
+                db.Exec("ROLLBACK");
+                Error(response, 409, "Studio project changed; reload before restoring");
+                return;
+            }
+            const Json currentProject = Json::parse(
+                current.value("project_json", ""), nullptr, false);
+            if (currentProject.is_discarded())
+            {
+                db.Exec("ROLLBACK");
+                Error(response, 500, "Stored game project is invalid");
+                return;
+            }
+            std::string lockedPart;
+            if (ChangedPartIsLockedByOther(db, gameId, auth.id, currentProject,
+                                           restored, lockedPart))
+            {
+                db.Exec("ROLLBACK");
+                Error(response, 409, "Scene part is locked by another editor: " +
+                                     lockedPart);
+                return;
+            }
+            nextRevision = currentRevision + 1;
+            const int changed = db.Execute(
+                "UPDATE game_projects SET project_json = ?, updated_at = ?, revision = ? "
+                "WHERE game_id = ? AND revision = ?",
+                restored.dump(), updatedAt, nextRevision, gameId, currentRevision);
+            if (changed == 0)
+            {
+                db.Exec("ROLLBACK");
+                Error(response, 409, "Studio project changed; reload before restoring");
+                return;
+            }
+            db.Execute(
+                "INSERT INTO game_project_versions(game_id, user_id, revision, "
+                "project_json, created_at) VALUES(?, ?, ?, ?, ?)",
+                gameId, auth.id, nextRevision, restored.dump(), updatedAt);
+            db.Execute(
+                "DELETE FROM game_project_versions WHERE game_id = ? AND id NOT IN "
+                "(SELECT id FROM game_project_versions WHERE game_id = ? "
+                "ORDER BY id DESC LIMIT 50)",
+                gameId, gameId);
+            db.Exec("COMMIT");
+        }
+        catch (...)
+        {
+            try { db.Exec("ROLLBACK"); } catch (...) {}
+            throw;
+        }
+        if (!gameLogic.ResetRoom(gameId, restored, logicError))
+        {
+            Error(response, 500, "Studio game logic error: " + logicError);
+            return;
+        }
+        realtime.Notify(gameId);
+        Success(response, {{"project", restored}, {"revision", nextRevision},
+                           {"updatedAt", updatedAt}});
+        return;
+    }
+
+    if (const auto id = PathId(
+            path, R"(/api/v1/games/([0-9]+)/collaboration)");
+        id && (method == "GET" || method == "POST"))
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!CanViewStudioProject(db, *id, auth))
+        {
+            Error(response, 404, "Studio collaboration not found");
+            return;
+        }
+        if (method == "GET")
+        {
+            db.Execute("DELETE FROM studio_presence WHERE expires_at <= ?", Now());
+            db.Execute("DELETE FROM studio_part_locks WHERE expires_at <= ?", Now());
+            Success(response, StudioCollaborationState(db, *id));
+            return;
+        }
+        const Json body = ReadBody(request);
+        if (!body.is_object())
+        {
+            Error(response, 400, "Invalid presence payload");
+            return;
+        }
+        const Json selected = body.value("selectedPart", Json(""));
+        const Json cursor = body.value("cursor", Json::object());
+        if (!selected.is_string() || !ValidText(selected, 48, true) ||
+            !cursor.is_object() ||
+            !cursor.contains("x") || !cursor.contains("y") || !cursor.contains("z") ||
+            !cursor["x"].is_number() || !cursor["y"].is_number() ||
+            !cursor["z"].is_number())
+        {
+            Error(response, 400, "Presence requires a part name and 3D cursor coordinates");
+            return;
+        }
+        for (const char* axis : {"x", "y", "z"})
+        {
+            const double value = cursor[axis].get<double>();
+            if (!std::isfinite(value) || std::abs(value) > 10000.0)
+            {
+                Error(response, 400, "Presence cursor coordinates are out of range");
+                return;
+            }
+        }
+        const std::string updatedAt = Now();
+        db.Execute(
+            "INSERT INTO studio_presence(game_id, user_id, selected_part, cursor_json, "
+            "updated_at, expires_at) VALUES(?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(game_id, user_id) DO UPDATE SET "
+            "selected_part = excluded.selected_part, cursor_json = excluded.cursor_json, "
+            "updated_at = excluded.updated_at, expires_at = excluded.expires_at",
+            *id, auth.id, selected.get<std::string>(), cursor.dump(), updatedAt,
+            AfterSeconds(60));
+        db.Execute(
+            "UPDATE studio_part_locks SET expires_at = ? WHERE game_id = ? AND user_id = ?",
+            AfterSeconds(30), *id, auth.id);
+        db.Execute("DELETE FROM studio_presence WHERE expires_at <= ?", updatedAt);
+        db.Execute("DELETE FROM studio_part_locks WHERE expires_at <= ?", updatedAt);
+        Success(response, StudioCollaborationState(db, *id));
+        return;
+    }
+
+    if (const auto id = PathId(
+            path, R"(/api/v1/games/([0-9]+)/collaboration/leave)");
+        id && method == "POST")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!CanViewStudioProject(db, *id, auth))
+        {
+            Error(response, 404, "Studio collaboration not found");
+            return;
+        }
+        db.Execute("DELETE FROM studio_presence WHERE game_id = ? AND user_id = ?",
+                   *id, auth.id);
+        db.Execute("DELETE FROM studio_part_locks WHERE game_id = ? AND user_id = ?",
+                   *id, auth.id);
+        Success(response, {{"left", true}});
+        return;
+    }
+
+    if (const auto id = PathId(
+            path, R"(/api/v1/games/([0-9]+)/collaboration/locks)");
+        id && method == "POST")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!CanEditStudioProject(db, *id, auth))
+        {
+            Error(response, 403, "Cannot lock parts in this Studio project");
+            return;
+        }
+        const Json body = ReadBody(request);
+        if (!body.is_object() || !body.contains("partName") ||
+            !body["partName"].is_string() ||
+            !ValidText(body["partName"], 48, false))
+        {
+            Error(response, 400, "partName must be between 1 and 48 characters");
+            return;
+        }
+        const std::string partName = body["partName"].get<std::string>();
+        const std::string now = Now();
+        int acquired = 0;
+        std::string expiresAt;
+        db.Exec("BEGIN");
+        try
+        {
+        db.Execute("UPDATE game_projects SET revision = revision WHERE game_id = ?", *id);
+        const Json projectRow = db.One(
+            "SELECT project_json FROM game_projects WHERE game_id = ?", *id);
+        if (projectRow.is_null())
+        {
+            db.Exec("ROLLBACK");
+            Error(response, 404, "Game project not found");
+            return;
+        }
+        const Json project = Json::parse(projectRow.value("project_json", ""),
+                                         nullptr, false);
+        bool partExists = false;
+        if (!project.is_discarded() && project.contains("parts") &&
+            project["parts"].is_array())
+        {
+            for (const Json& part : project["parts"])
+            {
+                if (part.value("name", "") == partName)
+                {
+                    partExists = true;
+                    break;
+                }
+            }
+        }
+        if (!partExists)
+        {
+            db.Exec("ROLLBACK");
+            Error(response, 404, "Scene part not found");
+            return;
+        }
+        expiresAt = AfterSeconds(30);
+        acquired = db.Execute(
+            "INSERT INTO studio_part_locks(game_id, part_name, user_id, expires_at) "
+            "VALUES(?, ?, ?, ?) ON CONFLICT(game_id, part_name) DO UPDATE SET "
+            "user_id = excluded.user_id, expires_at = excluded.expires_at "
+            "WHERE studio_part_locks.expires_at <= ? OR studio_part_locks.user_id = ?",
+            *id, partName, auth.id, expiresAt, now, auth.id);
+        db.Exec("COMMIT");
+        }
+        catch (...)
+        {
+            try { db.Exec("ROLLBACK"); } catch (...) {}
+            throw;
+        }
+        if (acquired == 0)
+        {
+            const Json lock = db.One(
+                "SELECT u.username FROM studio_part_locks l JOIN users u ON u.id = l.user_id "
+                "WHERE l.game_id = ? AND l.part_name = ? AND l.expires_at > ?",
+                *id, partName, now);
+            Error(response, 409, "Scene part is locked by " +
+                                 lock.value("username", "another editor"));
+            return;
+        }
+        Success(response, {{"partName", partName}, {"expiresAt", expiresAt}});
+        return;
+    }
+
+    if (const auto id = PathId(
+            path, R"(/api/v1/games/([0-9]+)/collaboration/locks/release)");
+        id && method == "POST")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!CanEditStudioProject(db, *id, auth))
+        {
+            Error(response, 403, "Cannot unlock parts in this Studio project");
+            return;
+        }
+        const Json body = ReadBody(request);
+        if (!body.is_object() || !body.contains("partName") ||
+            !body["partName"].is_string() ||
+            !ValidText(body["partName"], 48, false))
+        {
+            Error(response, 400, "partName must be between 1 and 48 characters");
+            return;
+        }
+        const int released = db.Execute(
+            "DELETE FROM studio_part_locks WHERE game_id = ? AND part_name = ? AND user_id = ?",
+            *id, body["partName"].get<std::string>(), auth.id);
+        Success(response, {{"released", released > 0}});
+        return;
+    }
+
+    if (const auto id = PathId(
+            path, R"(/api/v1/games/([0-9]+)/collaborators)");
+        id && method == "POST")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        const Json game = db.One("SELECT owner_id FROM games WHERE id = ?", *id);
+        if (game.is_null())
+        {
+            Error(response, 404, "Game not found");
+            return;
+        }
+        if (game.value("owner_id", 0LL) != auth.id && auth.role != "admin")
+        {
+            Error(response, 403, "Only the game owner can manage collaborators");
+            return;
+        }
+        const Json body = ReadBody(request);
+        if (!body.is_object() || !body.contains("userId") ||
+            !body["userId"].is_number_integer() ||
+            body["userId"].get<long long>() <= 0 ||
+            !body.contains("permission") || !body["permission"].is_string() ||
+            (body["permission"] != "viewer" && body["permission"] != "editor"))
+        {
+            Error(response, 400, "userId and viewer/editor permission are required");
+            return;
+        }
+        const long long userId = body["userId"].get<long long>();
+        if (db.One("SELECT 1 FROM users WHERE id = ?", userId).is_null())
+        {
+            Error(response, 404, "User not found");
+            return;
+        }
+        db.Execute(
+            "INSERT INTO game_collaborators(game_id, user_id, permission, invited_by, created_at) "
+            "VALUES(?, ?, ?, ?, ?) ON CONFLICT(game_id, user_id) DO UPDATE SET "
+            "permission = excluded.permission, invited_by = excluded.invited_by, "
+            "created_at = excluded.created_at",
+            *id, userId, body["permission"].get<std::string>(), auth.id, Now());
+        if (body["permission"] == "viewer")
+            db.Execute("DELETE FROM studio_part_locks WHERE game_id = ? AND user_id = ?",
+                       *id, userId);
+        Success(response, {{"gameId", *id}, {"userId", userId},
+                           {"permission", body["permission"]}});
+        return;
+    }
+
+    if (const auto userId = PathId(
+            path, R"(/api/v1/games/[0-9]+/collaborators/([0-9]+))");
+        userId && method == "DELETE")
+    {
+        std::smatch match;
+        if (!std::regex_match(path, match, std::regex(
+                R"(/api/v1/games/([0-9]+)/collaborators/([0-9]+))")))
+        {
+            Error(response, 404, "Collaborator not found");
+            return;
+        }
+        std::int64_t gameId = 0;
+        try { gameId = std::stoll(match[1].str()); }
+        catch (...) { Error(response, 404, "Game not found"); return; }
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        const Json game = db.One("SELECT owner_id FROM games WHERE id = ?", gameId);
+        if (game.is_null())
+        {
+            Error(response, 404, "Game not found");
+            return;
+        }
+        if (game.value("owner_id", 0LL) != auth.id && auth.role != "admin")
+        {
+            Error(response, 403, "Only the game owner can manage collaborators");
+            return;
+        }
+        db.Execute("DELETE FROM game_collaborators WHERE game_id = ? AND user_id = ?",
+                   gameId, *userId);
+        db.Execute("DELETE FROM studio_presence WHERE game_id = ? AND user_id = ?",
+                   gameId, *userId);
+        db.Execute("DELETE FROM studio_part_locks WHERE game_id = ? AND user_id = ?",
+                   gameId, *userId);
+        Success(response, {{"gameId", gameId}, {"userId", *userId}});
         return;
     }
 
@@ -2555,6 +3619,43 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
         return;
     }
 
+    if (path == "/api/v1/assets/library" && method == "GET")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        Json assets = Json::array();
+        for (const Json& row : db.Rows(
+                 "SELECT DISTINCT a.id, a.creator_id, a.name, a.description, "
+                 "a.asset_type, a.content_url, a.price, a.state, a.created_at, "
+                 "a.source_format, a.mime_type, a.size_bytes, a.content_hash, "
+                 "a.metadata_json FROM assets a LEFT JOIN inventory i ON "
+                 "i.asset_id = a.id AND i.user_id = ? WHERE a.creator_id = ? OR "
+                 "i.user_id = ? OR (a.state = 'approved' AND a.price = 0) "
+                 "ORDER BY a.id DESC LIMIT 100", auth.id, auth.id, auth.id))
+        {
+            Json metadata = Json::parse(row.value("metadata_json", "{}"),
+                                        nullptr, false);
+            if (metadata.is_discarded() || !metadata.is_object())
+            {
+                Error(response, 500, "Stored asset metadata is invalid");
+                return;
+            }
+            assets.push_back({
+                {"id", row["id"]}, {"assetId", std::to_string(row["id"].get<long long>())},
+                {"creatorId", row["creator_id"]}, {"name", row["name"]},
+                {"description", row["description"]}, {"assetType", row["asset_type"]},
+                {"contentUrl", row["content_url"]}, {"price", row["price"]},
+                {"state", row["state"]}, {"createdAt", row["created_at"]},
+                {"sourceFormat", row["source_format"]}, {"mimeType", row["mime_type"]},
+                {"sizeBytes", row["size_bytes"]}, {"sha256", row["content_hash"]},
+                {"metadata", std::move(metadata)},
+            });
+        }
+        Success(response, {{"assets", assets}});
+        return;
+    }
+
     if (path == "/api/v1/assets" && method == "GET")
     {
         Json assets = Json::array();
@@ -2562,16 +3663,33 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             ? request.get_param_value("type") : "";
         const Json rows = type.empty()
             ? db.Rows("SELECT id, creator_id, name, description, asset_type, content_url, "
-                      "price, state, created_at FROM assets WHERE state = 'approved' ORDER BY id DESC")
+                      "price, state, created_at, source_format, mime_type, size_bytes, "
+                      "content_hash, metadata_json FROM assets WHERE state = 'approved' "
+                      "ORDER BY id DESC")
             : db.Rows("SELECT id, creator_id, name, description, asset_type, content_url, "
-                      "price, state, created_at FROM assets WHERE state = 'approved' "
+                      "price, state, created_at, source_format, mime_type, size_bytes, "
+                      "content_hash, metadata_json FROM assets WHERE state = 'approved' "
                       "AND asset_type = ? ORDER BY id DESC", type);
         for (const Json& row : rows)
-            assets.push_back({{"id", row["id"]}, {"creatorId", row["creator_id"]},
-                              {"name", row["name"]}, {"description", row["description"]},
-                              {"assetType", row["asset_type"]}, {"contentUrl", row["content_url"]},
-                              {"price", row["price"]}, {"state", row["state"]},
-                              {"createdAt", row["created_at"]}});
+        {
+            Json metadata = Json::parse(row.value("metadata_json", "{}"),
+                                        nullptr, false);
+            if (metadata.is_discarded() || !metadata.is_object())
+            {
+                Error(response, 500, "Stored asset metadata is invalid");
+                return;
+            }
+            assets.push_back({
+                {"id", row["id"]}, {"assetId", std::to_string(row["id"].get<long long>())},
+                {"creatorId", row["creator_id"]}, {"name", row["name"]},
+                {"description", row["description"]}, {"assetType", row["asset_type"]},
+                {"contentUrl", row["content_url"]}, {"price", row["price"]},
+                {"state", row["state"]}, {"createdAt", row["created_at"]},
+                {"sourceFormat", row["source_format"]}, {"mimeType", row["mime_type"]},
+                {"sizeBytes", row["size_bytes"]}, {"sha256", row["content_hash"]},
+                {"metadata", std::move(metadata)},
+            });
+        }
         Success(response, {{"assets", assets}});
         return;
     }
@@ -2588,63 +3706,219 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             Error(response, 400, "name and assetType are required");
             return;
         }
-
-        if (const auto id = PathId(path, R"(/api/v1/assets/([0-9]+)/(upload-url|download-url))");
-            id && method == "GET")
-        {
-            AuthUser auth;
-            if (!RequireAuth(db, request, response, auth))
-                return;
-            const Json asset = db.One("SELECT creator_id, content_url FROM assets WHERE id = ?", *id);
-            if (asset.is_null())
-            {
-                Error(response, 404, "Asset not found");
-                return;
-            }
-            if (path.find("/upload-url") != std::string::npos &&
-                asset.value("creator_id", 0LL) != auth.id && auth.role != "admin")
-            {
-                Error(response, 403, "Cannot modify this asset");
-                return;
-            }
-            const std::string key = "assets/" + std::to_string(*id) + "/" + RandomHex(16);
-            const char* cdn = std::getenv("KLYRO_CDN_URL");
-            const char* s3 = std::getenv("KLYRO_S3_PUBLIC_URL");
-            std::string base = cdn && *cdn ? cdn : (s3 && *s3 ? s3 : publicBaseUrl);
-            while (!base.empty() && base.back() == '/')
-                base.pop_back();
-            const char* signingSecret = std::getenv("KLYRO_ASSET_SIGNING_SECRET");
-            const std::string secret = signingSecret && *signingSecret
-                ? signingSecret : "klyro-local-development-asset-signing";
-            const std::string expires = std::to_string(
-                std::chrono::duration_cast<std::chrono::seconds>(
-                    std::chrono::system_clock::now().time_since_epoch()).count() + 900);
-            const std::string signature = HmacSha256(secret, key + ":" + expires);
-            const std::string signedUrl = base + "/" + key + "?expires=" + expires +
-                                          "&signature=" + signature;
-            if (path.find("/upload-url") != std::string::npos)
-                Success(response, {{"uploadUrl", signedUrl}, {"method", "PUT"},
-                                   {"key", key}, {"expiresAt", expires}});
-            else
-                Success(response, {{"downloadUrl", signedUrl}, {"expiresAt", expires}});
-            return;
-        }
         const Json description = body.value("description", Json(""));
         const Json contentUrl = body.value("contentUrl", Json(""));
         const Json priceValue = body.value("price", Json(0));
+        const Json sourceFormat = body.value("sourceFormat", Json(""));
+        const Json mimeType = body.value("mimeType", Json("application/octet-stream"));
+        const Json metadata = body.value("metadata", Json::object());
+        bool validMeshMetadata = true;
+        if (body["assetType"] == "mesh")
+        {
+            validMeshMetadata = metadata.is_object();
+            if (validMeshMetadata)
+            {
+                validMeshMetadata =
+                    (sourceFormat == "glTF" || sourceFormat == "FBX" ||
+                     sourceFormat == "CSG") &&
+                    mimeType == "application/vnd.klyro.mesh" &&
+                    metadata.value("payloadEncoding", Json()) == "zlib+base64" &&
+                    metadata.value("vertexCount", Json()).is_number_integer() &&
+                    metadata.value("indexCount", Json()).is_number_integer() &&
+                    metadata.value("uncompressedSizeBytes", Json()).is_number_integer();
+                if (validMeshMetadata)
+                {
+                    const long long vertices =
+                        metadata["vertexCount"].get<long long>();
+                    const long long indices =
+                        metadata["indexCount"].get<long long>();
+                    const long long uncompressedBytes =
+                        metadata["uncompressedSizeBytes"].get<long long>();
+                    validMeshMetadata =
+                        vertices > 0 && vertices <= 2000000 && indices > 0 &&
+                        indices <= 6000000 && indices % 3 == 0 &&
+                        uncompressedBytes > 0 &&
+                        uncompressedBytes <= 100 * 1024 * 1024 &&
+                        uncompressedBytes == vertices * 32 + indices * 4;
+                }
+            }
+        }
         if (!ValidText(description, 2000) || !ValidUrl(contentUrl) ||
             !priceValue.is_number_integer() || priceValue.get<long long>() < 0 ||
-            priceValue.get<long long>() > 100000000)
+            priceValue.get<long long>() > 100000000 ||
+            !ValidText(sourceFormat, 32, true, true) ||
+            !ValidAssetMimeType(mimeType) || !metadata.is_object() ||
+            metadata.dump().size() > 16384 || !validMeshMetadata)
         {
-            Error(response, 400, "Invalid asset fields");
+            Error(response, 400, "Invalid asset fields or metadata");
             return;
         }
         db.Execute("INSERT INTO assets(creator_id, name, description, asset_type, content_url, "
-                   "price, state, created_at) VALUES(?, ?, ?, ?, ?, ?, 'pending', ?)",
+                   "price, state, created_at, source_format, mime_type, metadata_json) "
+                   "VALUES(?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
                    auth.id, body["name"].get<std::string>(), description.get<std::string>(),
                    body["assetType"].get<std::string>(), contentUrl.get<std::string>(),
-                   priceValue.get<long long>(), Now());
-        Success(response, {{"id", db.LastInsertId()}, {"state", "pending"}}, 201);
+                   priceValue.get<long long>(), Now(), sourceFormat.get<std::string>(),
+                   mimeType.get<std::string>(), metadata.dump());
+        const long long assetId = db.LastInsertId();
+        Success(response, {{"id", assetId}, {"assetId", std::to_string(assetId)},
+                           {"state", "pending"}}, 201);
+        return;
+    }
+
+    if (const auto id = PathId(path, R"(/api/v1/assets/([0-9]+)/content)");
+        id && method == "GET")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        const Json asset = db.One(
+            "SELECT creator_id, state, price, storage_key, mime_type, size_bytes, "
+            "content_hash FROM assets WHERE id = ?", *id);
+        if (asset.is_null())
+        {
+            Error(response, 404, "Asset not found");
+            return;
+        }
+        const bool owner = asset.value("creator_id", 0LL) == auth.id;
+        const bool inventory = !db.One(
+            "SELECT asset_id FROM inventory WHERE user_id = ? AND asset_id = ?",
+            auth.id, *id).is_null();
+        const bool freeApproved = asset.value("state", "") == "approved" &&
+                                  asset.value("price", 0LL) == 0;
+        if (!owner && !inventory && !freeApproved)
+        {
+            Error(response, 403, "This account is not authorized to retrieve the asset");
+            return;
+        }
+        const std::string key = asset.value("storage_key", "");
+        const std::regex keyPattern("^assets/" + std::to_string(*id) +
+                                    "/[0-9a-f]{32}$");
+        if (!std::regex_match(key, keyPattern))
+        {
+            Error(response, 404, "Asset payload is not available in local storage");
+            return;
+        }
+        std::error_code fileError;
+        const auto root = std::filesystem::weakly_canonical(assetDirectory, fileError);
+        if (fileError)
+        {
+            Error(response, 500, "Asset storage directory is unavailable");
+            return;
+        }
+        const auto file = std::filesystem::weakly_canonical(root / key, fileError);
+        if (fileError)
+        {
+            Error(response, 404, "Asset not found");
+            return;
+        }
+        const auto relative = file.lexically_relative(root);
+        if (relative.empty() || relative.generic_string().rfind("..", 0) == 0 ||
+            !std::filesystem::is_regular_file(file, fileError) || fileError)
+        {
+            Error(response, 404, "Asset not found");
+            return;
+        }
+        const std::uintmax_t size = std::filesystem::file_size(file, fileError);
+        constexpr std::uintmax_t MaxAssetBytes = 25 * 1024 * 1024;
+        if (fileError || size == 0 || size > MaxAssetBytes ||
+            size != static_cast<std::uintmax_t>(asset.value("size_bytes", 0LL)))
+        {
+            Error(response, 500, "Stored asset size is invalid");
+            return;
+        }
+        std::ifstream input(file, std::ios::binary);
+        if (!input)
+        {
+            Error(response, 404, "Asset not found");
+            return;
+        }
+        const std::string payload((std::istreambuf_iterator<char>(input)),
+                                  std::istreambuf_iterator<char>());
+        if (payload.size() != size ||
+            Sha256(payload) != asset.value("content_hash", ""))
+        {
+            Error(response, 500, "Stored asset integrity check failed");
+            return;
+        }
+        const std::string mimeType = asset.value("mime_type", "");
+        if (!ValidAssetMimeType(mimeType))
+        {
+            Error(response, 500, "Stored asset file type is invalid");
+            return;
+        }
+        response.set_header("Cache-Control", "private, no-store");
+        response.set_header("X-Content-Type-Options", "nosniff");
+        response.set_content(payload, mimeType);
+        return;
+    }
+
+    if (const auto id = PathId(path,
+            R"(/api/v1/assets/([0-9]+)/(upload-url|download-url))");
+        id && method == "GET")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        const Json asset = db.One(
+            "SELECT creator_id, state, price, storage_key FROM assets WHERE id = ?", *id);
+        if (asset.is_null())
+        {
+            Error(response, 404, "Asset not found");
+            return;
+        }
+        const bool upload = path.rfind("/upload-url") != std::string::npos;
+        const bool owner = asset.value("creator_id", 0LL) == auth.id;
+        const bool inventory = !db.One(
+            "SELECT asset_id FROM inventory WHERE user_id = ? AND asset_id = ?",
+            auth.id, *id).is_null();
+        const bool freeApproved = asset.value("state", "") == "approved" &&
+                                  asset.value("price", 0LL) == 0;
+        if ((upload && !owner && auth.role != "admin") ||
+            (!upload && !owner && !inventory && !freeApproved))
+        {
+            Error(response, 403, "This account is not authorized for this asset operation");
+            return;
+        }
+        std::string key = asset.value("storage_key", "");
+        if (path.rfind("/upload-url") != std::string::npos)
+        {
+            key = "assets/" + std::to_string(*id) + "/" + RandomHex(16);
+            std::string contentBase = publicBaseUrl;
+            while (!contentBase.empty() && contentBase.back() == '/')
+                contentBase.pop_back();
+            db.Execute("UPDATE assets SET storage_key = ?, content_url = ? WHERE id = ?",
+                       key, contentBase + "/" + key, *id);
+        }
+        else
+        {
+            const std::regex keyPattern("^assets/" + std::to_string(*id) +
+                                        "/[0-9a-f]{32}$");
+            if (!std::regex_match(key, keyPattern))
+            {
+                Error(response, 404, "Asset payload is not available");
+                return;
+            }
+        }
+        const char* cdn = std::getenv("KLYRO_CDN_URL");
+        const char* s3 = std::getenv("KLYRO_S3_PUBLIC_URL");
+        std::string base = cdn && *cdn ? cdn : (s3 && *s3 ? s3 : publicBaseUrl);
+        while (!base.empty() && base.back() == '/')
+            base.pop_back();
+        const char* signingSecret = std::getenv("KLYRO_ASSET_SIGNING_SECRET");
+        const std::string secret = signingSecret && *signingSecret
+            ? signingSecret : "klyro-local-development-asset-signing";
+        const std::string expires = std::to_string(
+            std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count() + 900);
+        const std::string signature = HmacSha256(secret, key + ":" + expires);
+        const std::string signedUrl = base + "/" + key + "?expires=" + expires +
+                                      "&signature=" + signature;
+        if (upload)
+            Success(response, {{"uploadUrl", signedUrl}, {"method", "PUT"},
+                               {"key", key}, {"expiresAt", expires}});
+        else
+            Success(response, {{"downloadUrl", signedUrl}, {"expiresAt", expires}});
         return;
     }
 
@@ -2670,6 +3944,50 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             Error(response, 403, "Cannot modify this asset");
             return;
         }
+        constexpr std::size_t MaxAssetBytes = 25 * 1024 * 1024;
+        if (request.body.empty() || request.body.size() > MaxAssetBytes)
+        {
+            Error(response, request.body.empty() ? 400 : 413,
+                  "Asset payload must be between 1 byte and 25 MiB");
+            return;
+        }
+        const Json details = db.One(
+            "SELECT asset_type, mime_type FROM assets WHERE id = ?", *id);
+        if (details.is_null() ||
+            !ValidAssetMimeType(Json(details.value("mime_type", ""))))
+        {
+            Error(response, 400, "Asset file type is not supported");
+            return;
+        }
+        if (details.value("asset_type", "") == "studio-project")
+        {
+            constexpr std::size_t MaxProjectAssetBytes = 512 * 1024;
+            if (details.value("mime_type", "") != "application/json")
+            {
+                Error(response, 400, "Studio project assets must use application/json");
+                return;
+            }
+            if (request.body.size() > MaxProjectAssetBytes)
+            {
+                Error(response, 413, "Studio project asset exceeds the 512 KiB limit");
+                return;
+            }
+            const Json project = Json::parse(request.body, nullptr, false);
+            std::string projectError;
+            if (project.is_discarded() || !ValidProject(project) ||
+                !GameLogic::ValidateProject(project, projectError))
+            {
+                Error(response, 400, projectError.empty()
+                    ? "Invalid Studio project asset"
+                    : "Invalid Studio project asset: " + projectError);
+                return;
+            }
+            if (!ProjectMeshAssetsAuthorized(db, auth, project, projectError))
+            {
+                Error(response, 403, projectError);
+                return;
+            }
+        }
         const std::string key = "assets/" + std::to_string(*id) + "/" + RandomHex(16);
         const char* provider = std::getenv("KLYRO_ASSET_PROVIDER");
         if (provider && std::string(provider) == "s3")
@@ -2691,7 +4009,13 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
             return;
         }
         const auto destination = assetDirectory / key;
-        std::filesystem::create_directories(destination.parent_path());
+        std::error_code fileError;
+        std::filesystem::create_directories(destination.parent_path(), fileError);
+        if (fileError)
+        {
+            Error(response, 500, "Could not create the asset storage directory");
+            return;
+        }
         std::ofstream output(destination, std::ios::binary | std::ios::trunc);
         if (!output || !output.write(request.body.data(),
                                      static_cast<std::streamsize>(request.body.size())))
@@ -2699,9 +4023,14 @@ void HandleRequest(Database& db, RealtimeHub& realtime, GameLogic& gameLogic,
         std::string base = publicBaseUrl;
         while (!base.empty() && base.back() == '/')
             base.pop_back();
-        const std::string contentUrl = base + "/assets/" + key;
-        db.Execute("UPDATE assets SET content_url = ? WHERE id = ?", contentUrl, *id);
-        Success(response, {{"id", *id}, {"contentUrl", contentUrl}});
+        const std::string contentUrl = base + "/" + key;
+        const std::string hash = Sha256(request.body);
+        db.Execute("UPDATE assets SET content_url = ?, storage_key = ?, size_bytes = ?, "
+                   "content_hash = ? WHERE id = ?",
+                   contentUrl, key, request.body.size(), hash, *id);
+        Success(response, {{"id", *id}, {"assetId", std::to_string(*id)},
+                           {"contentUrl", contentUrl}, {"sizeBytes", request.body.size()},
+                           {"sha256", hash}});
         return;
     }
 

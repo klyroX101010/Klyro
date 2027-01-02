@@ -71,6 +71,23 @@ public:
                          const std::string& description);
     ApiResult FetchGameProject(long long gameId);
     ApiResult SaveGameProject(long long gameId, const nlohmann::json& project);
+    ApiResult SaveGameProject(long long gameId, const nlohmann::json& project,
+                              long long expectedRevision);
+    ApiResult SaveGameProject(long long gameId, const nlohmann::json& project,
+                              long long expectedRevision,
+                              const nlohmann::json& baseProject);
+    ApiResult FetchStudioVersions(long long gameId);
+    ApiResult RestoreStudioVersion(long long gameId, long long versionId,
+                                   long long expectedRevision);
+    ApiResult FetchStudioCollaboration(long long gameId);
+    ApiResult UpdateStudioPresence(long long gameId, const std::string& selectedPart,
+                                   const nlohmann::json& cursor);
+    ApiResult LeaveStudioCollaboration(long long gameId);
+    ApiResult AcquireStudioPartLock(long long gameId, const std::string& partName);
+    ApiResult ReleaseStudioPartLock(long long gameId, const std::string& partName);
+    ApiResult AddStudioCollaborator(long long gameId, long long userId,
+                                    const std::string& permission);
+    ApiResult RemoveStudioCollaborator(long long gameId, long long userId);
     ApiResult VisitGame(long long gameId);
     ApiResult JoinGame(long long gameId, const std::string& shareCode = {});
     ApiResult SyncGame(long long gameId, float x, float y, float z, float yaw,
@@ -81,6 +98,16 @@ public:
     ApiResult LeaveGame(long long gameId);
     ApiResult FetchInventory();
     ApiResult FetchAssets();
+    ApiResult FetchAssetLibrary();
+    ApiResult CreateStudioAsset(const std::string& name,
+                                const std::string& description,
+                                const std::string& assetType,
+                                const std::string& sourceFormat,
+                                const std::string& mimeType,
+                                const nlohmann::json& metadata,
+                                long long price = 0);
+    ApiResult UploadStudioAsset(long long assetId, const std::string& payload);
+    ApiResult DownloadStudioAsset(long long assetId, std::string& payload);
     ApiResult PurchaseAsset(long long assetId);
     ApiResult FetchGamePasses(long long gameId);
     ApiResult PurchaseGamePass(long long passId);
@@ -130,6 +157,15 @@ private:
                       int readTimeoutMs = 5000,
                       const std::vector<std::pair<std::string, std::string>>& extraHeaders =
                           std::vector<std::pair<std::string, std::string>>());
+    ApiResult RequestRaw(const char* method, const std::string& path,
+                         const std::string& payload,
+                         const std::string& contentType,
+                         bool authenticated,
+                         int connectionTimeoutMs,
+                         int readTimeoutMs,
+                         std::string* rawResponse = nullptr,
+                         const std::vector<std::pair<std::string, std::string>>& extraHeaders =
+                             std::vector<std::pair<std::string, std::string>>());
     ApiResult AcquireCaptchaToken(const std::string& action, int keyEvents);
     void ParseUser(const nlohmann::json& data);
 

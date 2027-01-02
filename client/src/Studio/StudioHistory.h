@@ -13,6 +13,7 @@ class StudioHistory
 public:
     static constexpr size_t MaxSnapshots = 100;
     static constexpr size_t MaxParts = 256;
+    static constexpr size_t MaxSnapshotBytes = 32 * 1024 * 1024;
 
     void Reset()
     {
@@ -24,17 +25,21 @@ public:
     {
         if (m_Undo.size() == MaxSnapshots)
             m_Undo.erase(m_Undo.begin());
-        m_Undo.push_back({project.parts, project.prefabs});
+        m_Undo.push_back(MakeSnapshot(project));
         m_Redo.clear();
+        Trim(m_Undo);
     }
 
     bool Undo(StudioProject& project)
     {
         if (m_Undo.empty())
             return false;
-        m_Redo.push_back({project.parts, project.prefabs});
+        m_Redo.push_back(MakeSnapshot(project));
+        Trim(m_Redo);
         project.parts = std::move(m_Undo.back().parts);
         project.prefabs = std::move(m_Undo.back().prefabs);
+        project.terrain = std::move(m_Undo.back().terrain);
+        project.meshes = std::move(m_Undo.back().meshes);
         m_Undo.pop_back();
         return true;
     }
@@ -43,9 +48,12 @@ public:
     {
         if (m_Redo.empty())
             return false;
-        m_Undo.push_back({project.parts, project.prefabs});
+        m_Undo.push_back(MakeSnapshot(project));
+        Trim(m_Undo);
         project.parts = std::move(m_Redo.back().parts);
         project.prefabs = std::move(m_Redo.back().prefabs);
+        project.terrain = std::move(m_Redo.back().terrain);
+        project.meshes = std::move(m_Redo.back().meshes);
         m_Redo.pop_back();
         return true;
     }
@@ -150,7 +158,38 @@ private:
     {
         std::vector<StudioPart> parts;
         std::vector<StudioPrefab> prefabs;
+        StudioTerrain terrain;
+        std::vector<StudioMeshAsset> meshes;
     };
+
+    static Snapshot MakeSnapshot(const StudioProject& project)
+    {
+        return {project.parts, project.prefabs, project.terrain, project.meshes};
+    }
+
+    static size_t SnapshotBytes(const Snapshot& snapshot)
+    {
+        size_t bytes = sizeof(Snapshot);
+        for (const StudioMeshAsset& asset : snapshot.meshes)
+            bytes += asset.assetId.size() + asset.name.size() +
+                     asset.sourceFormat.size() + asset.mimeType.size() +
+                     asset.payloadEncoding.size() + asset.sha256.size() +
+                     asset.payload.size();
+        return bytes;
+    }
+
+    static void Trim(std::vector<Snapshot>& snapshots)
+    {
+        size_t bytes = 0;
+        for (const Snapshot& snapshot : snapshots)
+            bytes += SnapshotBytes(snapshot);
+        while (!snapshots.empty() &&
+               (snapshots.size() > MaxSnapshots || bytes > MaxSnapshotBytes))
+        {
+            bytes -= SnapshotBytes(snapshots.front());
+            snapshots.erase(snapshots.begin());
+        }
+    }
 
     std::vector<Snapshot> m_Undo;
     std::vector<Snapshot> m_Redo;

@@ -85,16 +85,17 @@ struct PersistentHttpCache
 template <typename HttpClient>
 httplib::Result SendHttpRequest(HttpClient& http, const std::string& method,
                                 const std::string& path, const httplib::Headers& headers,
-                                const std::string& payload)
+                                const std::string& payload,
+                                const std::string& contentType)
 {
     if (method == "GET")
         return http.Get(path, headers);
     if (method == "POST")
-        return http.Post(path, headers, payload, "application/json");
+        return http.Post(path, headers, payload, contentType);
     if (method == "PATCH")
-        return http.Patch(path, headers, payload, "application/json");
+        return http.Patch(path, headers, payload, contentType);
     if (method == "PUT")
-        return http.Put(path, headers, payload, "application/json");
+        return http.Put(path, headers, payload, contentType);
     return http.Delete(path, headers);
 }
 
@@ -193,6 +194,16 @@ ApiResult ApiClient::Request(const char* method, const std::string& path,
                              int connectionTimeoutMs, int readTimeoutMs,
                              const std::vector<std::pair<std::string, std::string>>& extraHeaders)
 {
+    return RequestRaw(method, path, body.dump(), "application/json", authenticated,
+                      connectionTimeoutMs, readTimeoutMs, nullptr, extraHeaders);
+}
+
+ApiResult ApiClient::RequestRaw(
+    const char* method, const std::string& path, const std::string& payload,
+    const std::string& contentType, bool authenticated, int connectionTimeoutMs,
+    int readTimeoutMs, std::string* rawResponse,
+    const std::vector<std::pair<std::string, std::string>>& extraHeaders)
+{
     if (!m_ConfigurationError.empty())
         return {false, 0, m_ConfigurationError, nlohmann::json::object()};
     if (m_Host.empty())
@@ -203,13 +214,12 @@ ApiResult ApiClient::Request(const char* method, const std::string& path,
         return {false, 0, "Unsupported request", nlohmann::json::object()};
 
     httplib::Headers headers;
-    headers.emplace("Content-Type", "application/json");
+    headers.emplace("Content-Type", contentType);
     for (const auto& header : extraHeaders)
         headers.emplace(header.first, header.second);
     if (authenticated && !m_Token.empty())
         headers.emplace("Authorization", "Bearer " + m_Token);
 
-    std::string payload = body.dump();
     thread_local PersistentHttpCache cache;
     if (cache.host != m_Host || cache.port != m_Port || cache.ssl != m_SSL)
     {
@@ -236,14 +246,16 @@ ApiResult ApiClient::Request(const char* method, const std::string& path,
             cache.tls->enable_server_certificate_verification(true);
         }
         configure(*cache.tls);
-        result = SendHttpRequest(*cache.tls, methodName, path, headers, payload);
+        result = SendHttpRequest(*cache.tls, methodName, path, headers, payload,
+                                 contentType);
     }
     else
     {
         if (!cache.plain)
             cache.plain = std::make_unique<httplib::Client>(m_Host, m_Port);
         configure(*cache.plain);
-        result = SendHttpRequest(*cache.plain, methodName, path, headers, payload);
+        result = SendHttpRequest(*cache.plain, methodName, path, headers, payload,
+                                 contentType);
     }
     if (!result)
         cache.Reset();
@@ -254,6 +266,8 @@ ApiResult ApiClient::Request(const char* method, const std::string& path,
     ApiResult response;
     response.status = result->status;
     response.ok = result->status >= 200 && result->status < 300;
+    if (rawResponse && response.ok)
+        *rawResponse = result->body;
 
     nlohmann::json parsed = nlohmann::json::parse(result->body, nullptr, false);
     if (!parsed.is_discarded())
@@ -597,6 +611,112 @@ ApiResult ApiClient::SaveGameProject(long long gameId, const nlohmann::json& pro
                    {{"project", project}}, true);
 }
 
+ApiResult ApiClient::SaveGameProject(long long gameId, const nlohmann::json& project,
+                                     long long expectedRevision)
+{
+    if (gameId <= 0 || expectedRevision < 0)
+        return {false, 0, "Invalid game ID or project revision", nlohmann::json::object()};
+    return Request("PUT", "/api/v1/games/" + std::to_string(gameId) + "/project",
+                   {{"project", project}, {"expectedRevision", expectedRevision}}, true);
+}
+
+ApiResult ApiClient::SaveGameProject(long long gameId, const nlohmann::json& project,
+                                     long long expectedRevision,
+                                     const nlohmann::json& baseProject)
+{
+    if (gameId <= 0 || expectedRevision < 0 || !baseProject.is_object())
+        return {false, 0, "Invalid project, revision, or base snapshot",
+                nlohmann::json::object()};
+    return Request("PUT", "/api/v1/games/" + std::to_string(gameId) + "/project",
+                   {{"project", project}, {"expectedRevision", expectedRevision},
+                    {"baseProject", baseProject}}, true);
+}
+
+ApiResult ApiClient::FetchStudioVersions(long long gameId)
+{
+    if (gameId <= 0)
+        return {false, 0, "Invalid game ID", nlohmann::json::object()};
+    return Request("GET", "/api/v1/games/" + std::to_string(gameId) + "/versions",
+                   {}, true);
+}
+
+ApiResult ApiClient::RestoreStudioVersion(long long gameId, long long versionId,
+                                          long long expectedRevision)
+{
+    if (gameId <= 0 || versionId <= 0 || expectedRevision < 0)
+        return {false, 0, "Invalid game ID, version ID, or project revision",
+                nlohmann::json::object()};
+    return Request("POST", "/api/v1/games/" + std::to_string(gameId) +
+                       "/versions/" + std::to_string(versionId) + "/restore",
+                   {{"expectedRevision", expectedRevision}}, true);
+}
+
+ApiResult ApiClient::FetchStudioCollaboration(long long gameId)
+{
+    if (gameId <= 0)
+        return {false, 0, "Invalid game ID", nlohmann::json::object()};
+    return Request("GET", "/api/v1/games/" + std::to_string(gameId) +
+                   "/collaboration", {}, true);
+}
+
+ApiResult ApiClient::UpdateStudioPresence(long long gameId,
+                                          const std::string& selectedPart,
+                                          const nlohmann::json& cursor)
+{
+    if (gameId <= 0 || !cursor.is_object())
+        return {false, 0, "Invalid game ID or cursor", nlohmann::json::object()};
+    return Request("POST", "/api/v1/games/" + std::to_string(gameId) +
+                   "/collaboration",
+                   {{"selectedPart", selectedPart}, {"cursor", cursor}},
+                   true, 1000, 1500);
+}
+
+ApiResult ApiClient::LeaveStudioCollaboration(long long gameId)
+{
+    if (gameId <= 0)
+        return {false, 0, "Invalid game ID", nlohmann::json::object()};
+    return Request("POST", "/api/v1/games/" + std::to_string(gameId) +
+                   "/collaboration/leave", {}, true);
+}
+
+ApiResult ApiClient::AcquireStudioPartLock(long long gameId,
+                                           const std::string& partName)
+{
+    if (gameId <= 0 || partName.empty())
+        return {false, 0, "Invalid game ID or part name", nlohmann::json::object()};
+    return Request("POST", "/api/v1/games/" + std::to_string(gameId) +
+                   "/collaboration/locks", {{"partName", partName}}, true);
+}
+
+ApiResult ApiClient::ReleaseStudioPartLock(long long gameId,
+                                           const std::string& partName)
+{
+    if (gameId <= 0 || partName.empty())
+        return {false, 0, "Invalid game ID or part name", nlohmann::json::object()};
+    return Request("POST", "/api/v1/games/" + std::to_string(gameId) +
+                   "/collaboration/locks/release", {{"partName", partName}}, true);
+}
+
+ApiResult ApiClient::AddStudioCollaborator(long long gameId, long long userId,
+                                           const std::string& permission)
+{
+    if (gameId <= 0 || userId <= 0 ||
+        (permission != "viewer" && permission != "editor"))
+        return {false, 0, "Invalid game, user, or collaborator permission",
+                nlohmann::json::object()};
+    return Request("POST", "/api/v1/games/" + std::to_string(gameId) +
+                   "/collaborators",
+                   {{"userId", userId}, {"permission", permission}}, true);
+}
+
+ApiResult ApiClient::RemoveStudioCollaborator(long long gameId, long long userId)
+{
+    if (gameId <= 0 || userId <= 0)
+        return {false, 0, "Invalid game or user ID", nlohmann::json::object()};
+    return Request("DELETE", "/api/v1/games/" + std::to_string(gameId) +
+                   "/collaborators/" + std::to_string(userId), {}, true);
+}
+
 ApiResult ApiClient::VisitGame(long long gameId)
 {
     return Request("POST", "/api/v1/games/" + std::to_string(gameId) + "/visit", {}, true);
@@ -766,6 +886,54 @@ ApiResult ApiClient::FetchAssets()
     return Request("GET", "/api/v1/assets");
 }
 
+ApiResult ApiClient::FetchAssetLibrary()
+{
+    return Request("GET", "/api/v1/assets/library", {}, true);
+}
+
+ApiResult ApiClient::CreateStudioAsset(const std::string& name,
+                                       const std::string& description,
+                                       const std::string& assetType,
+                                       const std::string& sourceFormat,
+                                       const std::string& mimeType,
+                                       const nlohmann::json& metadata,
+                                       long long price)
+{
+    return Request("POST", "/api/v1/assets",
+                   {{"name", name}, {"description", description},
+                    {"assetType", assetType}, {"sourceFormat", sourceFormat},
+                    {"mimeType", mimeType}, {"metadata", metadata},
+                    {"price", price}},
+                   true);
+}
+
+ApiResult ApiClient::UploadStudioAsset(long long assetId,
+                                       const std::string& payload)
+{
+    if (assetId <= 0 || payload.empty() || payload.size() > 25 * 1024 * 1024)
+        return {false, 0, "Invalid asset ID or payload size",
+                nlohmann::json::object()};
+    ApiResult result = RequestRaw(
+        "POST", "/api/v1/assets/" + std::to_string(assetId) + "/upload",
+        payload, "application/octet-stream", true, 5000, 30000);
+    if (result.ok && result.data.is_object() && result.data.contains("uploadUrl"))
+        return {false, result.status,
+                "This server requires a signed object-storage upload workflow, which "
+                "is not supported by the Studio asset publisher",
+                result.data};
+    return result;
+}
+
+ApiResult ApiClient::DownloadStudioAsset(long long assetId, std::string& payload)
+{
+    payload.clear();
+    if (assetId <= 0)
+        return {false, 0, "Invalid asset ID", nlohmann::json::object()};
+    return RequestRaw("GET", "/api/v1/assets/" + std::to_string(assetId) +
+                      "/content", {}, "application/octet-stream", true,
+                      5000, 30000, &payload);
+}
+
 ApiResult ApiClient::PurchaseAsset(long long assetId)
 {
     ApiResult result = Request("POST", "/api/v1/assets/" +
@@ -814,7 +982,8 @@ ApiResult ApiClient::FetchFriends()
 
 ApiResult ApiClient::SearchUsers(const std::string& search)
 {
-    return Request("GET", "/api/v1/users?search=" + EncodeQueryParameter(search), {}, true);
+    return Request("GET", "/api/v1/users?search=" + EncodeQueryParameter(search) +
+                   "&limit=100", {}, true);
 }
 
 ApiResult ApiClient::FetchFriendRequests()

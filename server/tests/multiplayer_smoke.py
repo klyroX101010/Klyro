@@ -3695,6 +3695,177 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         assert status == 201, (status, game)
         game_id = game["id"]
 
+        studio_project = {
+            "version": 1,
+            "name": "Team Create smoke",
+            "description": "",
+            "script": "",
+            "parts": [{
+                "name": "Block", "position": [0, 0, 0], "size": [1, 1, 1],
+                "rotation": [0, 0, 0], "color": [1, 1, 1], "kind": "Part",
+                "damage": 0, "material": "Plastic", "texture": "None", "group": "",
+            }],
+            "prefabs": [],
+            "terrain": {
+                "enabled": False,
+                "heights": [0.0] * (33 * 33),
+                "paint": [0] * (32 * 32),
+                "waterEnabled": False,
+                "waterLevel": 0.0,
+            },
+            "meshes": [],
+            "animations": [],
+            "guiElements": [],
+        }
+        status, saved = request(
+            base, f"/api/v1/games/{game_id}/project", "PUT",
+            {"project": studio_project, "expectedRevision": 0}, tokens[0],
+        )
+        assert status == 200 and saved["revision"] == 1, (status, saved)
+        status, collaborator = request(
+            base, f"/api/v1/games/{game_id}/collaborators", "POST",
+            {"userId": user_ids[1], "permission": "editor"}, tokens[0],
+        )
+        assert status == 200 and collaborator["permission"] == "editor", (status, collaborator)
+        status, loaded = request(
+            base, f"/api/v1/games/{game_id}/project", token=tokens[1]
+        )
+        assert status == 200 and loaded["project"] == studio_project
+        assert loaded["revision"] == 1, loaded
+
+        status, presence = request(
+            base, f"/api/v1/games/{game_id}/collaboration", "POST",
+            {"selectedPart": "Block", "cursor": {"x": 1, "y": 2, "z": 3}},
+            tokens[1],
+        )
+        assert status == 200 and presence["presence"][0]["userId"] == user_ids[1], presence
+        status, locked = request(
+            base, f"/api/v1/games/{game_id}/collaboration/locks", "POST",
+            {"partName": "Block"}, tokens[1],
+        )
+        assert status == 200, (status, locked)
+        status, conflict = request(
+            base, f"/api/v1/games/{game_id}/collaboration/locks", "POST",
+            {"partName": "Block"}, tokens[0],
+        )
+        assert status == 409, (status, conflict)
+        changed_project = json.loads(json.dumps(studio_project))
+        changed_project["parts"][0]["position"][0] = 4
+        status, lock_conflict = request(
+            base, f"/api/v1/games/{game_id}/project", "PUT",
+            {"project": changed_project, "expectedRevision": 1}, tokens[0],
+        )
+        assert status == 409 and "locked" in lock_conflict["error"], (status, lock_conflict)
+
+        status, released = request(
+            base, f"/api/v1/games/{game_id}/collaboration/locks/release", "POST",
+            {"partName": "Block"}, tokens[1],
+        )
+        assert status == 200 and released["released"] is True, (status, released)
+        status, left = request(
+            base, f"/api/v1/games/{game_id}/collaboration/leave", "POST",
+            {}, tokens[1],
+        )
+        assert status == 200 and left["left"] is True, (status, left)
+        status, inactive_presence = request(
+            base, f"/api/v1/games/{game_id}/collaboration", token=tokens[0]
+        )
+        assert status == 200 and not inactive_presence["presence"], inactive_presence
+        status, saved = request(
+            base, f"/api/v1/games/{game_id}/project", "PUT",
+            {"project": changed_project, "expectedRevision": 1,
+             "baseProject": studio_project}, tokens[1],
+        )
+        assert status == 200 and saved["revision"] == 2, (status, saved)
+        forged_base = json.loads(json.dumps(studio_project))
+        forged_base["description"] = "not the revision 1 snapshot"
+        status, rejected_base = request(
+            base, f"/api/v1/games/{game_id}/project", "PUT",
+            {"project": studio_project, "expectedRevision": 1,
+             "baseProject": forged_base}, tokens[0],
+        )
+        assert status == 409 and "Base snapshot" in rejected_base["error"], (
+            status, rejected_base
+        )
+        overlapping_project = json.loads(json.dumps(studio_project))
+        overlapping_project["parts"][0]["position"][0] = 8
+        status, overlap = request(
+            base, f"/api/v1/games/{game_id}/project", "PUT",
+            {"project": overlapping_project, "expectedRevision": 1,
+             "baseProject": studio_project}, tokens[0],
+        )
+        assert status == 409 and "overlap" in overlap["error"], (status, overlap)
+        owner_project = json.loads(json.dumps(studio_project))
+        owner_project["description"] = "Owner note"
+        status, merged = request(
+            base, f"/api/v1/games/{game_id}/project", "PUT",
+            {"project": owner_project, "expectedRevision": 1,
+             "baseProject": studio_project}, tokens[0],
+        )
+        assert status == 200 and merged["revision"] == 3, (status, merged)
+        assert merged["project"]["description"] == "Owner note", merged
+        assert merged["project"]["parts"][0]["position"][0] == 4, merged
+        status, history = request(
+            base, f"/api/v1/games/{game_id}/versions", token=tokens[0]
+        )
+        assert status == 200 and len(history["versions"]) == 3, history
+        initial_version_id = history["versions"][-1]["id"]
+        status, restored = request(
+            base, f"/api/v1/games/{game_id}/versions/{initial_version_id}/restore",
+            "POST", {"expectedRevision": 3}, tokens[0],
+        )
+        assert status == 200 and restored["revision"] == 4, (status, restored)
+        assert restored["project"] == studio_project, restored
+        status, stale = request(
+            base, f"/api/v1/games/{game_id}/project", "PUT",
+            {"project": changed_project, "expectedRevision": 3}, tokens[0],
+        )
+        assert status == 409, (status, stale)
+
+        retained_project = json.loads(json.dumps(studio_project))
+        current_revision = 4
+        for index in range(47):
+            retained_project["description"] = f"history-{index}"
+            status, saved = request(
+                base, f"/api/v1/games/{game_id}/project", "PUT",
+                {"project": retained_project, "expectedRevision": current_revision},
+                tokens[0],
+            )
+            assert status == 200, (status, saved)
+            current_revision = saved["revision"]
+        status, bounded_history = request(
+            base, f"/api/v1/games/{game_id}/versions", token=tokens[0]
+        )
+        assert status == 200 and len(bounded_history["versions"]) == 50, bounded_history
+        status, expired_base = request(
+            base, f"/api/v1/games/{game_id}/project", "PUT",
+            {"project": studio_project, "expectedRevision": 1,
+             "baseProject": studio_project}, tokens[1],
+        )
+        assert status == 409 and "Base snapshot" in expired_base["error"], (
+            status, expired_base
+        )
+
+        status, viewer = request(
+            base, f"/api/v1/games/{game_id}/collaborators", "POST",
+            {"userId": user_ids[1], "permission": "viewer"}, tokens[0],
+        )
+        assert status == 200, (status, viewer)
+        status, denied_save = request(
+            base, f"/api/v1/games/{game_id}/project", "PUT",
+            {"project": studio_project, "expectedRevision": current_revision}, tokens[1],
+        )
+        assert status == 403, (status, denied_save)
+        status, removed = request(
+            base, f"/api/v1/games/{game_id}/collaborators/{user_ids[1]}",
+            "DELETE", token=tokens[0],
+        )
+        assert status == 200, (status, removed)
+        status, denied_collaboration = request(
+            base, f"/api/v1/games/{game_id}/collaboration", token=tokens[1]
+        )
+        assert status == 404, (status, denied_collaboration)
+
         for index, token in enumerate(tokens):
             status, joined = request(
                 base, f"/api/v1/games/{game_id}/join", "POST", {}, token

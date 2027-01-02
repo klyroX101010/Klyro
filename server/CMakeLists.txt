@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(nlohmann_json REQUIRED)
 find_package(SQLite3 REQUIRED)
 find_package(OpenSSL REQUIRED)
+find_package(ZLIB REQUIRED)
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(HTTPLIB REQUIRED IMPORTED_TARGET cpp-httplib)
@@ -35,6 +36,8 @@ add_executable(klyro-backend
     src/ResponseActions.cpp
     src/Roles.cpp
     ../client/src/Studio/KlyroScript.cpp
+    ../client/src/Studio/StudioFeatures.cpp
+    ../client/src/Studio/StudioGeometry.cpp
     ../client/src/Studio/StudioProject.cpp
 )
 target_include_directories(klyro-backend PRIVATE src)
@@ -42,12 +45,17 @@ target_include_directories(klyro-backend SYSTEM PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../client/src/Studio"
     "${GLM_INCLUDE_DIR}"
 )
+set_source_files_properties(
+    "${CMAKE_CURRENT_SOURCE_DIR}/../client/src/Studio/StudioGeometry.cpp"
+    PROPERTIES COMPILE_DEFINITIONS KLYRO_STUDIO_GEOMETRY_NO_GLTF_IMPORT
+)
 target_link_libraries(klyro-backend
     PRIVATE
     nlohmann_json::nlohmann_json
     SQLite::SQLite3
     OpenSSL::Crypto
     OpenSSL::SSL
+    ZLIB::ZLIB
     Threads::Threads
     PkgConfig::HTTPLIB
 )
@@ -78,6 +86,13 @@ if(BUILD_TESTING)
         add_test(NAME backend-game-logic-smoke
             COMMAND Python3::Interpreter
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/game_logic_smoke.py"
+                "$<TARGET_FILE:klyro-backend>"
+                "${CMAKE_CURRENT_SOURCE_DIR}/migrations"
+                "${CMAKE_CURRENT_SOURCE_DIR}/web"
+        )
+        add_test(NAME backend-asset-library-smoke
+            COMMAND Python3::Interpreter
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/asset_library_smoke.py"
                 "$<TARGET_FILE:klyro-backend>"
                 "${CMAKE_CURRENT_SOURCE_DIR}/migrations"
                 "${CMAKE_CURRENT_SOURCE_DIR}/web"

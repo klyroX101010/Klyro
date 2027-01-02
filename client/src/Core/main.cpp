@@ -92,6 +92,7 @@ struct WorldBlock
     std::string name;
     std::string material = "Plastic";
     std::string texture = "None";
+    bool renderVisible = true;
 };
 
 static glm::mat4 BlockMatrix(const WorldBlock& block)
@@ -123,6 +124,15 @@ struct RemoteAvatar
     float interpolationDuration = 0.0f;
     unsigned long long seenSnapshot = 0;
     std::chrono::steady_clock::time_point lastUpdate{};
+};
+
+struct LocalStudioFakePlayer
+{
+    Character character;
+    glm::vec3 position{0.0f};
+    glm::vec3 spawnPosition{0.0f};
+    float ageSeconds = 0.0f;
+    std::set<size_t> touchingEvents;
 };
 
 static glm::vec3 AvatarColor(const std::string& color)
@@ -313,6 +323,7 @@ static int RunApp()
     std::vector<Box> colliders;
     std::vector<WorldBlock> gameBlocks;
     bool blockSandboxMode = false;
+    bool activeStudioScript = false;
     std::string activeGameGenre;
     auto addGameBlock = [&](const glm::vec3& position, const glm::vec3& size,
                             const glm::vec3& color)
@@ -384,6 +395,8 @@ static int RunApp()
             gameBlocks.back().name = part.name;
             gameBlocks.back().material = part.material;
             gameBlocks.back().texture = part.texture;
+            gameBlocks.back().renderVisible =
+                part.meshName.empty() || !activeStudioScript;
 
             const glm::vec3 half = part.size * 0.5f;
             colliders.back() = {
@@ -396,6 +409,22 @@ static int RunApp()
             {
                 spawn = part.position + glm::vec3(0.0f, part.size.y * 0.5f, 0.0f);
                 hasSpawn = true;
+            }
+        }
+        if (project.terrain.enabled)
+        {
+            for (int z = 0; z < StudioTerrain::CellResolution; ++z)
+            for (int x = 0; x < StudioTerrain::CellResolution; ++x)
+            {
+                const float worldX = static_cast<float>(x) - 15.5f;
+                const float worldZ = static_cast<float>(z) - 15.5f;
+                const float top = SampleStudioTerrainHeight(
+                    project.terrain, worldX, worldZ);
+                const float bottom = -16.0f;
+                addGameBlock({worldX, bottom, worldZ},
+                    {1.0f, std::max(0.05f, top - bottom), 1.0f},
+                    {0.30f, 0.62f, 0.28f});
+                gameBlocks.back().renderVisible = false;
             }
         }
         return spawn;
@@ -578,11 +607,19 @@ static int RunApp()
     std::string gameDescriptionInput;
     int pageTextField = -1;
     StudioProject studioProject = CreateDefaultStudioProject();
+    nlohmann::json studioCloudSnapshot = nlohmann::json::object();
+    nlohmann::json studioCollaborationState = nlohmann::json::object();
+    long long studioProjectRevision = 0;
+    long long studioObservedRevision = 0;
+    std::string studioLockedPart;
+    auto nextStudioPresenceUpdate = std::chrono::steady_clock::time_point{};
+    std::future<ApiResult> studioPresenceFuture;
     StudioProject activeStudioProject;
     StudioProject activeStudioBaseProject;
     KlyroScriptRuntime activeStudioScriptRuntime;
-    bool activeStudioScript = false;
     bool localRoundReset = false;
+    std::vector<float> activeStudioAnimationTimes;
+    std::vector<LocalStudioFakePlayer> localStudioFakePlayers;
     bool hasScriptPlayerState = false;
     long long appliedRound = 0;
     int scriptCoins = 0;
@@ -592,6 +629,159 @@ static int RunApp()
     int studioScriptScroll = 0;
     bool studioDraggingPart = false;
     StudioEditor studioEditor;
+    struct CachedStudioMesh
+    {
+        std::string sha256;
+        std::unique_ptr<Mesh> mesh;
+    };
+    std::map<std::string, CachedStudioMesh> studioMeshCache;
+    auto getStudioMesh = [&](const StudioProject& project,
+                             const std::string& meshName) -> Mesh*
+    {
+        const auto asset = std::find_if(project.meshes.begin(), project.meshes.end(),
+            [&](const StudioMeshAsset& candidate) { return candidate.name == meshName; });
+        if (asset == project.meshes.end())
+            return nullptr;
+        CachedStudioMesh& cached = studioMeshCache[asset->name];
+        if (!cached.mesh || cached.sha256 != asset->sha256)
+        {
+            std::vector<StudioMeshVertex> sourceVertices;
+            std::vector<std::uint32_t> sourceIndices;
+            std::string error;
+            if (!DecodeStudioMesh(*asset, sourceVertices, sourceIndices, error))
+            {
+                cached.mesh.reset();
+                cached.sha256 = asset->sha256;
+                return nullptr;
+            }
+            std::vector<Vertex> vertices;
+            vertices.reserve(sourceVertices.size());
+            for (const StudioMeshVertex& source : sourceVertices)
+                vertices.push_back({source.position, source.normal, source.uv});
+            std::vector<unsigned int> indices(sourceIndices.begin(), sourceIndices.end());
+            cached.mesh = std::make_unique<Mesh>(vertices, indices);
+            cached.sha256 = asset->sha256;
+        }
+        return cached.mesh.get();
+    };
+    struct CachedStudioTerrain
+    {
+        bool valid = false;
+        StudioTerrain source;
+        std::array<std::unique_ptr<Mesh>, 5> chunks;
+        std::unique_ptr<Mesh> water;
+    } studioTerrainCache;
+    auto updateStudioTerrainCache = [&](const StudioTerrain& terrain)
+    {
+        if (studioTerrainCache.valid && studioTerrainCache.source == terrain)
+            return;
+        studioTerrainCache.source = terrain;
+        studioTerrainCache.valid = true;
+        studioTerrainCache.chunks = {};
+        studioTerrainCache.water.reset();
+        if (!terrain.enabled)
+            return;
+        std::array<std::vector<StudioMeshVertex>, 5> chunkVertices;
+        std::array<std::vector<std::uint32_t>, 5> chunkIndices;
+        BuildStudioTerrainGeometry(terrain, chunkVertices, chunkIndices);
+        for (std::size_t i = 0; i < chunkVertices.size(); ++i)
+        {
+            if (chunkVertices[i].empty())
+                continue;
+            std::vector<Vertex> vertices;
+            vertices.reserve(chunkVertices[i].size());
+            for (const StudioMeshVertex& source : chunkVertices[i])
+                vertices.push_back({source.position, source.normal, source.uv});
+            std::vector<unsigned int> indices(
+                chunkIndices[i].begin(), chunkIndices[i].end());
+            studioTerrainCache.chunks[i] =
+                std::make_unique<Mesh>(vertices, indices);
+        }
+        if (terrain.waterEnabled)
+        {
+            const glm::vec3 normal(0.0f, 1.0f, 0.0f);
+            const std::vector<Vertex> vertices = {
+                {{-16.0f, terrain.waterLevel, -16.0f}, normal, {0.0f, 0.0f}},
+                {{16.0f, terrain.waterLevel, -16.0f}, normal, {1.0f, 0.0f}},
+                {{16.0f, terrain.waterLevel, 16.0f}, normal, {1.0f, 1.0f}},
+                {{-16.0f, terrain.waterLevel, 16.0f}, normal, {0.0f, 1.0f}},
+            };
+            const std::vector<unsigned int> indices = {0, 2, 1, 0, 3, 2};
+            studioTerrainCache.water =
+                std::make_unique<Mesh>(vertices, indices);
+        }
+    };
+    auto drawStudioGeometry = [&](const StudioProject& project,
+                                  Shader& targetShader, bool depthOnly)
+    {
+        for (auto cached = studioMeshCache.begin();
+             cached != studioMeshCache.end();)
+        {
+            const bool present = std::any_of(
+                project.meshes.begin(), project.meshes.end(),
+                [&](const StudioMeshAsset& asset)
+                { return asset.name == cached->first; });
+            if (!present)
+                cached = studioMeshCache.erase(cached);
+            else
+                ++cached;
+        }
+        updateStudioTerrainCache(project.terrain);
+        for (const StudioPart& part : project.parts)
+        {
+            if (part.meshName.empty())
+                continue;
+            Mesh* mesh = getStudioMesh(project, part.meshName);
+            if (!mesh)
+                continue;
+            const WorldBlock block{
+                part.position - glm::vec3(0.0f, part.size.y * 0.5f, 0.0f),
+                part.size, part.color, part.rotation};
+            if (!depthOnly)
+            {
+                Material material;
+                ApplyStudioSurface(material, part);
+                material.Apply(targetShader);
+            }
+            targetShader.SetMat4("model", BlockMatrix(block));
+            mesh->Draw();
+        }
+        if (!project.terrain.enabled)
+            return;
+        static const glm::vec3 terrainColors[5] = {
+            {0.30f, 0.62f, 0.28f}, {0.48f, 0.32f, 0.19f},
+            {0.82f, 0.72f, 0.45f}, {0.44f, 0.47f, 0.50f},
+            {0.12f, 0.48f, 0.78f},
+        };
+        for (std::size_t i = 0; i < studioTerrainCache.chunks.size(); ++i)
+        {
+            if (!studioTerrainCache.chunks[i])
+                continue;
+            if (!depthOnly)
+            {
+                Material material;
+                material.color = terrainColors[i];
+                material.specStrength = 0.08f;
+                material.shininess = 18.0f;
+                material.Apply(targetShader);
+            }
+            targetShader.SetMat4("model", glm::mat4(1.0f));
+            studioTerrainCache.chunks[i]->Draw();
+        }
+        if (studioTerrainCache.water)
+        {
+            if (!depthOnly)
+            {
+                Material material;
+                material.color = {0.10f, 0.42f, 0.82f};
+                material.specStrength = 0.72f;
+                material.shininess = 72.0f;
+                material.Apply(targetShader);
+            }
+            targetShader.SetMat4("model", glm::mat4(1.0f));
+            studioTerrainCache.water->Draw();
+        }
+    };
     std::string studioScriptOutput;
     long long selectedMessageFriend = 0;
     bool marketplaceSelected = false;
@@ -749,6 +939,8 @@ static int RunApp()
         activeStudioScriptRuntime = KlyroScriptRuntime{};
         activeStudioProject = StudioProject{};
         activeStudioBaseProject = StudioProject{};
+        activeStudioAnimationTimes.clear();
+        localStudioFakePlayers.clear();
         localRoundReset = false;
         hasScriptPlayerState = false;
         appliedRound = 0;
@@ -961,7 +1153,12 @@ static int RunApp()
         localRoundReset = true;
         StudioProject project = activeStudioBaseProject;
         KlyroScriptRuntime runtime;
+        const auto startedAt = std::chrono::steady_clock::now();
         const KlyroScriptResult result = RunKlyroScript(project, &runtime);
+        const float elapsedMilliseconds = std::chrono::duration<float, std::milli>(
+            std::chrono::steady_clock::now() - startedAt).count();
+        studioEditor.RecordScriptProfile(
+            elapsedMilliseconds, result.ok, "Startup script");
         if (!result.ok)
         {
             pageStatus = "KlyroScript round reset error: " + result.error;
@@ -970,18 +1167,25 @@ static int RunApp()
         }
         activeStudioProject = std::move(project);
         activeStudioScriptRuntime = std::move(runtime);
+        activeStudioAnimationTimes.assign(activeStudioProject.animations.size(), 0.0f);
         scriptCoins = 0;
         scriptTeam.clear();
         lastServerHealth = -1;
         hasScriptPlayerState = true;
+        localStudioFakePlayers.clear();
         enterGame(buildStudioWorld(activeStudioProject));
         character.SetShirtColor(AvatarColor(api.CurrentUser().avatarColor));
     };
 
     auto runStudioCallback = [&](const std::string& functionName)
     {
+        const auto startedAt = std::chrono::steady_clock::now();
         const KlyroScriptResult result = RunKlyroScriptFunction(
             activeStudioProject, activeStudioScriptRuntime, functionName);
+        const float elapsedMilliseconds = std::chrono::duration<float, std::milli>(
+            std::chrono::steady_clock::now() - startedAt).count();
+        studioEditor.RecordScriptProfile(
+            elapsedMilliseconds, result.ok, functionName);
         if (!result.ok)
         {
             pageStatus = "KlyroScript event error: " + result.error;
@@ -1029,6 +1233,72 @@ static int RunApp()
                 break;
         }
         localRoundReset = false;
+    };
+
+    auto startLocalStudioTest = [&](const StudioProject& baseProject,
+                                    int fakePlayerCount)
+    {
+        StudioProject testProject = baseProject;
+        KlyroScriptRuntime scriptRuntime;
+        const auto startedAt = std::chrono::steady_clock::now();
+        const KlyroScriptResult result = RunKlyroScript(testProject, &scriptRuntime);
+        const float elapsedMilliseconds = std::chrono::duration<float, std::milli>(
+            std::chrono::steady_clock::now() - startedAt).count();
+        studioEditor.RecordScriptProfile(
+            elapsedMilliseconds, result.ok, "Startup script");
+        studioScriptOutput = result.output;
+        if (!result.ok)
+        {
+            pageStatus = "KlyroScript error: " + result.error;
+            pageStatusIsError = true;
+            return false;
+        }
+
+        activeGameId = 0;
+        activeGameGenre = "Studio";
+        activeStudioBaseProject = baseProject;
+        activeStudioProject = std::move(testProject);
+        activeStudioScriptRuntime = std::move(scriptRuntime);
+        activeStudioAnimationTimes.assign(activeStudioProject.animations.size(), 0.0f);
+        activeStudioScript = true;
+        hasScriptPlayerState = true;
+        scriptCoins = 0;
+        scriptTeam.clear();
+        lastServerHealth = -1;
+        localStudioFakePlayers.clear();
+        const glm::vec3 spawn = buildStudioWorld(activeStudioProject);
+        enterGame(spawn);
+        character.SetShirtColor(AvatarColor(api.CurrentUser().avatarColor));
+        runLocalJoinEvents();
+
+        static const glm::vec3 fakeColors[] = {
+            {0.92f, 0.40f, 0.30f}, {0.42f, 0.72f, 0.95f},
+            {0.75f, 0.48f, 0.90f}, {0.95f, 0.72f, 0.30f},
+        };
+        const int count = std::clamp(fakePlayerCount, 0, 4);
+        for (int i = 0; i < count; ++i)
+        {
+            LocalStudioFakePlayer fake;
+            fake.spawnPosition = spawn + glm::vec3(
+                static_cast<float>(i + 1) * 2.0f, 0.0f, 2.0f);
+            fake.position = fake.spawnPosition;
+            fake.character.SetShirtColor(fakeColors[i]);
+            localStudioFakePlayers.push_back(std::move(fake));
+            const std::vector<std::string> joinFunctions =
+                activeStudioScriptRuntime.joinFunctions;
+            for (const std::string& functionName : joinFunctions)
+            {
+                localRoundReset = false;
+                if (!runStudioCallback(functionName) || localRoundReset)
+                    break;
+            }
+            localRoundReset = false;
+        }
+        pageStatus = count == 0 ? "Local play test started" :
+            "Local play test started with " + std::to_string(count) +
+                " fake player" + (count == 1 ? "" : "s");
+        pageStatusIsError = false;
+        return true;
     };
 
     auto setGameLaunchStage = [&](std::string stage)
@@ -1257,6 +1527,29 @@ static int RunApp()
         return true;
     };
 
+    auto currentStudioCloudProject = [&]()
+    {
+        nlohmann::json cloudProject = studioCloudSnapshot.is_object()
+            ? studioCloudSnapshot : nlohmann::json::object();
+        const nlohmann::json serializedProject = studioProject.ToJson();
+        for (const auto& [key, value] : serializedProject.items())
+            cloudProject[key] = value;
+        return cloudProject;
+    };
+
+    auto stopStudioCollaboration = [&]()
+    {
+        if (studioPresenceFuture.valid())
+        {
+            studioPresenceFuture.wait();
+            studioPresenceFuture.get();
+        }
+        if (studioProject.publishedGameId > 0 && api.IsLoggedIn())
+            api.LeaveStudioCollaboration(studioProject.publishedGameId);
+        studioLockedPart.clear();
+        studioCollaborationState = nlohmann::json::object();
+    };
+
     auto publishStudioProject = [&]()
     {
         bool createdGame = false;
@@ -1282,10 +1575,14 @@ static int RunApp()
             }
             gameId = createResult.data["id"].get<long long>();
             studioProject.publishedGameId = gameId;
+            studioProjectRevision = 0;
+            studioCloudSnapshot = nlohmann::json::object();
             createdGame = true;
         }
 
-        const ApiResult saveResult = api.SaveGameProject(gameId, studioProject.ToJson());
+        nlohmann::json cloudProject = currentStudioCloudProject();
+        const ApiResult saveResult = api.SaveGameProject(
+            gameId, cloudProject, studioProjectRevision, studioCloudSnapshot);
         if (!saveResult.ok)
         {
             pageStatus = "Could not save the game project: " + saveResult.message;
@@ -1293,7 +1590,11 @@ static int RunApp()
             {
                 const ApiResult deleteResult = api.DeleteGame(gameId);
                 if (deleteResult.ok)
+                {
                     studioProject.publishedGameId = 0;
+                    studioProjectRevision = 0;
+                    studioCloudSnapshot = nlohmann::json::object();
+                }
                 else
                     pageStatus += "; the empty game could not be removed: " +
                         deleteResult.message;
@@ -1301,6 +1602,34 @@ static int RunApp()
             pageStatusIsError = true;
             return false;
         }
+        if (!saveResult.data.is_object() ||
+            !saveResult.data.contains("revision") ||
+            !saveResult.data["revision"].is_number_integer() ||
+            !saveResult.data.contains("project"))
+        {
+            pageStatus = "The server saved the project but returned an invalid revision";
+            pageStatusIsError = true;
+            return false;
+        }
+        studioProjectRevision = saveResult.data["revision"].get<long long>();
+        studioCloudSnapshot = saveResult.data["project"];
+        if (studioCloudSnapshot != cloudProject)
+        {
+            StudioProject mergedProject;
+            std::string mergeError;
+            if (!StudioProject::FromJson(
+                    studioCloudSnapshot, mergedProject, mergeError))
+            {
+                pageStatus = "The server saved the project, but the merged scene "
+                    "could not be loaded: " + mergeError;
+                pageStatusIsError = true;
+                return false;
+            }
+            mergedProject.publishedGameId = gameId;
+            studioProject = std::move(mergedProject);
+            studioEditor.MarkLoaded(studioProject);
+        }
+        studioEditor.MarkSaved(studioProject);
 
         const ApiResult updateResult = api.UpdateGame(
             gameId, studioProject.name, studioProject.description);
@@ -1975,6 +2304,98 @@ static int RunApp()
         // --- Full-screen Studio: replaces the old Studio page ---
         if (homeScreen && activePage == 10 && !gameLaunchPending)
         {
+            const auto steadyNow = std::chrono::steady_clock::now();
+            if (studioPresenceFuture.valid() &&
+                studioPresenceFuture.wait_for(std::chrono::seconds(0)) ==
+                    std::future_status::ready)
+            {
+                const ApiResult presence = studioPresenceFuture.get();
+                if (presence.ok)
+                {
+                    studioCollaborationState = presence.data;
+                    if (presence.data.contains("revision") &&
+                        presence.data["revision"].is_number_integer())
+                    {
+                        const long long remoteRevision =
+                            presence.data["revision"].get<long long>();
+                        if (remoteRevision > studioProjectRevision)
+                        {
+                            if (currentStudioCloudProject() == studioCloudSnapshot)
+                            {
+                                const ApiResult remote = api.FetchGameProject(
+                                    studioProject.publishedGameId);
+                                StudioProject updatedProject;
+                                std::string updateError;
+                                if (remote.ok && remote.data.is_object() &&
+                                    remote.data.contains("project") &&
+                                    StudioProject::FromJson(
+                                        remote.data["project"], updatedProject,
+                                        updateError) &&
+                                    remote.data.contains("revision") &&
+                                    remote.data["revision"].is_number_integer())
+                                {
+                                    updatedProject.publishedGameId =
+                                        studioProject.publishedGameId;
+                                    studioProject = std::move(updatedProject);
+                                    studioProjectRevision =
+                                        remote.data["revision"].get<long long>();
+                                    studioCloudSnapshot = remote.data["project"];
+                                    studioEditor.MarkLoaded(studioProject);
+                                    studioObservedRevision = studioProjectRevision;
+                                    pageStatus = "Updated from another editor";
+                                    pageStatusIsError = false;
+                                }
+                                else
+                                {
+                                    pageStatus = remote.ok
+                                        ? (updateError.empty()
+                                            ? "The server returned an invalid Studio project"
+                                            : updateError)
+                                        : remote.message;
+                                    pageStatusIsError = true;
+                                }
+                            }
+                            else if (studioObservedRevision != remoteRevision)
+                            {
+                                studioObservedRevision = remoteRevision;
+                                pageStatus =
+                                    "Another editor saved changes. Use Reload cloud to discard your unsaved edits.";
+                                pageStatusIsError = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (studioProject.publishedGameId > 0 && api.IsLoggedIn() &&
+                !studioPresenceFuture.valid() &&
+                steadyNow >= nextStudioPresenceUpdate)
+            {
+                std::string selectedPart;
+                if (studioEditor.selected >= 0 &&
+                    studioEditor.selected < static_cast<int>(studioProject.parts.size()))
+                    selectedPart = studioProject.parts[
+                        static_cast<size_t>(studioEditor.selected)].name;
+                const glm::vec3 cursorPosition =
+                    studioEditor.camera.position + studioEditor.camera.Forward() * 10.0f;
+                const nlohmann::json cursor = {
+                    {"x", cursorPosition.x}, {"y", cursorPosition.y},
+                    {"z", cursorPosition.z}};
+                const long long gameId = studioProject.publishedGameId;
+                studioPresenceFuture = std::async(
+                    std::launch::async,
+                    [presenceApi = api, gameId, selectedPart, cursor]() mutable
+                    {
+                        return presenceApi.UpdateStudioPresence(
+                            gameId, selectedPart, cursor);
+                    });
+                nextStudioPresenceUpdate = steadyNow + std::chrono::seconds(3);
+            }
+            studioEditor.SetCollaborationState(studioCollaborationState);
+            studioEditor.partLockHeld = !studioLockedPart.empty() &&
+                studioEditor.selected >= 0 &&
+                studioEditor.selected < static_cast<int>(studioProject.parts.size()) &&
+                studioLockedPart == studioProject.parts[
+                    static_cast<size_t>(studioEditor.selected)].name;
             auto drawScene = [&](const Camera& cam)
             {
                 const glm::mat4 view = cam.GetView();
@@ -2004,19 +2425,26 @@ static int RunApp()
                 shader.SetFloat("detail", 1.0f);
                 for (const StudioPart& part : studioProject.parts)
                 {
+                    if (!part.meshName.empty())
+                        continue;
+                    const StudioPart previewPart =
+                        studioEditor.PreviewPart(studioProject, part);
                     Material material;
-                    ApplyStudioSurface(material, part);
+                    ApplyStudioSurface(material, previewPart);
                     material.Apply(shader);
                     shader.SetMat4("model", BlockMatrix(
-                        {part.position - glm::vec3(0.0f, part.size.y * 0.5f, 0.0f),
-                         part.size, part.color, part.rotation}));
+                        {previewPart.position -
+                             glm::vec3(0.0f, previewPart.size.y * 0.5f, 0.0f),
+                         previewPart.size, previewPart.color, previewPart.rotation}));
                     cube->Draw();
                 }
                 shader.SetFloat("detail", 0.0f);
+                drawStudioGeometry(studioProject, shader, false);
             };
             using Action = StudioEditor::Action;
             const Action action = studioEditor.Frame(window, hud, studioProject, pageStatus,
-                deltaTime, scrollDelta, mouseDelta, mousePressed, drawScene);
+                deltaTime, scrollDelta, mouseDelta, mousePressed, drawScene,
+                api.CurrentUser().id);
             std::string error;
             if (action == Action::Save || action == Action::SaveAndExit)
             {
@@ -2024,9 +2452,19 @@ static int RunApp()
                 pageStatus = ok ? "Project saved in Documents/KlyroStudio" : error;
                 pageStatusIsError = !ok;
                 if (ok) studioEditor.MarkSaved(studioProject);
-                if (ok && action == Action::SaveAndExit) { studioEditor.active = false; activePage = 0; }
+                if (ok && action == Action::SaveAndExit)
+                {
+                    stopStudioCollaboration();
+                    studioEditor.active = false;
+                    activePage = 0;
+                }
             }
-            else if (action == Action::Exit) { studioEditor.active = false; activePage = 0; }
+            else if (action == Action::Exit)
+            {
+                stopStudioCollaboration();
+                studioEditor.active = false;
+                activePage = 0;
+            }
             else if (action == Action::Load)
             {
                 StudioProject loaded;
@@ -2043,34 +2481,377 @@ static int RunApp()
             else if (action == Action::Publish) publishStudioProject();
             else if (action == Action::Share)
                 copyShareInfo(studioProject.publishedGameId, {}, {});
-            else if (action == Action::PlayTest)
+            else if (action == Action::AssetLibrary)
             {
-                StudioProject testProject = studioProject;
-                KlyroScriptRuntime scriptRuntime;
-                const KlyroScriptResult result =
-                    RunKlyroScript(testProject, &scriptRuntime);
-                if (result.ok)
+                const ApiResult result = api.FetchAssetLibrary();
+                if (result.ok && result.data.is_object() &&
+                    result.data.contains("assets") && result.data["assets"].is_array())
                 {
-                    activeGameId = 0;
-                    activeGameGenre = "Studio";
-                    activeStudioBaseProject = studioProject;
-                    activeStudioProject = std::move(testProject);
-                    activeStudioScriptRuntime = std::move(scriptRuntime);
-                    activeStudioScript = true;
-                    hasScriptPlayerState = true;
-                    scriptCoins = 0;
-                            scriptTeam.clear();
-                    lastServerHealth = -1;
-                    enterGame(buildStudioWorld(activeStudioProject));
-                    character.SetShirtColor(AvatarColor(api.CurrentUser().avatarColor));
-                    runLocalJoinEvents();
+                    studioEditor.SetAssetLibraryAssets(result.data["assets"]);
+                    studioEditor.ReportNotice(
+                        "Loaded " + std::to_string(result.data["assets"].size()) +
+                        " authorized assets");
                 }
                 else
                 {
-                    pageStatus = "KlyroScript error: " + result.error;
+                    const std::string message = result.ok
+                        ? "Asset library response is invalid" : result.message;
+                    studioEditor.ReportNotice(message);
+                    pageStatus = message;
                     pageStatusIsError = true;
                 }
             }
+            else if (action == Action::PublishAsset)
+            {
+                const std::string payload = studioProject.ToJson().dump();
+                if (payload.size() > 524288)
+                {
+                    studioEditor.ReportNotice("Project asset exceeds the 512 KiB limit");
+                    pageStatusIsError = true;
+                }
+                else
+                {
+                    const ApiResult created = api.CreateStudioAsset(
+                        studioProject.name, studioProject.description,
+                        "studio-project", "klyro-json", "application/json",
+                        {{"projectVersion", 1}});
+                    if (!created.ok)
+                    {
+                        studioEditor.ReportNotice(created.message);
+                        pageStatus = created.message;
+                        pageStatusIsError = true;
+                    }
+                    else
+                    {
+                        const long long assetId = created.data.value("id", 0LL);
+                        const ApiResult uploaded =
+                            api.UploadStudioAsset(assetId, payload);
+                        if (!uploaded.ok)
+                        {
+                            studioEditor.ReportNotice(uploaded.message);
+                            pageStatus = uploaded.message;
+                            pageStatusIsError = true;
+                        }
+                        else
+                        {
+                            const std::string message =
+                                "Project submitted to the asset library for review";
+                            studioEditor.ReportNotice(message);
+                            pageStatus = message;
+                            pageStatusIsError = false;
+                            const ApiResult library = api.FetchAssetLibrary();
+                            if (library.ok && library.data.is_object() &&
+                                library.data.contains("assets") &&
+                                library.data["assets"].is_array())
+                                studioEditor.SetAssetLibraryAssets(library.data["assets"]);
+                        }
+                    }
+                }
+            }
+            else if (action == Action::LoadAsset)
+            {
+                std::string payload;
+                const ApiResult downloaded =
+                    api.DownloadStudioAsset(studioEditor.RequestedAssetId(), payload);
+                if (!downloaded.ok)
+                {
+                    studioEditor.ReportNotice(downloaded.message);
+                    pageStatus = downloaded.message;
+                    pageStatusIsError = true;
+                }
+                else
+                {
+                    const nlohmann::json document =
+                        nlohmann::json::parse(payload, nullptr, false);
+                    StudioProject loaded;
+                    std::string error;
+                    if (document.is_discarded() ||
+                        !StudioProject::FromJson(document, loaded, error))
+                    {
+                        const std::string message = document.is_discarded()
+                            ? "Asset is not a valid Studio project" : error;
+                        studioEditor.ReportNotice(message);
+                        pageStatus = message;
+                        pageStatusIsError = true;
+                    }
+                    else
+                    {
+                        loaded.publishedGameId = studioProject.publishedGameId;
+                        studioProject = std::move(loaded);
+                        studioEditor.MarkLoaded(studioProject);
+                        const std::string message = "Opened project asset";
+                        studioEditor.ReportNotice(message);
+                        pageStatus = message;
+                        pageStatusIsError = false;
+                    }
+                }
+            }
+            else if (action == Action::Team)
+            {
+                if (studioProject.publishedGameId <= 0)
+                {
+                    pageStatus = "Publish this place before starting Team Create";
+                    pageStatusIsError = true;
+                }
+                else
+                {
+                    const ApiResult team = api.FetchStudioCollaboration(
+                        studioProject.publishedGameId);
+                    if (team.ok)
+                    {
+                        studioCollaborationState = team.data;
+                        studioEditor.SetCollaborationState(team.data);
+                        studioEditor.ShowTeam();
+                        pageStatus = "Team Create is connected";
+                        pageStatusIsError = false;
+                    }
+                    else
+                    {
+                        pageStatus = team.message;
+                        pageStatusIsError = true;
+                    }
+                }
+            }
+            else if (action == Action::InviteEditor ||
+                     action == Action::InviteViewer)
+            {
+                if (studioProject.publishedGameId <= 0 ||
+                    studioEditor.teamUsername.empty())
+                {
+                    pageStatus = "A published place and a username are required";
+                    pageStatusIsError = true;
+                }
+                else
+                {
+                    const ApiResult users = api.SearchUsers(studioEditor.teamUsername);
+                    long long invitedUserId = 0;
+                    if (users.ok && users.data.is_object() &&
+                        users.data.contains("users") && users.data["users"].is_array())
+                    {
+                        for (const nlohmann::json& user : users.data["users"])
+                        {
+                            if (user.is_object() &&
+                                user.value("username", std::string()) ==
+                                    studioEditor.teamUsername &&
+                                user.contains("id") && user["id"].is_number_integer())
+                            {
+                                invitedUserId = user["id"].get<long long>();
+                                break;
+                            }
+                        }
+                    }
+                    if (!users.ok)
+                    {
+                        pageStatus = users.message;
+                        pageStatusIsError = true;
+                    }
+                    else if (invitedUserId <= 0 ||
+                             invitedUserId == api.CurrentUser().id)
+                    {
+                        pageStatus = "No other account matches that exact username";
+                        pageStatusIsError = true;
+                    }
+                    else
+                    {
+                        const std::string permission =
+                            action == Action::InviteEditor ? "editor" : "viewer";
+                        const std::string invitedUsername = studioEditor.teamUsername;
+                        const ApiResult invite = api.AddStudioCollaborator(
+                            studioProject.publishedGameId, invitedUserId, permission);
+                        if (!invite.ok)
+                        {
+                            pageStatus = invite.message;
+                            pageStatusIsError = true;
+                        }
+                        else
+                        {
+                            const ApiResult team = api.FetchStudioCollaboration(
+                                studioProject.publishedGameId);
+                            if (team.ok)
+                            {
+                                studioCollaborationState = team.data;
+                                studioEditor.SetCollaborationState(team.data);
+                                studioEditor.ShowTeam();
+                            }
+                            pageStatus = "Added " + invitedUsername +
+                                " as a " + permission;
+                            pageStatusIsError = false;
+                        }
+                    }
+                }
+            }
+            else if (action == Action::History)
+            {
+                if (studioProject.publishedGameId <= 0)
+                {
+                    pageStatus = "Publish this place to create version history";
+                    pageStatusIsError = true;
+                }
+                else
+                {
+                    const ApiResult history = api.FetchStudioVersions(
+                        studioProject.publishedGameId);
+                    if (!history.ok)
+                    {
+                        pageStatus = history.message;
+                        pageStatusIsError = true;
+                    }
+                    else if (!history.data.is_object() ||
+                             !history.data.contains("versions") ||
+                             !history.data["versions"].is_array())
+                    {
+                        pageStatus = "The server returned an invalid version list";
+                        pageStatusIsError = true;
+                    }
+                    else
+                    {
+                        studioEditor.ShowHistory(history.data["versions"]);
+                        pageStatus = "Select a saved version to restore";
+                        pageStatusIsError = false;
+                    }
+                }
+            }
+            else if (action == Action::ReloadCloud)
+            {
+                if (studioProject.publishedGameId <= 0)
+                {
+                    pageStatus = "Publish this place before reloading from the cloud";
+                    pageStatusIsError = true;
+                }
+                else
+                {
+                    const ApiResult remote = api.FetchGameProject(
+                        studioProject.publishedGameId);
+                    StudioProject updatedProject;
+                    std::string updateError;
+                    if (!remote.ok)
+                    {
+                        pageStatus = remote.message;
+                        pageStatusIsError = true;
+                    }
+                    else if (!remote.data.is_object() ||
+                             !remote.data.contains("project") ||
+                             !StudioProject::FromJson(
+                                 remote.data["project"], updatedProject, updateError) ||
+                             !remote.data.contains("revision") ||
+                             !remote.data["revision"].is_number_integer())
+                    {
+                        pageStatus = updateError.empty()
+                            ? "The server returned an invalid Studio project"
+                            : "The server returned an invalid Studio project: " + updateError;
+                        pageStatusIsError = true;
+                    }
+                    else
+                    {
+                        updatedProject.publishedGameId =
+                            studioProject.publishedGameId;
+                        studioProject = std::move(updatedProject);
+                        studioProjectRevision =
+                            remote.data["revision"].get<long long>();
+                        studioObservedRevision = studioProjectRevision;
+                        studioCloudSnapshot = remote.data["project"];
+                        studioEditor.MarkLoaded(studioProject);
+                        if (!studioLockedPart.empty())
+                            api.ReleaseStudioPartLock(
+                                studioProject.publishedGameId, studioLockedPart);
+                        studioLockedPart.clear();
+                        pageStatus = "Cloud project reloaded";
+                        pageStatusIsError = false;
+                    }
+                }
+            }
+            else if (action == Action::TogglePartLock)
+            {
+                if (studioProject.publishedGameId <= 0 ||
+                    studioEditor.selected < 0 ||
+                    studioEditor.selected >= static_cast<int>(studioProject.parts.size()))
+                {
+                    pageStatus = "Publish this place and select a part to lock";
+                    pageStatusIsError = true;
+                }
+                else
+                {
+                    const std::string partName = studioProject.parts[
+                        static_cast<size_t>(studioEditor.selected)].name;
+                    if (studioLockedPart == partName)
+                    {
+                        const ApiResult released = api.ReleaseStudioPartLock(
+                            studioProject.publishedGameId, partName);
+                        if (released.ok)
+                        {
+                            studioLockedPart.clear();
+                            pageStatus = "Part lock released";
+                            pageStatusIsError = false;
+                        }
+                        else
+                        {
+                            pageStatus = released.message;
+                            pageStatusIsError = true;
+                        }
+                    }
+                    else
+                    {
+                        if (!studioLockedPart.empty())
+                            api.ReleaseStudioPartLock(
+                                studioProject.publishedGameId, studioLockedPart);
+                        const ApiResult acquired = api.AcquireStudioPartLock(
+                            studioProject.publishedGameId, partName);
+                        if (acquired.ok)
+                        {
+                            studioLockedPart = partName;
+                            pageStatus = "Part locked for editing";
+                            pageStatusIsError = false;
+                        }
+                        else
+                        {
+                            studioLockedPart.clear();
+                            pageStatus = acquired.message;
+                            pageStatusIsError = true;
+                        }
+                    }
+                }
+            }
+            else if (action == Action::RestoreVersion)
+            {
+                const ApiResult restored = api.RestoreStudioVersion(
+                    studioProject.publishedGameId, studioEditor.selectedVersionId,
+                    studioProjectRevision);
+                StudioProject restoredProject;
+                std::string restoreError;
+                if (!restored.ok)
+                {
+                    pageStatus = restored.message;
+                    pageStatusIsError = true;
+                }
+                else if (!restored.data.is_object() ||
+                         !restored.data.contains("project") ||
+                         !StudioProject::FromJson(
+                             restored.data["project"], restoredProject, restoreError) ||
+                         !restored.data.contains("revision") ||
+                         !restored.data["revision"].is_number_integer())
+                {
+                    pageStatus = restoreError.empty()
+                        ? "The server returned an invalid Studio version"
+                        : "The server returned an invalid Studio version: " + restoreError;
+                    pageStatusIsError = true;
+                }
+                else
+                {
+                    restoredProject.publishedGameId = studioProject.publishedGameId;
+                    studioProject = std::move(restoredProject);
+                    studioProjectRevision = restored.data["revision"].get<long long>();
+                    studioCloudSnapshot = restored.data["project"];
+                    studioEditor.MarkLoaded(studioProject);
+                    if (!studioLockedPart.empty())
+                        api.ReleaseStudioPartLock(
+                            studioProject.publishedGameId, studioLockedPart);
+                    studioLockedPart.clear();
+                    pageStatus = "Studio version restored";
+                    pageStatusIsError = false;
+                }
+            }
+            else if (action == Action::PlayTest)
+                startLocalStudioTest(studioProject, studioEditor.FakePlayerCount());
 #ifdef _WIN32
             hud.Begin(screenWidth, screenHeight);
             hud.SetVerticalOffset(0.0f);
@@ -2283,6 +3064,28 @@ static int RunApp()
         // --- Clicks on the in-game buttons and pause menu ---
         if (!homeScreen && mousePressed && !cursorCaptured)
         {
+            if (!menuOpen && activeStudioScript)
+            {
+                for (auto element = activeStudioProject.guiElements.rbegin();
+                     element != activeStudioProject.guiElements.rend(); ++element)
+                {
+                    if (element->type != "Button")
+                        continue;
+                    const StudioRect rect = ResolveStudioGuiLayout(
+                        *element, static_cast<float>(screenWidth),
+                        static_cast<float>(screenHeight));
+                    if (!inside(rect.x, rect.y, rect.width, rect.height))
+                        continue;
+                    if (element->scriptFunction.empty())
+                    {
+                        pageStatus = "GUI button has no script callback";
+                        pageStatusIsError = true;
+                    }
+                    else
+                        runStudioCallback(element->scriptFunction);
+                    break;
+                }
+            }
             if (menuOpen)
             {
                 const float menuTabWidth =
@@ -2842,6 +3645,22 @@ static int RunApp()
             }
             player.Update(input, deltaTime, colliders);
             character.Update(player.velocity, deltaTime, player.onGround);
+            for (size_t fakeIndex = 0;
+                 fakeIndex < localStudioFakePlayers.size(); ++fakeIndex)
+            {
+                LocalStudioFakePlayer& fake = localStudioFakePlayers[fakeIndex];
+                const glm::vec3 previousPosition = fake.position;
+                fake.ageSeconds += deltaTime;
+                const float phase = fake.ageSeconds * 0.65f +
+                    static_cast<float>(fakeIndex) * 1.57f;
+                fake.position = fake.spawnPosition + glm::vec3(
+                    std::sin(phase) * 5.0f, 0.0f,
+                    (std::cos(phase) - 1.0f) * 2.0f);
+                const glm::vec3 velocity = deltaTime > 0.0001f
+                    ? (fake.position - previousPosition) / deltaTime
+                    : glm::vec3(0.0f);
+                fake.character.Update(velocity, deltaTime, true);
+            }
 
             const bool keyE = window.IsKeyDown(GLFW_KEY_E);
             const bool keyQ = window.IsKeyDown(GLFW_KEY_Q);
@@ -3256,6 +4075,51 @@ static int RunApp()
         chatShowTimer = std::max(0.0f, chatShowTimer - deltaTime);
 
         combatState.Update(deltaTime);
+        if (!homeScreen && activeStudioScript &&
+            !activeStudioProject.animations.empty())
+        {
+            if (activeStudioAnimationTimes.size() !=
+                activeStudioProject.animations.size())
+                activeStudioAnimationTimes.assign(
+                    activeStudioProject.animations.size(), 0.0f);
+            bool animationChanged = false;
+            for (size_t animationIndex = 0;
+                 animationIndex < activeStudioProject.animations.size();
+                 ++animationIndex)
+            {
+                const StudioAnimation& animation =
+                    activeStudioProject.animations[animationIndex];
+                float& time = activeStudioAnimationTimes[animationIndex];
+                time += std::max(0.0f, deltaTime);
+                if (animation.loop && animation.durationSeconds > 0.0f)
+                    time = std::fmod(time, animation.durationSeconds);
+                else
+                    time = std::min(time, animation.durationSeconds);
+                for (const StudioAnimationTrack& track : animation.tracks)
+                {
+                    const auto part = std::find_if(
+                        activeStudioProject.parts.begin(),
+                        activeStudioProject.parts.end(),
+                        [&](const StudioPart& candidate)
+                        { return candidate.name == track.partName; });
+                    if (part == activeStudioProject.parts.end() ||
+                        track.keyframes.empty())
+                        continue;
+                    const StudioKeyframe frame =
+                        SampleStudioAnimation(animation, track, time);
+                    if (part->position != frame.position ||
+                        part->rotation != frame.rotation || part->size != frame.size)
+                    {
+                        part->position = frame.position;
+                        part->rotation = frame.rotation;
+                        part->size = frame.size;
+                        animationChanged = true;
+                    }
+                }
+            }
+            if (animationChanged)
+                buildStudioWorld(activeStudioProject);
+        }
         if (!homeScreen && activeStudioScript)
         {
             std::vector<std::string> dueFunctions;
@@ -3323,6 +4187,52 @@ static int RunApp()
                         break;
                     if (localRoundReset)
                         break;
+                }
+                for (size_t fakeIndex = 0;
+                     fakeIndex < localStudioFakePlayers.size() && !localRoundReset;
+                     ++fakeIndex)
+                {
+                    LocalStudioFakePlayer& fake = localStudioFakePlayers[fakeIndex];
+                    const Box fakeBox{
+                        fake.position - glm::vec3(player.radius, 0.0f, player.radius),
+                        fake.position + glm::vec3(player.radius, player.height,
+                                                  player.radius)};
+                    for (size_t eventIndex = 0;
+                         eventIndex < activeStudioScriptRuntime.touchEvents.size();
+                         ++eventIndex)
+                    {
+                        const KlyroScriptTouchEvent event =
+                            activeStudioScriptRuntime.touchEvents[eventIndex];
+                        bool touching = false;
+                        for (size_t i = 0;
+                             i < gameBlocks.size() && i < colliders.size(); ++i)
+                        {
+                            if (gameBlocks[i].name != event.partName)
+                                continue;
+                            const Box& target = colliders[i];
+                            touching =
+                                fakeBox.min.x < target.max.x &&
+                                fakeBox.max.x > target.min.x &&
+                                fakeBox.min.y <= target.max.y &&
+                                fakeBox.max.y > target.min.y &&
+                                fakeBox.min.z < target.max.z &&
+                                fakeBox.max.z > target.min.z;
+                            break;
+                        }
+                        const bool wasTouching =
+                            fake.touchingEvents.count(eventIndex) != 0;
+                        if (touching)
+                            fake.touchingEvents.insert(eventIndex);
+                        else
+                            fake.touchingEvents.erase(eventIndex);
+                        if (touching && !wasTouching)
+                        {
+                            localRoundReset = false;
+                            if (!runStudioCallback(event.functionName) ||
+                                localRoundReset)
+                                break;
+                        }
+                    }
                 }
             }
             localRoundReset = false;
@@ -4163,8 +5073,26 @@ static int RunApp()
                             static_cast<size_t>(studioSelectedPart) <
                                 studioProject.parts.size())
                         {
+                            const std::string removedName =
+                                studioProject.parts[static_cast<size_t>(
+                                    studioSelectedPart)].name;
                             studioProject.parts.erase(
                                 studioProject.parts.begin() + studioSelectedPart);
+                            for (StudioAnimation& animation : studioProject.animations)
+                            {
+                                animation.tracks.erase(
+                                    std::remove_if(animation.tracks.begin(),
+                                        animation.tracks.end(),
+                                        [&](const StudioAnimationTrack& track)
+                                        { return track.partName == removedName; }),
+                                    animation.tracks.end());
+                            }
+                            studioProject.animations.erase(
+                                std::remove_if(studioProject.animations.begin(),
+                                    studioProject.animations.end(),
+                                    [](const StudioAnimation& animation)
+                                    { return animation.tracks.empty(); }),
+                                studioProject.animations.end());
                             studioSelectedPart = studioProject.parts.empty()
                                 ? -1
                                 : std::min(studioSelectedPart,
@@ -4245,6 +5173,11 @@ static int RunApp()
                             }
                             else
                             {
+                                if (loadResult.data.contains("revision") &&
+                                    loadResult.data["revision"].is_number_integer())
+                                    studioProjectRevision =
+                                        loadResult.data["revision"].get<long long>();
+                                studioCloudSnapshot = loadResult.data["project"];
                                 loadedProject.publishedGameId =
                                     studioProject.publishedGameId;
                                 studioProject = std::move(loadedProject);
@@ -4265,7 +5198,12 @@ static int RunApp()
                     else if (buttonIndex == 6)
                     {
                         StudioProject testProject = studioProject;
+                        const auto startedAt = std::chrono::steady_clock::now();
                         const KlyroScriptResult result = RunKlyroScript(testProject);
+                        studioEditor.RecordScriptProfile(
+                            std::chrono::duration<float, std::milli>(
+                                std::chrono::steady_clock::now() - startedAt).count(),
+                            result.ok, "Run script");
                         studioScriptOutput = result.output;
                         pageStatus = result.ok ? "KlyroScript ran successfully" :
                             "KlyroScript error: " + result.error;
@@ -4277,35 +5215,8 @@ static int RunApp()
                             launchGame(studioProject.publishedGameId, false);
                     }
                     else
-                    {
-                        StudioProject testProject = studioProject;
-                        KlyroScriptRuntime scriptRuntime;
-                        const KlyroScriptResult result =
-                            RunKlyroScript(testProject, &scriptRuntime);
-                        studioScriptOutput = result.output;
-                        if (!result.ok)
-                        {
-                            pageStatus = "KlyroScript error: " + result.error;
-                            pageStatusIsError = true;
-                        }
-                        else
-                        {
-                            activeGameId = 0;
-                            activeGameGenre = "Studio";
-                            activeStudioBaseProject = studioProject;
-                            activeStudioProject = std::move(testProject);
-                            activeStudioScriptRuntime = std::move(scriptRuntime);
-                            activeStudioScript = true;
-                            hasScriptPlayerState = true;
-                            scriptCoins = 0;
-                                            scriptTeam.clear();
-                            lastServerHealth = -1;
-                            enterGame(buildStudioWorld(activeStudioProject));
-                            character.SetShirtColor(
-                                AvatarColor(api.CurrentUser().avatarColor));
-                            runLocalJoinEvents();
-                        }
-                    }
+                        startLocalStudioTest(studioProject,
+                                             studioEditor.FakePlayerCount());
                 }
                 else if (mousePosition.x >= cardStartX + 156.0f &&
                          mousePosition.x <= cardStartX + contentWidth &&
@@ -4478,6 +5389,11 @@ static int RunApp()
                             }
                             else
                             {
+                                if (loadResult.data.contains("revision") &&
+                                    loadResult.data["revision"].is_number_integer())
+                                    studioProjectRevision =
+                                        loadResult.data["revision"].get<long long>();
+                                studioCloudSnapshot = loadResult.data["project"];
                                 loadedProject.publishedGameId = game.id;
                                 studioProject = std::move(loadedProject);
                                 studioSelectedPart =
@@ -4790,12 +5706,18 @@ static int RunApp()
         sunShadow.BeginPass();
         for (const WorldBlock& block : gameBlocks)
         {
+            if (!block.renderVisible)
+                continue;
             shadowShader.SetMat4("model", BlockMatrix(block));
             cube->Draw();
         }
+        if (activeStudioScript)
+            drawStudioGeometry(activeStudioProject, shadowShader, true);
         for (const auto& entry : remoteAvatars)
             entry.second.character.DrawDepth(
                 shadowShader, *cube, entry.second.position, headAlpha);
+        for (const LocalStudioFakePlayer& fake : localStudioFakePlayers)
+            fake.character.DrawDepth(shadowShader, *cube, fake.position, headAlpha);
         if (!homeScreen)
         {
             character.DrawDepth(shadowShader, *cube, player.position, headAlpha);
@@ -4835,6 +5757,8 @@ static int RunApp()
         shader.SetFloat("detail", 1.0f);
         for (const WorldBlock& block : gameBlocks)
         {
+            if (!block.renderVisible)
+                continue;
             Material material;
             ApplyStudioSurface(material, block.material, block.texture, block.color);
             material.Apply(shader);
@@ -4842,10 +5766,14 @@ static int RunApp()
             cube->Draw();
         }
         shader.SetFloat("detail", 0.0f);
+        if (activeStudioScript)
+            drawStudioGeometry(activeStudioProject, shader, false);
 
         for (const auto& entry : remoteAvatars)
             entry.second.character.Draw(
                 shader, *cube, entry.second.position, headAlpha);
+        for (const LocalStudioFakePlayer& fake : localStudioFakePlayers)
+            fake.character.Draw(shader, *cube, fake.position, headAlpha);
         if (!homeScreen)
         {
             character.Draw(shader, *cube, player.position, headAlpha);
@@ -4956,6 +5884,9 @@ static int RunApp()
                 std::string scriptState = "Coins " + std::to_string(scriptCoins);
                 if (!scriptTeam.empty())
                     scriptState += "   Team " + scriptTeam;
+                if (!localStudioFakePlayers.empty())
+                    scriptState += "   Test bots " +
+                        std::to_string(localStudioFakePlayers.size());
                 hud.DrawText(scriptState.substr(0, 34), healthX,
                              healthY - 47.0f * uiScale, 12.0f * uiScale,
                              ui::textSoft);
@@ -5077,6 +6008,90 @@ static int RunApp()
                 hud.DrawTextCentered(distanceText, markerX,
                                      markerY + 10.0f * uiScale, 11.0f * uiScale,
                                      ui::text);
+            }
+
+            if (activeStudioScript && !menuOpen && !combatState.IsDead())
+            {
+                for (const StudioGuiElement& element :
+                     activeStudioProject.guiElements)
+                {
+                    const StudioRect rect = ResolveStudioGuiLayout(
+                        element, static_cast<float>(screenWidth),
+                        static_cast<float>(screenHeight));
+                    if (rect.width <= 0.0f || rect.height <= 0.0f)
+                        continue;
+                    const glm::vec3 bright = glm::clamp(
+                        element.color * 1.35f, glm::vec3(0.0f), glm::vec3(1.0f));
+                    if (element.type == "Frame")
+                    {
+                        hud.Rect(rect.x, rect.y, rect.width, rect.height,
+                                 element.color, 0.82f, 8.0f * uiScale);
+                        hud.Rect(rect.x, rect.y, rect.width,
+                                 std::max(2.0f * uiScale, rect.height * 0.035f),
+                                 bright, 0.9f, 4.0f * uiScale);
+                    }
+                    else if (element.type == "Text")
+                    {
+                        const float fontSize = std::clamp(
+                            rect.height * 0.42f, 9.0f * uiScale, 24.0f * uiScale);
+                        hud.DrawTextCentered(element.text,
+                            rect.x + rect.width * 0.5f,
+                            rect.y + (rect.height - fontSize) * 0.5f,
+                            fontSize, bright);
+                    }
+                    else if (element.type == "Button")
+                    {
+                        hud.Rect(rect.x, rect.y, rect.width, rect.height,
+                                 element.color, 0.94f, 8.0f * uiScale);
+                        hud.Rect(rect.x + 2.0f * uiScale,
+                                 rect.y + 2.0f * uiScale,
+                                 std::max(0.0f, rect.width - 4.0f * uiScale),
+                                 std::max(0.0f, rect.height - 4.0f * uiScale),
+                                 bright, 0.22f, 6.0f * uiScale);
+                        const float fontSize = std::clamp(
+                            rect.height * 0.38f, 9.0f * uiScale, 20.0f * uiScale);
+                        hud.DrawTextCentered(element.text,
+                            rect.x + rect.width * 0.5f,
+                            rect.y + (rect.height - fontSize) * 0.5f,
+                            fontSize, glm::vec3(1.0f));
+                    }
+                    else if (element.type == "Image")
+                    {
+                        hud.Rect(rect.x, rect.y, rect.width, rect.height,
+                                 element.color, 0.94f, 5.0f * uiScale);
+                        const int cells = 4;
+                        const float cellWidth = rect.width / cells;
+                        const float cellHeight = rect.height / cells;
+                        for (int row = 0; row < cells; ++row)
+                        {
+                            for (int column = 0; column < cells; ++column)
+                            {
+                                bool patterned = false;
+                                if (element.image == "Checker")
+                                    patterned = (row + column) % 2 == 0;
+                                else if (element.image == "Stripes")
+                                    patterned = column % 2 == 0;
+                                else if (element.image == "Bricks")
+                                    patterned = row % 2 == 0 ||
+                                        (column + row % 2) % 3 == 0;
+                                else if (element.image == "Tiles")
+                                    patterned = row % 2 == 0 && column % 2 == 0;
+                                else
+                                    patterned = (row + column * 2) % 3 == 0;
+                                if (patterned)
+                                    hud.Rect(rect.x + column * cellWidth,
+                                             rect.y + row * cellHeight,
+                                             cellWidth + 0.5f * uiScale,
+                                             cellHeight + 0.5f * uiScale,
+                                             bright, 0.66f);
+                            }
+                        }
+                        hud.DrawText(element.image,
+                            rect.x + 4.0f * uiScale,
+                            rect.y + rect.height - 13.0f * uiScale,
+                            9.0f * uiScale, glm::vec3(1.0f));
+                    }
+                }
             }
 
             if (combatState.IsDead())
