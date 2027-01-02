@@ -5683,15 +5683,6 @@ static int RunApp()
                 }
             }
 
-            const float quitHitY = screenHeight - 56.0f * ui;
-            if (mousePosition.x >= 10.0f * ui &&
-                mousePosition.x <= sidebarWidth - 10.0f * ui &&
-                mousePosition.y >= quitHitY &&
-                mousePosition.y <= quitHitY + 38.0f * ui)
-            {
-                window.Close();
-            }
-
             if (activePage == 0)
             {
                 long long clickedGameId = 0;
@@ -5802,6 +5793,8 @@ static int RunApp()
 
         // --- Pass 1: draw the world from the sun's point of view (depth only) ---
         glm::mat4 lightSpace = sunShadow.Update(player.position, sunDirection);
+        // Only the local player's head fades in first person. Remote avatars
+        // and fake players always show their heads.
         const float headAlpha = glm::smoothstep(
             0.2f, 1.25f, player.camera.CurrentZoomDistance());
 
@@ -5819,9 +5812,9 @@ static int RunApp()
             drawStudioGeometry(activeStudioProject, shadowShader, true);
         for (const auto& entry : remoteAvatars)
             entry.second.character.DrawDepth(
-                shadowShader, *cube, entry.second.position, headAlpha);
+                shadowShader, *cube, entry.second.position, 1.0f);
         for (const LocalStudioFakePlayer& fake : localStudioFakePlayers)
-            fake.character.DrawDepth(shadowShader, *cube, fake.position, headAlpha);
+            fake.character.DrawDepth(shadowShader, *cube, fake.position, 1.0f);
         if (!homeScreen)
         {
             character.DrawDepth(shadowShader, *cube, player.position, headAlpha);
@@ -5875,9 +5868,9 @@ static int RunApp()
 
         for (const auto& entry : remoteAvatars)
             entry.second.character.Draw(
-                shader, *cube, entry.second.position, headAlpha);
+                shader, *cube, entry.second.position, 1.0f);
         for (const LocalStudioFakePlayer& fake : localStudioFakePlayers)
-            fake.character.Draw(shader, *cube, fake.position, headAlpha);
+            fake.character.Draw(shader, *cube, fake.position, 1.0f);
         if (!homeScreen)
         {
             character.Draw(shader, *cube, player.position, headAlpha);
@@ -7076,17 +7069,6 @@ static int RunApp()
                 hud.DrawText(sidebarLabels[i], 48.0f * ui, rowY + 4.0f * ui,
                              14.0f * ui, selected ? ui::text : ui::textSoft);
             }
-
-            const float quitY = screenHeight - 56.0f * ui;
-            const bool quitHovered = ui::Hot(mousePosition, 10.0f * ui, quitY,
-                                             sidebarWidth - 20.0f * ui, 38.0f * ui);
-            hud.Rect(10.0f * ui, quitY, sidebarWidth - 20.0f * ui, 38.0f * ui,
-                     quitHovered ? ui::dangerHover : ui::dangerSoft, 1.0f, 10.0f * ui);
-            ui::DrawIcon(hud, ui::Icon::LogOut, 31.0f * ui, quitY + 19.0f * ui,
-                         16.0f * ui, ui::danger,
-                         quitHovered ? ui::dangerHover : ui::dangerSoft);
-            hud.DrawText("Quit", 48.0f * ui, quitY + 10.0f * ui, 14.0f * ui,
-                         ui::danger);
 
             if (activePage == 0)
             {
@@ -8610,7 +8592,7 @@ static int RunApp()
         window.SwapBuffers();
     }
 
-    // ---- Clean shutdown: the X button, Alt+F4 and the menu's quit all end up here ----
+    // ---- Clean shutdown: the X button, Alt+F4 and the debugger quit command all end up here ----
     window.SetCursorCaptured(false);
     debugServer.Stop();
 
