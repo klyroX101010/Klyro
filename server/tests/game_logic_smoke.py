@@ -52,7 +52,6 @@ with tempfile.TemporaryDirectory(prefix="klyro-logic-test-") as data_dir:
     environment.pop("KLYRO_PORT", None)
     environment["PORT"] = str(port)
     environment["KLYRO_TRUST_FETCH"] = "0"
-    environment["KLYRO_SELF_UPDATE"] = "0"
     db_path = os.path.join(data_dir, "test.sqlite")
     process = subprocess.Popen([
         binary, "--host", "127.0.0.1", "--database", db_path,

@@ -458,7 +458,6 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
     environment["KLYRO_TRUST_FETCH"] = "0"
     environment["EDGE_TELEMETRY_SECRET"] = "smoke-edge-telemetry-secret"
     environment["KLYRO_WEBHOOK_ALLOW_PRIVATE"] = "1"
-    environment["KLYRO_SELF_UPDATE"] = "0"
     process = subprocess.Popen(
         [
             binary,

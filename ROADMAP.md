@@ -47,7 +47,7 @@ Klyro has these parts today:
 
 | Area | What exists | Main gap |
 |---|---|---|
-| Backend | C++20 REST API, SQLite, Docker image, self-update, Railway site | One process, one SQLite file, no horizontal scale |
+| Backend | C++20 REST API, native Linux installer, SQLite/PostgreSQL storage, Railway site | One API process per installed service; no production load-capacity evidence |
 | Desktop client | Windows OpenGL client, first-person controls, UI pages, Studio, play test | Windows only, no physics engine, no animation system |
 | Multiplayer | Shared rooms over Server-Sent Events (the server pushes updates), sync endpoint, proximity chat | Clients send their own positions; the server only rejects some moves |
 | Scripting | KlyroScript: small, bounded, non-Turing-complete command set | No functions with return values, no client scripts, no data stores |
@@ -76,7 +76,7 @@ None yet. M0 is the current target.
 
 | Phase | Status | Rough % | What is done now | What is next |
 |---|---|---|---|---|
-| 1. Core solid | Partly | ~15% | C++ REST backend (`server/src/ApiServer.*`), SQLite storage (`Database.*`), Docker image, in-container self-update, Railway site, API docs in `README.md` | Move off SQLite, split services, two-way transport, more than one instance, staging, load test |
+| 1. Core solid | Partly | ~75% | C++ REST backend (`server/src/ApiServer.*`), SQLite/PostgreSQL storage (`Database.*`), native Linux installer and systemd service, Railway site, API docs in `README.md` | Complete service separation, two-way transport, production multi-instance validation, staging capacity target |
 | 2. Server-authoritative game servers | Partly | ~10% | Room join and leave, position sync endpoint, server checks on some moves (`GameLogic.*`), ray cast (`Raycast.h`), proximity chat, UltimateAntiCheat integration, crash log | Server tick loop, server-owned movement and physics, prediction and correction, room scheduler |
 | 3. Real scripting language | Partly | ~10% | KlyroScript command set with limits (`KlyroScript.*`), unit tests (`client/tests/klyro_script_test.cpp`), script docs in `README.md` | Full Lua-style language, sandbox, server and client scripts, data stores, debugger |
 | 4. Studio depth | Partly | ~25% | Parts, spawns, hazards, multi-select, grid snap, materials, textures, prefabs, undo/redo (`StudioEditor.h`, `StudioHistory.*`), local and cloud projects (`StudioProject.*`), play test, Studio docs in `README.md` | Terrain, mesh import, solid modeling, animation editor, GUI editor, Team Create, version history, plugins |
@@ -84,7 +84,7 @@ None yet. M0 is the current target.
 | 6. Economy and real money | Partly | ~10% | Coins, play rewards, marketplace catalog and UI (`MarketPlace.h`), game passes (speed, jump), avatar color | Ledger, paid currency, real checkout, payouts, UGC marketplace, fraud tools |
 | 7. Discovery and growth | Not started | ~0% | No recommendation, search, or creator analytics. The admin console exists but is not a creator dashboard | Recommendation, search, creator analytics, dashboard, ads, localization |
 | 8. Trust, safety, compliance | Partly | ~30% | Reports, moderation, sanctions, bans, Klyro Captcha (`Captcha*`), bot detection (`AgentIdentity.*`), AI detections (`AiDetections.*`), edge sensor (`EdgeSensor.*`), decoys (`Decoys.*`), response actions and WAF (`ResponseActions.*`), admin console, docs in `docs/` | Age checks, chat filter for young players, appeals, two-factor sign-in, data export and delete, independent audit, legal review |
-| 9. Reliability and release | Partly | ~10% | 4 client unit tests (`client/tests/`), Studio and combat tests, smoke test scripts, crash log, self-update, release workflow | Staging, load tests, client and server integration tests, service targets, staged rollouts, rollback |
+| 9. Reliability and release | Partly | ~10% | 4 client unit tests (`client/tests/`), Studio and combat tests, smoke test scripts, crash log, native server release workflow | Staging, load tests, client and server integration tests, service targets, staged rollouts |
 | 10. Rendering, avatars, audio | Partly | ~15% | Shaders (`Shader.*`), textures (`Texture.*`), materials (`Material.*`), shadow map (`ShadowMap.*`), sky (`Sky.*`), models and meshes (`Model.*`, `Mesh.*`), HUD and UI kit (`Hud.h`, `UiKit.h`) | Physically based rendering, rigged avatars, clothing, 3D sound, animation, quality presets |
 | 11. Remaining product areas | Partly | ~5% | API keys with scopes (`docs/api-keys.md`), roles and permissions (`Roles.*`), admin console, client settings (`ClientSettings.*`), crash log | Accessibility, membership, multi-place games, global data, creator APIs, events, notifications, parental controls, copyright, support, cost plan |
 | 12. Data, analytics, experimentation | Not started | ~0% | No event pipeline, warehouse, dashboards, or A/B tests | Event schema, warehouse load, first dashboards, privacy rules |
@@ -225,12 +225,12 @@ many servers. Do this first.
 **Depends on:** Nothing. This is the first phase.
 
 **Progress today:** Implemented as infrastructure in-repo, about 75%. PostgreSQL
-and Redis adapters, migration tooling, two-node Compose/load-balancer topology,
-signed asset links, staged/production configuration, backups, readiness, metrics,
-and load-test tooling exist. Actual scale evidence and production cutover remain
-environment-dependent. SSE remains the runtime fallback while WebSocket load
-testing and UDP transport are feature-gated; no claim of production load capacity
-is made until staging evidence is recorded.
+and Redis adapters, migration tooling, native Linux release packaging and
+systemd installation, signed asset links, backup/restore scripts, readiness,
+metrics, and load-test tooling exist. Actual scale evidence and production
+cutover remain environment-dependent. SSE remains the runtime fallback;
+WebSocket support and UDP transport are not implemented. The repository does
+not ship a load balancer or database/Redis/object-storage services.
 
 ### Work items
 - Move storage from SQLite to a database server that handles many writers
@@ -245,8 +245,8 @@ is made until staging evidence is recorded.
 - Replace Server-Sent Events for live room updates with a two-way transport:
   WebSocket over TCP first, then UDP for position on noisy networks.
   **Status: in progress (30%)** - SSE compatibility is retained, transport
-  discovery and feature flags are exposed, nginx passes upgrade headers, but
-  cpp-httplib 0.18.7 has no server WebSocket API and UDP remains disabled.
+  discovery and feature flags are exposed, but cpp-httplib 0.18.7 has no server
+  WebSocket API and UDP remains disabled.
 - Move uploaded assets to object storage behind a CDN (a content delivery
   network). The backend issues signed upload and download links.
   **Status: implemented (75%)** - local/S3 provider paths, signed links, CDN
@@ -254,18 +254,20 @@ is made until staging evidence is recorded.
   production bucket/CDN wiring requires credentials.
 - Run more than one backend instance behind a load balancer. Store sessions in
   shared storage, not in process memory.
-  **Status: implemented (80%)** - two API instances, shared PostgreSQL sessions,
-  Redis state, instance IDs, readiness, and metrics are provisioned; database
-  and Redis services must pass their real staging smoke test.
+  **Status: in progress (65%)** - shared PostgreSQL state, Redis room state,
+  instance IDs, readiness, and metrics are implemented; the repository does
+  not include a load balancer, and shared-service behavior still needs staging
+  validation.
 - Use a shared queue (for example Redis or a message queue) for room events so
   any instance can serve any room.
   **Status: implemented (75%)** - Redis room versions and publish operations
   are integrated with a local fallback.
 - Add staging and production environments, automated deploys, database
   backups with restore tests, and log and metric collection.
-  **Status: implemented (80%)** - Compose environments, dry-run validation,
-  backup/restore scripts, metrics, health checks, and image publishing exist;
-  restore timing and log collection require the staging host.
+  **Status: in progress (70%)** - native release packaging, systemd install and
+  rollback, dry-run validation, PostgreSQL backup/restore scripts, metrics, and
+  readiness checks exist; staging deployment and centralized log collection
+  remain external work.
 - Write the first load test: many rooms, many players per room, messages per
   second.
   **Status: implemented (60%)** - the runner targets 100 rooms, 50 players,
@@ -300,7 +302,7 @@ Optional ideas. They are not part of the done checks.
 - Session tokens that an admin can revoke from the admin console.
 - Database connection pooling to survive traffic spikes.
 - A health page that shows each service and its dependencies.
-- Automated scanning of dependencies and container images.
+- Automated scanning of dependencies and release artifacts.
 - A dry-run check of configuration before a release starts.
 
 ---

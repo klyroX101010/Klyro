@@ -1,17 +1,27 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-compose_file="${COMPOSE_FILE:-$script_dir/../compose.production.yaml}"
-compose_dir="$(cd -- "$(dirname -- "$compose_file")" && pwd)"
-env_file="${COMPOSE_ENV_FILE:-$compose_dir/.env.production}"
-destination="${1:-$script_dir/../backups}"
-mkdir -p "$destination"
-
-if ! command -v docker >/dev/null 2>&1; then
-    echo "docker is required (with the Compose plugin)" >&2
+destination="${1:-/var/backups/klyro}"
+env_file="${KLYRO_ENV_FILE:-/etc/klyro/klyro.env}"
+[[ -r "$env_file" ]] || {
+    echo "Klyro environment file is not readable: $env_file" >&2
     exit 2
-fi
+}
+# This file is root-owned and mode 0640; it is the service's trusted environment.
+set -a
+# shellcheck disable=SC1090
+source "$env_file"
+set +a
+
+[[ -n "${KLYRO_DATABASE_URL:-}" ]] || {
+    echo "KLYRO_DATABASE_URL must be set for PostgreSQL backups" >&2
+    exit 2
+}
+command -v pg_dump >/dev/null 2>&1 || {
+    echo "pg_dump is required; install the PostgreSQL client tools" >&2
+    exit 2
+}
+mkdir -p "$destination"
 
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 archive="$destination/klyro-postgres-$stamp.dump"
@@ -23,12 +33,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-docker compose --env-file "$env_file" -f "$compose_file" exec -T postgres sh -ec \
-    'exec pg_dump --username="$POSTGRES_USER" --dbname="$POSTGRES_DB" --format=custom --no-owner' \
-    > "$partial"
+pg_dump --dbname="$KLYRO_DATABASE_URL" --format=custom --no-owner > "$partial"
 test -s "$partial"
-docker compose --env-file "$env_file" -f "$compose_file" exec -T postgres sh -ec \
-    'pg_restore --list' < "$partial" >/dev/null
+pg_restore --list "$partial" >/dev/null
 sha256sum "$partial" | awk '{print $1}' > "$checksum_partial"
 mv -- "$partial" "$archive"
 mv -- "$checksum_partial" "$checksum"

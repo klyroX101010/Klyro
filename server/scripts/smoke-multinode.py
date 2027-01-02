@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check readiness of each API node and confirm nginx reaches both nodes."""
+"""Check API node readiness and confirm a load balancer reaches each node."""
 import argparse
 import json
 import sys
@@ -26,7 +26,7 @@ def ready(url, timeout):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--proxy-url", required=True, help="nginx origin, for example http://localhost:8080")
+    parser.add_argument("--proxy-url", required=True, help="load balancer origin")
     parser.add_argument("--api1-url", required=True, help="direct API 1 origin reachable from this runner")
     parser.add_argument("--api2-url", required=True, help="direct API 2 origin reachable from this runner")
     parser.add_argument("--probes", type=int, default=20)
@@ -40,19 +40,19 @@ def main():
             instance = ready(url, args.timeout)
             print(f"{name} readiness OK (instanceId={instance})")
 
-        upstreams = set()
+        instances = set()
         for _ in range(args.probes):
-            status, headers, body = fetch(args.proxy_url.rstrip("/") + "/ready", args.timeout)
+            status, _, body = fetch(args.proxy_url.rstrip("/") + "/ready", args.timeout)
             document = json.loads(body)
             if status != 200 or document.get("status") != "ready":
                 raise RuntimeError(f"proxy readiness request returned HTTP {status} or non-ready status")
-            upstream = headers.get("X-Klyro-Upstream", "")
-            if not upstream:
-                raise RuntimeError("nginx response is missing X-Klyro-Upstream")
-            upstreams.add(upstream)
-        if len(upstreams) < 2:
-            raise RuntimeError(f"proxy probes reached fewer than two API upstreams: {sorted(upstreams)}")
-        print(f"nginx readiness and round-robin OK across {len(upstreams)} upstreams: {', '.join(sorted(upstreams))}")
+            instance = document.get("instanceId")
+            if not instance:
+                raise RuntimeError("load balancer response is missing instanceId")
+            instances.add(instance)
+        if len(instances) < 2:
+            raise RuntimeError(f"proxy probes reached fewer than two API instances: {sorted(instances)}")
+        print(f"load balancer reached {len(instances)} API instances: {', '.join(sorted(instances))}")
         return 0
     except (OSError, urllib.error.URLError, json.JSONDecodeError, RuntimeError) as exc:
         print(f"Multinode smoke check failed: {exc}", file=sys.stderr)

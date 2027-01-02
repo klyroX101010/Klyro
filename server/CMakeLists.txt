@@ -34,7 +34,6 @@ add_executable(klyro-backend
     src/EdgeSensor.cpp
     src/ResponseActions.cpp
     src/Roles.cpp
-    src/SelfUpdate.cpp
     ../client/src/Studio/KlyroScript.cpp
     ../client/src/Studio/StudioProject.cpp
 )

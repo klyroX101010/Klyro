@@ -1,0 +1,25 @@
+[Unit]
+Description=Klyro API server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=klyro
+Group=klyro
+WorkingDirectory=/var/lib/klyro
+EnvironmentFile=/etc/klyro/klyro.env
+ExecStart=/opt/klyro/current/klyro-backend
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+LimitNOFILE=65536
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/klyro
+
+[Install]
+WantedBy=multi-user.target

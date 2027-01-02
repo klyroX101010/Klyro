@@ -10,7 +10,6 @@
 #include "GameLogic.h"
 #include "ResponseActions.h"
 #include "Roles.h"
-#include "SelfUpdate.h"
 #include "SharedRealtime.h"
 
 #include <httplib.h>
@@ -4816,8 +4815,7 @@ int RunApiServer(const std::string& host, int port,
                  const std::filesystem::path& webDirectory,
                  const std::string& publicBaseUrl,
                  const std::string& deviceIdHmacSecret,
-                 const std::string& telemetrySecret,
-                 const std::filesystem::path& executablePath)
+                 const std::string& telemetrySecret)
 {
     std::filesystem::create_directories(assetDirectory);
     const WebAssets webAssets(webDirectory);
@@ -4850,13 +4848,6 @@ int RunApiServer(const std::string& host, int port,
     std::thread responseWorker([&]
     {
         ResponseActions::RunWorker(database, databaseMutex, responseWorkerStop);
-    });
-    const SelfUpdate::Config updateConfig = SelfUpdate::LoadConfig(
-        executablePath, webDirectory, migrationDirectory);
-    std::atomic<bool> updateWorkerStop{false};
-    std::thread updateWorker([&]
-    {
-        SelfUpdate::RunWorker(updateWorkerStop, updateConfig);
     });
     const Decoys::Runtime decoyRuntime = Decoys::MakeRuntime(publicBaseUrl);
     Captcha::Runtime captchaRuntime = Captcha::MakeRuntime();
@@ -4941,53 +4932,6 @@ int RunApiServer(const std::string& host, int port,
     server.Options(R"(/.*)", dispatch);
     server.new_task_queue = [] { return new httplib::ThreadPool(64); };
 
-    struct ExecutableStamp
-    {
-        std::filesystem::file_time_type modified{};
-        std::uintmax_t size = 0;
-    };
-    const auto executableStampOf = [](const std::filesystem::path& path)
-        -> std::optional<ExecutableStamp>
-    {
-        if (path.empty())
-            return std::nullopt;
-        std::error_code error;
-        const auto modified = std::filesystem::last_write_time(path, error);
-        if (error)
-            return std::nullopt;
-        const auto size = std::filesystem::file_size(path, error);
-        if (error)
-            return std::nullopt;
-        return ExecutableStamp{modified, size};
-    };
-    const auto initialExecutableStamp = executableStampOf(executablePath);
-    std::atomic<bool> reloadStop{false};
-    std::atomic<bool> reloadRequested{false};
-    std::thread reloadWorker;
-    if (initialExecutableStamp)
-    {
-        reloadWorker = std::thread([&, initialExecutableStamp]
-        {
-            while (!reloadStop.load())
-            {
-                for (int tick = 0; tick < 10 && !reloadStop.load(); ++tick)
-                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                if (reloadStop.load())
-                    break;
-                const auto current = executableStampOf(executablePath);
-                if (current &&
-                    (current->modified != initialExecutableStamp->modified ||
-                     current->size != initialExecutableStamp->size))
-                {
-                    reloadRequested.store(true);
-                    realtimeHub.Stop();
-                    server.stop();
-                    break;
-                }
-            }
-        });
-    }
-
     std::cout << "Klyro C++ API listening on " << host << ':' << port << std::endl;
     const bool listening = server.listen(host.c_str(), port);
     realtimeHub.Stop();
@@ -4995,29 +4939,18 @@ int RunApiServer(const std::string& host, int port,
     edgeWorkerStop.store(true);
     trustWorkerStop.store(true);
     responseWorkerStop.store(true);
-    updateWorkerStop.store(true);
-    reloadStop.store(true);
     if (edgeWorker.joinable())
         edgeWorker.join();
     if (trustWorker.joinable())
         trustWorker.join();
     if (responseWorker.joinable())
         responseWorker.join();
-    if (updateWorker.joinable())
-        updateWorker.join();
     if (gameLogicWorker.joinable())
         gameLogicWorker.join();
-    if (reloadWorker.joinable())
-        reloadWorker.join();
     if (!listening)
     {
         std::cerr << "Could not bind API server on " << host << ':' << port << '\n';
         return 1;
-    }
-    if (reloadRequested.load())
-    {
-        std::cout << "Reloading Klyro C++ API after executable change" << std::endl;
-        return kApiServerReloadExitCode;
     }
     return 0;
 }

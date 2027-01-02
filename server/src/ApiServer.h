@@ -3,8 +3,6 @@
 #include <filesystem>
 #include <string>
 
-inline constexpr int kApiServerReloadExitCode = 75;
-
 int RunApiServer(const std::string& host, int port,
                  const std::filesystem::path& databasePath,
                  const std::string& databaseUrl,
@@ -14,5 +12,4 @@ int RunApiServer(const std::string& host, int port,
                  const std::filesystem::path& webDirectory,
                  const std::string& publicBaseUrl,
                  const std::string& deviceIdHmacSecret,
-                 const std::string& telemetrySecret,
-                 const std::filesystem::path& executablePath);
+                 const std::string& telemetrySecret);
