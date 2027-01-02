@@ -71,6 +71,23 @@ public:
                          const std::string& description);
     ApiResult FetchGameProject(long long gameId);
     ApiResult SaveGameProject(long long gameId, const nlohmann::json& project);
+    ApiResult SaveGameProject(long long gameId, const nlohmann::json& project,
+                              long long expectedRevision);
+    ApiResult SaveGameProject(long long gameId, const nlohmann::json& project,
+                              long long expectedRevision,
+                              const nlohmann::json& baseProject);
+    ApiResult FetchStudioVersions(long long gameId);
+    ApiResult RestoreStudioVersion(long long gameId, long long versionId,
+                                   long long expectedRevision);
+    ApiResult FetchStudioCollaboration(long long gameId);
+    ApiResult UpdateStudioPresence(long long gameId, const std::string& selectedPart,
+                                   const nlohmann::json& cursor);
+    ApiResult LeaveStudioCollaboration(long long gameId);
+    ApiResult AcquireStudioPartLock(long long gameId, const std::string& partName);
+    ApiResult ReleaseStudioPartLock(long long gameId, const std::string& partName);
+    ApiResult AddStudioCollaborator(long long gameId, long long userId,
+                                    const std::string& permission);
+    ApiResult RemoveStudioCollaborator(long long gameId, long long userId);
     ApiResult VisitGame(long long gameId);
     ApiResult JoinGame(long long gameId, const std::string& shareCode = {});
     ApiResult SyncGame(long long gameId, float x, float y, float z, float yaw,

@@ -230,7 +230,7 @@ release branch with pull requests and the validation check.
 | Captcha compatibility | `GET /api/pow/challenge`, `POST /api/verify`, `POST /api/score`, `POST /api/token/verify`, `POST /siteverify`, `POST /turnstile/v0/siteverify`, `POST /recaptcha/api/siteverify`, widget script aliases `GET /turnstile/v0/api.js`, `GET /1/api.js`, `GET /recaptcha/api.js` |
 | Users | `GET /api/v1/users`, `GET/PATCH /api/v1/users/:id`, `GET /api/v1/users/me` |
 | Games | `GET/POST /api/v1/games`, `GET/PATCH/DELETE /api/v1/games/:id`, `GET /api/v1/games/code/:code`, `GET /game/:code`, `POST /api/v1/games/:id/visit`, `POST /api/v1/games/:id/join`, `POST /api/v1/games/:id/sync`, `POST /api/v1/games/:id/use`, `POST /api/v1/games/:id/leave`, `GET /api/v1/games/:id/events` |
-| Studio projects | `GET/PUT /api/v1/games/:id/project` |
+| Studio projects and collaboration | `GET/PUT /api/v1/games/:id/project`, `GET /api/v1/games/:id/versions`, `POST /api/v1/games/:id/versions/:version/restore`, `GET/POST /api/v1/games/:id/collaboration`, `POST /api/v1/games/:id/collaboration/leave`, `POST /api/v1/games/:id/collaboration/locks`, `POST /api/v1/games/:id/collaboration/locks/release`, `POST /api/v1/games/:id/collaborators`, `DELETE /api/v1/games/:id/collaborators/:userId` |
 | Assets | `GET/POST /api/v1/assets`, `POST /api/v1/assets/:id/upload`, `POST /api/v1/assets/:id/purchase`, `GET /assets/:key` |
 | Friends | `GET /api/v1/friends`, `GET /api/v1/friends/requests`, `POST /api/v1/friends/:id`, `POST /api/v1/friends/:id/accept` |
 | Groups | `GET/POST /api/v1/groups`, `POST /api/v1/groups/:id/join` |
@@ -405,6 +405,23 @@ Select exactly two unrotated box parts to use **Union**, **Subtract**, or
 16-step-per-longest-axis voxel grid; rotated operands and non-overlapping
 intersections are rejected. Terrain edits, imported meshes, and solid-modeling
 results are included in Ctrl+Z/Y history and project save/load.
+Published places support Team Create. The **Team** toolbar action exchanges
+presence and 3D cursor updates; presence expires after 60 seconds without a
+heartbeat. Select a part and choose **Lock selected part** to hold a 30-second
+lease, renewed while the editor is active. The server rejects edits to a part
+locked by another editor and rejects stale project revisions instead of
+overwriting another editor's save. Owner-managed collaborators can be granted
+`viewer` or `editor` permission with
+`POST /api/v1/games/:id/collaborators` and
+`{"userId": 123, "permission": "editor"}`; only editors may save, lock, or
+restore versions. Private places are visible to explicitly added collaborators.
+
+Each cloud save creates a restorable version. **History** lists the newest
+versions and restoring one creates a new revision. Project saves accept an
+`expectedRevision` integer from the preceding cloud load/save; mismatches return
+HTTP 409. Each project is limited to 512 KiB and retains its latest 50 versions.
+The Studio automatically reloads another editor's save when the local scene is
+clean; if there are unsaved local edits, choose **Reload cloud** explicitly.
 
 **PLAY TEST** runs a local preview with a local script runtime. For a published
 project, **PLAY** creates a shared room on the server. The server validates the

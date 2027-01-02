@@ -597,6 +597,112 @@ ApiResult ApiClient::SaveGameProject(long long gameId, const nlohmann::json& pro
                    {{"project", project}}, true);
 }
 
+ApiResult ApiClient::SaveGameProject(long long gameId, const nlohmann::json& project,
+                                     long long expectedRevision)
+{
+    if (gameId <= 0 || expectedRevision < 0)
+        return {false, 0, "Invalid game ID or project revision", nlohmann::json::object()};
+    return Request("PUT", "/api/v1/games/" + std::to_string(gameId) + "/project",
+                   {{"project", project}, {"expectedRevision", expectedRevision}}, true);
+}
+
+ApiResult ApiClient::SaveGameProject(long long gameId, const nlohmann::json& project,
+                                     long long expectedRevision,
+                                     const nlohmann::json& baseProject)
+{
+    if (gameId <= 0 || expectedRevision < 0 || !baseProject.is_object())
+        return {false, 0, "Invalid project, revision, or base snapshot",
+                nlohmann::json::object()};
+    return Request("PUT", "/api/v1/games/" + std::to_string(gameId) + "/project",
+                   {{"project", project}, {"expectedRevision", expectedRevision},
+                    {"baseProject", baseProject}}, true);
+}
+
+ApiResult ApiClient::FetchStudioVersions(long long gameId)
+{
+    if (gameId <= 0)
+        return {false, 0, "Invalid game ID", nlohmann::json::object()};
+    return Request("GET", "/api/v1/games/" + std::to_string(gameId) + "/versions",
+                   {}, true);
+}
+
+ApiResult ApiClient::RestoreStudioVersion(long long gameId, long long versionId,
+                                          long long expectedRevision)
+{
+    if (gameId <= 0 || versionId <= 0 || expectedRevision < 0)
+        return {false, 0, "Invalid game ID, version ID, or project revision",
+                nlohmann::json::object()};
+    return Request("POST", "/api/v1/games/" + std::to_string(gameId) +
+                       "/versions/" + std::to_string(versionId) + "/restore",
+                   {{"expectedRevision", expectedRevision}}, true);
+}
+
+ApiResult ApiClient::FetchStudioCollaboration(long long gameId)
+{
+    if (gameId <= 0)
+        return {false, 0, "Invalid game ID", nlohmann::json::object()};
+    return Request("GET", "/api/v1/games/" + std::to_string(gameId) +
+                   "/collaboration", {}, true);
+}
+
+ApiResult ApiClient::UpdateStudioPresence(long long gameId,
+                                          const std::string& selectedPart,
+                                          const nlohmann::json& cursor)
+{
+    if (gameId <= 0 || !cursor.is_object())
+        return {false, 0, "Invalid game ID or cursor", nlohmann::json::object()};
+    return Request("POST", "/api/v1/games/" + std::to_string(gameId) +
+                   "/collaboration",
+                   {{"selectedPart", selectedPart}, {"cursor", cursor}},
+                   true, 1000, 1500);
+}
+
+ApiResult ApiClient::LeaveStudioCollaboration(long long gameId)
+{
+    if (gameId <= 0)
+        return {false, 0, "Invalid game ID", nlohmann::json::object()};
+    return Request("POST", "/api/v1/games/" + std::to_string(gameId) +
+                   "/collaboration/leave", {}, true);
+}
+
+ApiResult ApiClient::AcquireStudioPartLock(long long gameId,
+                                           const std::string& partName)
+{
+    if (gameId <= 0 || partName.empty())
+        return {false, 0, "Invalid game ID or part name", nlohmann::json::object()};
+    return Request("POST", "/api/v1/games/" + std::to_string(gameId) +
+                   "/collaboration/locks", {{"partName", partName}}, true);
+}
+
+ApiResult ApiClient::ReleaseStudioPartLock(long long gameId,
+                                           const std::string& partName)
+{
+    if (gameId <= 0 || partName.empty())
+        return {false, 0, "Invalid game ID or part name", nlohmann::json::object()};
+    return Request("POST", "/api/v1/games/" + std::to_string(gameId) +
+                   "/collaboration/locks/release", {{"partName", partName}}, true);
+}
+
+ApiResult ApiClient::AddStudioCollaborator(long long gameId, long long userId,
+                                           const std::string& permission)
+{
+    if (gameId <= 0 || userId <= 0 ||
+        (permission != "viewer" && permission != "editor"))
+        return {false, 0, "Invalid game, user, or collaborator permission",
+                nlohmann::json::object()};
+    return Request("POST", "/api/v1/games/" + std::to_string(gameId) +
+                   "/collaborators",
+                   {{"userId", userId}, {"permission", permission}}, true);
+}
+
+ApiResult ApiClient::RemoveStudioCollaborator(long long gameId, long long userId)
+{
+    if (gameId <= 0 || userId <= 0)
+        return {false, 0, "Invalid game or user ID", nlohmann::json::object()};
+    return Request("DELETE", "/api/v1/games/" + std::to_string(gameId) +
+                   "/collaborators/" + std::to_string(userId), {}, true);
+}
+
 ApiResult ApiClient::VisitGame(long long gameId)
 {
     return Request("POST", "/api/v1/games/" + std::to_string(gameId) + "/visit", {}, true);
@@ -814,7 +920,8 @@ ApiResult ApiClient::FetchFriends()
 
 ApiResult ApiClient::SearchUsers(const std::string& search)
 {
-    return Request("GET", "/api/v1/users?search=" + EncodeQueryParameter(search), {}, true);
+    return Request("GET", "/api/v1/users?search=" + EncodeQueryParameter(search) +
+                   "&limit=100", {}, true);
 }
 
 ApiResult ApiClient::FetchFriendRequests()

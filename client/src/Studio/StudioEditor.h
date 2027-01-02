@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
+#include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
@@ -19,11 +20,40 @@
 
 struct StudioEditor
 {
-    enum class Action { None, Save, SaveAndExit, Load, Publish, Share, PlayTest, Exit };
+    enum class Action
+    {
+        None, Save, SaveAndExit, Load, Publish, Share, Team, History, ReloadCloud,
+        TogglePartLock, InviteEditor, InviteViewer, RestoreVersion, PlayTest, Exit
+    };
     bool active = false;
     Camera camera;
     StudioProject saved;                 // restored by "Leave without saving"
     int selected = -1;                   // primary selected part (kept for the old Studio page)
+    bool partLockHeld = false;
+    long long selectedVersionId = 0;
+    std::string teamUsername;
+
+    void SetCollaborationState(nlohmann::json state)
+    {
+        collaborationState = state.is_object()
+            ? std::move(state) : nlohmann::json::object();
+    }
+
+    void ShowHistory(nlohmann::json versions)
+    {
+        historyVersions = versions.is_array()
+            ? std::move(versions) : nlohmann::json::array();
+        historyScroll = 0;
+        popup = 5;
+        popupShown = true;
+    }
+
+    void ShowTeam()
+    {
+        teamUsername.clear();
+        popup = 6;
+        popupShown = true;
+    }
 
     void MarkSaved(const StudioProject& p) { saved = p; }
     void MarkLoaded(const StudioProject& p)
@@ -55,7 +85,8 @@ struct StudioEditor
 
     Action Frame(Window& window, Hud& hud, StudioProject& project, const std::string& status,
                  float dt, float scroll, glm::vec2 look, bool pressed,
-                 const std::function<void(const Camera&)>& drawScene)
+                 const std::function<void(const Camera&)>& drawScene,
+                 long long currentUserId)
     {
         if (!active)
         {
@@ -70,6 +101,24 @@ struct StudioEditor
         noticeTimer = std::max(0.0f, noticeTimer - dt);
         if (noticeTimer <= 0.0f)
             notice.clear();
+        if (popup == 6)
+        {
+            for (unsigned char character : window.ConsumeTypedText())
+            {
+                if (teamUsername.size() < 32 &&
+                    ((character >= 'a' && character <= 'z') ||
+                     (character >= 'A' && character <= 'Z') ||
+                     (character >= '0' && character <= '9') ||
+                     character == '_' || character == '-'))
+                    teamUsername.push_back(static_cast<char>(character));
+            }
+            const bool backspace = window.IsKeyDown(GLFW_KEY_BACKSPACE);
+            if (backspace && !teamBackspaceWasDown && !teamUsername.empty())
+                teamUsername.pop_back();
+            teamBackspaceWasDown = backspace;
+            if (window.IsKeyDown(GLFW_KEY_ESCAPE))
+                popup = 0;
+        }
 
         const float w = static_cast<float>(window.GetWidth());
         const float h = static_cast<float>(std::max(1, window.GetHeight()));
@@ -422,8 +471,8 @@ struct StudioEditor
         hud.Rect(w - right, top, 1 * ui, h - top, ui::borderSoft);
 
         const float toolbarY = chromeHeight + 9 * ui;
-        const float barWidth = 86 * ui;
-        const float barStep = 90 * ui;
+        const float barWidth = 70 * ui;
+        const float barStep = 71 * ui;
         auto bar = [&](int i, const char* label)
         { return !popup && Button(hud, 8 * ui + i * barStep, toolbarY, barWidth, 32 * ui, label); };
         if (bar(0, "Add part")) addObject("Part");
@@ -439,8 +488,15 @@ struct StudioEditor
         if (bar(7, "Load local")) action = Action::Load;
         if (bar(8, "Publish")) popup = 1;
         if (bar(9, "Play test")) action = Action::PlayTest;
-        if (8 * ui + 10 * barStep + barWidth < w - 98 * ui && bar(10, "Copy link"))
+        if (8 * ui + 10 * barStep + barWidth < w - right && bar(10, "Copy link"))
             action = Action::Share;
+        if (8 * ui + 11 * barStep + barWidth < w - right && bar(11, "Team"))
+            action = Action::Team;
+        if (8 * ui + 12 * barStep + barWidth < w - right && bar(12, "History"))
+            action = Action::History;
+        if (8 * ui + 13 * barStep + barWidth < w - right &&
+            bar(13, "Reload cloud"))
+            action = Action::ReloadCloud;
         if (!popup && Button(hud, w - 90 * ui, toolbarY, 82 * ui, 32 * ui, "Exit")) popup = 2;
 
         hud.DrawText("Toolbox", 14 * ui, top + 14 * ui, 16 * ui, ui::text);
@@ -504,6 +560,44 @@ struct StudioEditor
             hud.DrawText(shownStatus.substr(0, 90), left + 12 * ui, h - 24 * ui, 12 * ui,
                          ui::textSoft);
 
+        if (collaborationState.contains("presence") &&
+            collaborationState["presence"].is_array())
+        {
+            static const glm::vec3 cursorColors[] = {
+                {0.35f, 0.85f, 1.0f}, {1.0f, 0.62f, 0.25f},
+                {0.75f, 0.55f, 1.0f}, {0.35f, 1.0f, 0.62f},
+            };
+            for (const nlohmann::json& editor : collaborationState["presence"])
+            {
+                if (!editor.is_object() ||
+                    editor.value("userId", 0LL) == currentUserId)
+                    continue;
+                const nlohmann::json cursor = editor.value(
+                    "cursor", nlohmann::json::object());
+                if (!cursor.is_object() || !cursor.contains("x") ||
+                    !cursor.contains("y") || !cursor.contains("z") ||
+                    !cursor["x"].is_number() || !cursor["y"].is_number() ||
+                    !cursor["z"].is_number())
+                    continue;
+                glm::vec2 point;
+                const glm::vec3 world(
+                    cursor["x"].get<float>(), cursor["y"].get<float>(),
+                    cursor["z"].get<float>());
+                if (!Project(world, point) || point.x < left || point.x > w - right ||
+                    point.y < top || point.y > h)
+                    continue;
+                const auto colorIndex = static_cast<size_t>(
+                    std::max(0LL, editor.value("userId", 0LL)) %
+                    static_cast<long long>(std::size(cursorColors)));
+                const glm::vec3 color = cursorColors[colorIndex];
+                hud.Rect(point.x - 7 * ui, point.y - 1 * ui, 14 * ui, 2 * ui, color);
+                hud.Rect(point.x - 1 * ui, point.y - 7 * ui, 2 * ui, 14 * ui, color);
+                hud.DrawText(editor.value("displayName",
+                                          editor.value("username", "Editor")),
+                             point.x + 9 * ui, point.y + 5 * ui, 11 * ui, color);
+            }
+        }
+
         const float x = w - right + 12 * ui;
         hud.DrawText("Explorer", x, top + 14 * ui, 16 * ui, ui::text);
         ui::Divider(hud, x, top + 44 * ui, right - 24 * ui);
@@ -516,6 +610,18 @@ struct StudioEditor
             std::string label = part.group.empty()
                 ? part.name
                 : "[" + part.group + "] " + part.name;
+            if (collaborationState.contains("locks") &&
+                collaborationState["locks"].is_array())
+            {
+                for (const nlohmann::json& lock : collaborationState["locks"])
+                {
+                    if (lock.value("partName", "") == part.name)
+                    {
+                        label += " @" + lock.value("username", "editor");
+                        break;
+                    }
+                }
+            }
             if (RowButton(hud, x, top + (50 + (i - first) * 22) * ui, right - 24 * ui, 20 * ui,
                           label.substr(0, 34), IsSelected(i)) && !popup)
                 SelectPart(i, additiveSelect, project);
@@ -535,6 +641,11 @@ struct StudioEditor
                 header += "  [" + p.group + "]";
             hud.DrawText(header.substr(0, 34), x, y, 11 * ui, ui::accent);
             y += 18 * ui;
+            if (!popup && Button(hud, x, y, right - 24 * ui, 20 * ui,
+                                 partLockHeld ? "Unlock selected part" : "Lock selected part",
+                                 partLockHeld))
+                action = Action::TogglePartLock;
+            y += 23 * ui;
             struct Group { const char* title; int field; float step, lo, hi; };
             const Group groups[] = {{"Position", 0, .5f, -10000, 10000},
                                     {"Size", 1, .5f, 0.05f, 1000},
@@ -725,6 +836,113 @@ struct StudioEditor
         }
         else if (popup && popupShown)
         {
+            if (popup == 6)
+            {
+                const float cardW = std::min(560.0f * ui, w - 48.0f * ui);
+                const float cardH = std::min(430.0f * ui, h - 48.0f * ui);
+                const float cardX = (w - cardW) * 0.5f;
+                const float cardY = (h - cardH) * 0.5f;
+                hud.Rect(0, 0, w, h, glm::vec3(0), 0.62f);
+                ui::Card(hud, cardX, cardY, cardW, cardH, ui::surface, 16.0f * ui);
+                hud.DrawText("Team Create", cardX + 24 * ui, cardY + 22 * ui,
+                             19 * ui, ui::text);
+                float teamY = cardY + 58 * ui;
+                if (collaborationState.contains("presence") &&
+                    collaborationState["presence"].is_array())
+                {
+                    for (const nlohmann::json& editor :
+                         collaborationState["presence"])
+                    {
+                        if (teamY > cardY + 210 * ui)
+                            break;
+                        const std::string name = editor.value(
+                            "displayName", editor.value("username",
+                                                        std::string("Editor")));
+                        const std::string selectedPart =
+                            editor.value("selectedPart", std::string(""));
+                        hud.DrawText(name + (selectedPart.empty()
+                            ? " is in this place"
+                            : " is editing " + selectedPart),
+                            cardX + 24 * ui, teamY, 12 * ui, ui::textSoft);
+                        teamY += 22 * ui;
+                    }
+                }
+                hud.DrawText("Enter a username to invite", cardX + 24 * ui,
+                             cardY + 238 * ui, 11 * ui, ui::muted);
+                ui::Card(hud, cardX + 24 * ui, cardY + 258 * ui,
+                         cardW - 48 * ui, 38 * ui, ui::surfaceRaised, 7 * ui);
+                hud.DrawText(teamUsername.empty() ? "username" : teamUsername,
+                             cardX + 36 * ui, cardY + 270 * ui, 13 * ui,
+                             teamUsername.empty() ? ui::muted : ui::text);
+                if (Button(hud, cardX + 24 * ui, cardY + 316 * ui,
+                           150 * ui, 36 * ui, "Add editor", false,
+                           ui::Tone::Primary) && !teamUsername.empty())
+                {
+                    action = Action::InviteEditor;
+                    popup = 0;
+                }
+                if (Button(hud, cardX + 190 * ui, cardY + 316 * ui,
+                           150 * ui, 36 * ui, "Add viewer") && !teamUsername.empty())
+                {
+                    action = Action::InviteViewer;
+                    popup = 0;
+                }
+                if (Button(hud, cardX + cardW - 116 * ui,
+                           cardY + cardH - 48 * ui, 92 * ui, 30 * ui, "Close"))
+                    popup = 0;
+            }
+            else if (popup == 5)
+            {
+                const float cardW = std::min(560.0f * ui, w - 48.0f * ui);
+                const float cardH = std::min(430.0f * ui, h - 48.0f * ui);
+                const float cardX = (w - cardW) * 0.5f;
+                const float cardY = (h - cardH) * 0.5f;
+                hud.Rect(0, 0, w, h, glm::vec3(0), 0.62f);
+                ui::Card(hud, cardX, cardY, cardW, cardH, ui::surface, 16.0f * ui);
+                hud.DrawText("Version history", cardX + 24 * ui,
+                             cardY + 22 * ui, 19 * ui, ui::text);
+                const float listY = cardY + 60 * ui;
+                const float rowH = 34 * ui;
+                const int visibleRows = std::max(1, std::min(
+                    8, static_cast<int>((cardH - 120 * ui) / rowH)));
+                if (scroll != 0.0f && mouse.x >= cardX + 20 * ui &&
+                    mouse.x <= cardX + cardW - 20 * ui &&
+                    mouse.y >= listY && mouse.y < listY + visibleRows * rowH)
+                    historyScroll += scroll > 0.0f ? -1 : 1;
+                historyScroll = std::clamp(historyScroll, 0,
+                    std::max(0, static_cast<int>(historyVersions.size()) - visibleRows));
+                for (int row = 0; row < visibleRows; ++row)
+                {
+                    const int index = historyScroll + row;
+                    if (index >= static_cast<int>(historyVersions.size()))
+                        break;
+                    const nlohmann::json& version =
+                        historyVersions[static_cast<size_t>(index)];
+                    const std::string label =
+                        version.value("createdAt", std::string("Version")) + "  by " +
+                        version.value("displayName",
+                                      version.value("username", std::string("editor")));
+                    if (RowButton(hud, cardX + 20 * ui, listY + row * rowH,
+                                  cardW - 40 * ui, rowH - 4 * ui, label, false) &&
+                        version.contains("id") &&
+                        version["id"].is_number_integer())
+                    {
+                        selectedVersionId = version["id"].get<long long>();
+                        action = Action::RestoreVersion;
+                        popup = 0;
+                    }
+                }
+                if (historyVersions.empty())
+                    hud.DrawText("No saved versions yet", cardX + 24 * ui,
+                                 listY + 10 * ui, 13 * ui, ui::muted);
+                if (Button(hud, cardX + cardW - 116 * ui,
+                           cardY + cardH - 48 * ui, 92 * ui, 30 * ui, "Close"))
+                {
+                    popup = 0;
+                }
+            }
+            else
+            {
             const float bx = w / 2 - 260 * ui, by = h / 2 - 70 * ui;
             hud.Rect(0, 0, w, h, glm::vec3(0), 0.62f);
             ui::Card(hud, bx, by, 520 * ui, 140 * ui, ui::surface, 16 * ui);
@@ -784,6 +1002,7 @@ struct StudioEditor
                 }
                 if (choice(2, "Cancel")) popup = 0;
             }
+            }
         }
         popupShown = popup != 0;
         hud.End();
@@ -801,6 +1020,10 @@ private:
     std::uint8_t terrainPaint = 1;
     float snapSize = 0.5f;
     StudioHistory history;
+    nlohmann::json collaborationState = nlohmann::json::object();
+    nlohmann::json historyVersions = nlohmann::json::array();
+    int historyScroll = 0;
+    bool teamBackspaceWasDown = false;
     std::vector<int> selection;
     std::vector<int> dragIndices;
     std::vector<glm::vec3> dragStartPositions;

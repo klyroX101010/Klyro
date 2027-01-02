@@ -597,6 +597,13 @@ static int RunApp()
     std::string gameDescriptionInput;
     int pageTextField = -1;
     StudioProject studioProject = CreateDefaultStudioProject();
+    nlohmann::json studioCloudSnapshot = nlohmann::json::object();
+    nlohmann::json studioCollaborationState = nlohmann::json::object();
+    long long studioProjectRevision = 0;
+    long long studioObservedRevision = 0;
+    std::string studioLockedPart;
+    auto nextStudioPresenceUpdate = std::chrono::steady_clock::time_point{};
+    std::future<ApiResult> studioPresenceFuture;
     StudioProject activeStudioProject;
     StudioProject activeStudioBaseProject;
     KlyroScriptRuntime activeStudioScriptRuntime;
@@ -1429,6 +1436,29 @@ static int RunApp()
         return true;
     };
 
+    auto currentStudioCloudProject = [&]()
+    {
+        nlohmann::json cloudProject = studioCloudSnapshot.is_object()
+            ? studioCloudSnapshot : nlohmann::json::object();
+        const nlohmann::json serializedProject = studioProject.ToJson();
+        for (const auto& [key, value] : serializedProject.items())
+            cloudProject[key] = value;
+        return cloudProject;
+    };
+
+    auto stopStudioCollaboration = [&]()
+    {
+        if (studioPresenceFuture.valid())
+        {
+            studioPresenceFuture.wait();
+            studioPresenceFuture.get();
+        }
+        if (studioProject.publishedGameId > 0 && api.IsLoggedIn())
+            api.LeaveStudioCollaboration(studioProject.publishedGameId);
+        studioLockedPart.clear();
+        studioCollaborationState = nlohmann::json::object();
+    };
+
     auto publishStudioProject = [&]()
     {
         bool createdGame = false;
@@ -1454,10 +1484,14 @@ static int RunApp()
             }
             gameId = createResult.data["id"].get<long long>();
             studioProject.publishedGameId = gameId;
+            studioProjectRevision = 0;
+            studioCloudSnapshot = nlohmann::json::object();
             createdGame = true;
         }
 
-        const ApiResult saveResult = api.SaveGameProject(gameId, studioProject.ToJson());
+        nlohmann::json cloudProject = currentStudioCloudProject();
+        const ApiResult saveResult = api.SaveGameProject(
+            gameId, cloudProject, studioProjectRevision, studioCloudSnapshot);
         if (!saveResult.ok)
         {
             pageStatus = "Could not save the game project: " + saveResult.message;
@@ -1465,7 +1499,11 @@ static int RunApp()
             {
                 const ApiResult deleteResult = api.DeleteGame(gameId);
                 if (deleteResult.ok)
+                {
                     studioProject.publishedGameId = 0;
+                    studioProjectRevision = 0;
+                    studioCloudSnapshot = nlohmann::json::object();
+                }
                 else
                     pageStatus += "; the empty game could not be removed: " +
                         deleteResult.message;
@@ -1473,6 +1511,34 @@ static int RunApp()
             pageStatusIsError = true;
             return false;
         }
+        if (!saveResult.data.is_object() ||
+            !saveResult.data.contains("revision") ||
+            !saveResult.data["revision"].is_number_integer() ||
+            !saveResult.data.contains("project"))
+        {
+            pageStatus = "The server saved the project but returned an invalid revision";
+            pageStatusIsError = true;
+            return false;
+        }
+        studioProjectRevision = saveResult.data["revision"].get<long long>();
+        studioCloudSnapshot = saveResult.data["project"];
+        if (studioCloudSnapshot != cloudProject)
+        {
+            StudioProject mergedProject;
+            std::string mergeError;
+            if (!StudioProject::FromJson(
+                    studioCloudSnapshot, mergedProject, mergeError))
+            {
+                pageStatus = "The server saved the project, but the merged scene "
+                    "could not be loaded: " + mergeError;
+                pageStatusIsError = true;
+                return false;
+            }
+            mergedProject.publishedGameId = gameId;
+            studioProject = std::move(mergedProject);
+            studioEditor.MarkLoaded(studioProject);
+        }
+        studioEditor.MarkSaved(studioProject);
 
         const ApiResult updateResult = api.UpdateGame(
             gameId, studioProject.name, studioProject.description);
@@ -2147,6 +2213,98 @@ static int RunApp()
         // --- Full-screen Studio: replaces the old Studio page ---
         if (homeScreen && activePage == 10 && !gameLaunchPending)
         {
+            const auto steadyNow = std::chrono::steady_clock::now();
+            if (studioPresenceFuture.valid() &&
+                studioPresenceFuture.wait_for(std::chrono::seconds(0)) ==
+                    std::future_status::ready)
+            {
+                const ApiResult presence = studioPresenceFuture.get();
+                if (presence.ok)
+                {
+                    studioCollaborationState = presence.data;
+                    if (presence.data.contains("revision") &&
+                        presence.data["revision"].is_number_integer())
+                    {
+                        const long long remoteRevision =
+                            presence.data["revision"].get<long long>();
+                        if (remoteRevision > studioProjectRevision)
+                        {
+                            if (currentStudioCloudProject() == studioCloudSnapshot)
+                            {
+                                const ApiResult remote = api.FetchGameProject(
+                                    studioProject.publishedGameId);
+                                StudioProject updatedProject;
+                                std::string updateError;
+                                if (remote.ok && remote.data.is_object() &&
+                                    remote.data.contains("project") &&
+                                    StudioProject::FromJson(
+                                        remote.data["project"], updatedProject,
+                                        updateError) &&
+                                    remote.data.contains("revision") &&
+                                    remote.data["revision"].is_number_integer())
+                                {
+                                    updatedProject.publishedGameId =
+                                        studioProject.publishedGameId;
+                                    studioProject = std::move(updatedProject);
+                                    studioProjectRevision =
+                                        remote.data["revision"].get<long long>();
+                                    studioCloudSnapshot = remote.data["project"];
+                                    studioEditor.MarkLoaded(studioProject);
+                                    studioObservedRevision = studioProjectRevision;
+                                    pageStatus = "Updated from another editor";
+                                    pageStatusIsError = false;
+                                }
+                                else
+                                {
+                                    pageStatus = remote.ok
+                                        ? (updateError.empty()
+                                            ? "The server returned an invalid Studio project"
+                                            : updateError)
+                                        : remote.message;
+                                    pageStatusIsError = true;
+                                }
+                            }
+                            else if (studioObservedRevision != remoteRevision)
+                            {
+                                studioObservedRevision = remoteRevision;
+                                pageStatus =
+                                    "Another editor saved changes. Use Reload cloud to discard your unsaved edits.";
+                                pageStatusIsError = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (studioProject.publishedGameId > 0 && api.IsLoggedIn() &&
+                !studioPresenceFuture.valid() &&
+                steadyNow >= nextStudioPresenceUpdate)
+            {
+                std::string selectedPart;
+                if (studioEditor.selected >= 0 &&
+                    studioEditor.selected < static_cast<int>(studioProject.parts.size()))
+                    selectedPart = studioProject.parts[
+                        static_cast<size_t>(studioEditor.selected)].name;
+                const glm::vec3 cursorPosition =
+                    studioEditor.camera.position + studioEditor.camera.Forward() * 10.0f;
+                const nlohmann::json cursor = {
+                    {"x", cursorPosition.x}, {"y", cursorPosition.y},
+                    {"z", cursorPosition.z}};
+                const long long gameId = studioProject.publishedGameId;
+                studioPresenceFuture = std::async(
+                    std::launch::async,
+                    [presenceApi = api, gameId, selectedPart, cursor]() mutable
+                    {
+                        return presenceApi.UpdateStudioPresence(
+                            gameId, selectedPart, cursor);
+                    });
+                nextStudioPresenceUpdate = steadyNow + std::chrono::seconds(3);
+            }
+            studioEditor.SetCollaborationState(studioCollaborationState);
+            studioEditor.partLockHeld = !studioLockedPart.empty() &&
+                studioEditor.selected >= 0 &&
+                studioEditor.selected < static_cast<int>(studioProject.parts.size()) &&
+                studioLockedPart == studioProject.parts[
+                    static_cast<size_t>(studioEditor.selected)].name;
             auto drawScene = [&](const Camera& cam)
             {
                 const glm::mat4 view = cam.GetView();
@@ -2191,7 +2349,8 @@ static int RunApp()
             };
             using Action = StudioEditor::Action;
             const Action action = studioEditor.Frame(window, hud, studioProject, pageStatus,
-                deltaTime, scrollDelta, mouseDelta, mousePressed, drawScene);
+                deltaTime, scrollDelta, mouseDelta, mousePressed, drawScene,
+                api.CurrentUser().id);
             std::string error;
             if (action == Action::Save || action == Action::SaveAndExit)
             {
@@ -2199,9 +2358,19 @@ static int RunApp()
                 pageStatus = ok ? "Project saved in Documents/KlyroStudio" : error;
                 pageStatusIsError = !ok;
                 if (ok) studioEditor.MarkSaved(studioProject);
-                if (ok && action == Action::SaveAndExit) { studioEditor.active = false; activePage = 0; }
+                if (ok && action == Action::SaveAndExit)
+                {
+                    stopStudioCollaboration();
+                    studioEditor.active = false;
+                    activePage = 0;
+                }
             }
-            else if (action == Action::Exit) { studioEditor.active = false; activePage = 0; }
+            else if (action == Action::Exit)
+            {
+                stopStudioCollaboration();
+                studioEditor.active = false;
+                activePage = 0;
+            }
             else if (action == Action::Load)
             {
                 StudioProject loaded;
@@ -2218,6 +2387,270 @@ static int RunApp()
             else if (action == Action::Publish) publishStudioProject();
             else if (action == Action::Share)
                 copyShareInfo(studioProject.publishedGameId, {}, {});
+            else if (action == Action::Team)
+            {
+                if (studioProject.publishedGameId <= 0)
+                {
+                    pageStatus = "Publish this place before starting Team Create";
+                    pageStatusIsError = true;
+                }
+                else
+                {
+                    const ApiResult team = api.FetchStudioCollaboration(
+                        studioProject.publishedGameId);
+                    if (team.ok)
+                    {
+                        studioCollaborationState = team.data;
+                        studioEditor.SetCollaborationState(team.data);
+                        studioEditor.ShowTeam();
+                        pageStatus = "Team Create is connected";
+                        pageStatusIsError = false;
+                    }
+                    else
+                    {
+                        pageStatus = team.message;
+                        pageStatusIsError = true;
+                    }
+                }
+            }
+            else if (action == Action::InviteEditor ||
+                     action == Action::InviteViewer)
+            {
+                if (studioProject.publishedGameId <= 0 ||
+                    studioEditor.teamUsername.empty())
+                {
+                    pageStatus = "A published place and a username are required";
+                    pageStatusIsError = true;
+                }
+                else
+                {
+                    const ApiResult users = api.SearchUsers(studioEditor.teamUsername);
+                    long long invitedUserId = 0;
+                    if (users.ok && users.data.is_object() &&
+                        users.data.contains("users") && users.data["users"].is_array())
+                    {
+                        for (const nlohmann::json& user : users.data["users"])
+                        {
+                            if (user.is_object() &&
+                                user.value("username", std::string()) ==
+                                    studioEditor.teamUsername &&
+                                user.contains("id") && user["id"].is_number_integer())
+                            {
+                                invitedUserId = user["id"].get<long long>();
+                                break;
+                            }
+                        }
+                    }
+                    if (!users.ok)
+                    {
+                        pageStatus = users.message;
+                        pageStatusIsError = true;
+                    }
+                    else if (invitedUserId <= 0 ||
+                             invitedUserId == api.CurrentUser().id)
+                    {
+                        pageStatus = "No other account matches that exact username";
+                        pageStatusIsError = true;
+                    }
+                    else
+                    {
+                        const std::string permission =
+                            action == Action::InviteEditor ? "editor" : "viewer";
+                        const std::string invitedUsername = studioEditor.teamUsername;
+                        const ApiResult invite = api.AddStudioCollaborator(
+                            studioProject.publishedGameId, invitedUserId, permission);
+                        if (!invite.ok)
+                        {
+                            pageStatus = invite.message;
+                            pageStatusIsError = true;
+                        }
+                        else
+                        {
+                            const ApiResult team = api.FetchStudioCollaboration(
+                                studioProject.publishedGameId);
+                            if (team.ok)
+                            {
+                                studioCollaborationState = team.data;
+                                studioEditor.SetCollaborationState(team.data);
+                                studioEditor.ShowTeam();
+                            }
+                            pageStatus = "Added " + invitedUsername +
+                                " as a " + permission;
+                            pageStatusIsError = false;
+                        }
+                    }
+                }
+            }
+            else if (action == Action::History)
+            {
+                if (studioProject.publishedGameId <= 0)
+                {
+                    pageStatus = "Publish this place to create version history";
+                    pageStatusIsError = true;
+                }
+                else
+                {
+                    const ApiResult history = api.FetchStudioVersions(
+                        studioProject.publishedGameId);
+                    if (!history.ok)
+                    {
+                        pageStatus = history.message;
+                        pageStatusIsError = true;
+                    }
+                    else if (!history.data.is_object() ||
+                             !history.data.contains("versions") ||
+                             !history.data["versions"].is_array())
+                    {
+                        pageStatus = "The server returned an invalid version list";
+                        pageStatusIsError = true;
+                    }
+                    else
+                    {
+                        studioEditor.ShowHistory(history.data["versions"]);
+                        pageStatus = "Select a saved version to restore";
+                        pageStatusIsError = false;
+                    }
+                }
+            }
+            else if (action == Action::ReloadCloud)
+            {
+                if (studioProject.publishedGameId <= 0)
+                {
+                    pageStatus = "Publish this place before reloading from the cloud";
+                    pageStatusIsError = true;
+                }
+                else
+                {
+                    const ApiResult remote = api.FetchGameProject(
+                        studioProject.publishedGameId);
+                    StudioProject updatedProject;
+                    std::string updateError;
+                    if (!remote.ok)
+                    {
+                        pageStatus = remote.message;
+                        pageStatusIsError = true;
+                    }
+                    else if (!remote.data.is_object() ||
+                             !remote.data.contains("project") ||
+                             !StudioProject::FromJson(
+                                 remote.data["project"], updatedProject, updateError) ||
+                             !remote.data.contains("revision") ||
+                             !remote.data["revision"].is_number_integer())
+                    {
+                        pageStatus = updateError.empty()
+                            ? "The server returned an invalid Studio project"
+                            : "The server returned an invalid Studio project: " + updateError;
+                        pageStatusIsError = true;
+                    }
+                    else
+                    {
+                        updatedProject.publishedGameId =
+                            studioProject.publishedGameId;
+                        studioProject = std::move(updatedProject);
+                        studioProjectRevision =
+                            remote.data["revision"].get<long long>();
+                        studioObservedRevision = studioProjectRevision;
+                        studioCloudSnapshot = remote.data["project"];
+                        studioEditor.MarkLoaded(studioProject);
+                        if (!studioLockedPart.empty())
+                            api.ReleaseStudioPartLock(
+                                studioProject.publishedGameId, studioLockedPart);
+                        studioLockedPart.clear();
+                        pageStatus = "Cloud project reloaded";
+                        pageStatusIsError = false;
+                    }
+                }
+            }
+            else if (action == Action::TogglePartLock)
+            {
+                if (studioProject.publishedGameId <= 0 ||
+                    studioEditor.selected < 0 ||
+                    studioEditor.selected >= static_cast<int>(studioProject.parts.size()))
+                {
+                    pageStatus = "Publish this place and select a part to lock";
+                    pageStatusIsError = true;
+                }
+                else
+                {
+                    const std::string partName = studioProject.parts[
+                        static_cast<size_t>(studioEditor.selected)].name;
+                    if (studioLockedPart == partName)
+                    {
+                        const ApiResult released = api.ReleaseStudioPartLock(
+                            studioProject.publishedGameId, partName);
+                        if (released.ok)
+                        {
+                            studioLockedPart.clear();
+                            pageStatus = "Part lock released";
+                            pageStatusIsError = false;
+                        }
+                        else
+                        {
+                            pageStatus = released.message;
+                            pageStatusIsError = true;
+                        }
+                    }
+                    else
+                    {
+                        if (!studioLockedPart.empty())
+                            api.ReleaseStudioPartLock(
+                                studioProject.publishedGameId, studioLockedPart);
+                        const ApiResult acquired = api.AcquireStudioPartLock(
+                            studioProject.publishedGameId, partName);
+                        if (acquired.ok)
+                        {
+                            studioLockedPart = partName;
+                            pageStatus = "Part locked for editing";
+                            pageStatusIsError = false;
+                        }
+                        else
+                        {
+                            studioLockedPart.clear();
+                            pageStatus = acquired.message;
+                            pageStatusIsError = true;
+                        }
+                    }
+                }
+            }
+            else if (action == Action::RestoreVersion)
+            {
+                const ApiResult restored = api.RestoreStudioVersion(
+                    studioProject.publishedGameId, studioEditor.selectedVersionId,
+                    studioProjectRevision);
+                StudioProject restoredProject;
+                std::string restoreError;
+                if (!restored.ok)
+                {
+                    pageStatus = restored.message;
+                    pageStatusIsError = true;
+                }
+                else if (!restored.data.is_object() ||
+                         !restored.data.contains("project") ||
+                         !StudioProject::FromJson(
+                             restored.data["project"], restoredProject, restoreError) ||
+                         !restored.data.contains("revision") ||
+                         !restored.data["revision"].is_number_integer())
+                {
+                    pageStatus = restoreError.empty()
+                        ? "The server returned an invalid Studio version"
+                        : "The server returned an invalid Studio version: " + restoreError;
+                    pageStatusIsError = true;
+                }
+                else
+                {
+                    restoredProject.publishedGameId = studioProject.publishedGameId;
+                    studioProject = std::move(restoredProject);
+                    studioProjectRevision = restored.data["revision"].get<long long>();
+                    studioCloudSnapshot = restored.data["project"];
+                    studioEditor.MarkLoaded(studioProject);
+                    if (!studioLockedPart.empty())
+                        api.ReleaseStudioPartLock(
+                            studioProject.publishedGameId, studioLockedPart);
+                    studioLockedPart.clear();
+                    pageStatus = "Studio version restored";
+                    pageStatusIsError = false;
+                }
+            }
             else if (action == Action::PlayTest)
             {
                 StudioProject testProject = studioProject;
@@ -4420,6 +4853,11 @@ static int RunApp()
                             }
                             else
                             {
+                                if (loadResult.data.contains("revision") &&
+                                    loadResult.data["revision"].is_number_integer())
+                                    studioProjectRevision =
+                                        loadResult.data["revision"].get<long long>();
+                                studioCloudSnapshot = loadResult.data["project"];
                                 loadedProject.publishedGameId =
                                     studioProject.publishedGameId;
                                 studioProject = std::move(loadedProject);
@@ -4653,6 +5091,11 @@ static int RunApp()
                             }
                             else
                             {
+                                if (loadResult.data.contains("revision") &&
+                                    loadResult.data["revision"].is_number_integer())
+                                    studioProjectRevision =
+                                        loadResult.data["revision"].get<long long>();
+                                studioCloudSnapshot = loadResult.data["project"];
                                 loadedProject.publishedGameId = game.id;
                                 studioProject = std::move(loadedProject);
                                 studioSelectedPart =
