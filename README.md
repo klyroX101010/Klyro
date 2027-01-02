@@ -19,7 +19,7 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
   and libpq/PostgreSQL production persistence
 - PostgreSQL migrations, connection pooling, Redis room state, staged cutover
   tooling, multi-instance health/metrics, S3-compatible assets, and signed links
-- OpenGL 3D desktop client with first-person controls and Low/Medium/High/Ultra shadow quality
+- OpenGL 3D desktop client with third-person and first-person camera controls (scroll wheel zooms; in first person only your own head hides), Low/Medium/High/Ultra shadow quality, and the pause menu on Esc
 - Integrated 3D Studio editor with multi-select, grouping, grid snap, axis rotations, reusable prefab groups, materials, textures, local/cloud projects, and play-testing
 - KlyroScript, a bounded Lua-inspired language for building and changing scene parts, handling player events, and changing coins, health, teams, teleports, and rounds
 - Roblox-style Klyro homepage with navigation, sidebar, recommended game cards, search, genre filter, Popular/New/Top rated sorting, and click-to-launch games

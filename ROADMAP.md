@@ -48,19 +48,19 @@ Klyro has these parts today:
 | Area | What exists | Main gap |
 |---|---|---|
 | Backend | C++20 REST API, native Linux installer, SQLite/PostgreSQL storage, Railway site | One API process per installed service; no production load-capacity evidence |
-| Desktop client | Windows OpenGL client, first-person controls, UI pages, Studio, play test, branded startup splash, genre-aware Discover artwork | Windows only, no physics engine, no animation system |
+| Desktop client | Windows OpenGL client, third-person and first-person camera with scroll-wheel zoom, UI pages, Studio, play test, branded startup splash, genre-aware Discover artwork | Windows only, no physics engine, no rigged avatar animation |
 | Multiplayer | Shared rooms over Server-Sent Events (the server pushes updates), sync endpoint, proximity chat | Clients send their own positions; the server only rejects some moves |
 | Scripting | KlyroScript: small, bounded, non-Turing-complete command set | No functions with return values, no client scripts, no data stores |
-| Studio | Parts, spawns, hazards, multi-select, grid snap, materials, textures, prefabs, undo/redo, local and cloud projects | No terrain, meshes, animation, GUI editor, team editing |
+| Studio | Parts, spawns, hazards, multi-select, grid snap, materials, textures, prefabs, undo/redo, local and cloud projects, terrain, glTF/ASCII FBX mesh import, solid modeling, animation editor, GUI editor, Team Create, version history, plugins and shared asset library | No skeletal rig or binary FBX, polling collaboration, capped version history |
 | Social | Accounts, friends, groups, messages, avatars (color) | No avatars with rigs and items, no voice, no trading |
 | Economy | Coins, play rewards, marketplace catalog, game passes (speed, jump) | No real money, no payouts, no UGC marketplace |
 | Safety | Reports, moderation, sanctions, bans, Klyro Captcha, bot detection, edge sensor, WAF | No age checks, no chat filter, no appeal flow at scale |
 | Admin | Web console at `/admin`, roles and permissions | No creator analytics, no support tools |
-| Quality | A few smoke tests and C++ unit tests | No load tests, no client tests, no staging environment |
+| Quality | 7 client C++ unit tests, Python smoke tests, server load-test tooling | No launch-scale load evidence, no staging environment |
 
 ## Progress
 
-Last updated: 2027-01-02, branch `klyrox101010-complete-phase-one`.
+Last updated: 2027-01-02, branch `fix/client-first-person-heads-and-quit-button`.
 
 Percent numbers are rough estimates of the work items in this file. Update this
 section when a milestone or phase item is done.
@@ -79,13 +79,13 @@ None yet. M0 is the current target.
 | 1. Core solid | Partly | ~75% | C++ REST backend (`server/src/ApiServer.*`), SQLite/PostgreSQL storage (`Database.*`), native Linux installer and systemd service, Railway site, API docs in `README.md` | Complete service separation, two-way transport, production multi-instance validation, staging capacity target |
 | 2. Server-authoritative game servers | Partly | ~10% | Room join and leave, position sync endpoint, server checks on some moves (`GameLogic.*`), ray cast (`Raycast.h`), proximity chat, UltimateAntiCheat integration, crash log | Server tick loop, server-owned movement and physics, prediction and correction, room scheduler |
 | 3. Real scripting language | Partly | ~10% | KlyroScript command set with limits (`KlyroScript.*`), unit tests (`client/tests/klyro_script_test.cpp`), script docs in `README.md` | Full Lua-style language, sandbox, server and client scripts, data stores, debugger |
-| 4. Studio depth | Partly | ~25% | Parts, spawns, hazards, multi-select, grid snap, materials, textures, prefabs, undo/redo (`StudioEditor.h`, `StudioHistory.*`), local and cloud projects (`StudioProject.*`), play test, Studio docs in `README.md` | Terrain, mesh import, solid modeling, animation editor, GUI editor, Team Create, version history, plugins |
-| 5. Platforms | Partly | ~5% | Windows desktop client with OpenGL, first-person controls, UI pages, branded startup splash and genre-aware Discover artwork (`client/src/Core/main.cpp`), welcome intro (`WelcomeAnimation.h`), settings, auth session store | Web player, macOS, Linux, phone apps, controller and touch input, voice chat |
+| 4. Studio depth | Partly | ~75% | Parts, spawns, hazards, multi-select, grid snap, materials, textures, prefabs, undo/redo (`StudioEditor.h`, `StudioHistory.*`), local and cloud projects (`StudioProject.*`), play test, terrain and PGM height maps, glTF/ASCII FBX mesh import, solid modeling, animation editor, GUI editor, Team Create, version history, plugins and shared asset library (`StudioFeatures.*`, `StudioGeometry.*`, `StudioPlugin.*`), Studio docs in `README.md` | Skeletal rig and binary FBX, live collaboration delivery, unlimited version history, independent fake-player runtimes |
+| 5. Platforms | Partly | ~5% | Windows desktop client with OpenGL, third-person and first-person camera with scroll-wheel zoom (`Camera.*`, `Player.*`, `Character.*`), UI pages, branded startup splash and genre-aware Discover artwork (`client/src/Core/main.cpp`), welcome intro (`WelcomeAnimation.h`), settings, auth session store | Web player, macOS, Linux, phone apps, controller and touch input, voice chat |
 | 6. Economy and real money | Partly | ~10% | Coins, play rewards, marketplace catalog and UI (`MarketPlace.h`), game passes (speed, jump), avatar color | Ledger, paid currency, real checkout, payouts, UGC marketplace, fraud tools |
 | 7. Discovery and growth | Not started | ~0% | No recommendation, search, or creator analytics. The admin console exists but is not a creator dashboard | Recommendation, search, creator analytics, dashboard, ads, localization |
 | 8. Trust, safety, compliance | Partly | ~30% | Reports, moderation, sanctions, bans, Klyro Captcha (`Captcha*`), bot detection (`AgentIdentity.*`), AI detections (`AiDetections.*`), edge sensor (`EdgeSensor.*`), decoys (`Decoys.*`), response actions and WAF (`ResponseActions.*`), admin console, docs in `docs/` | Age checks, chat filter for young players, appeals, two-factor sign-in, data export and delete, independent audit, legal review |
-| 9. Reliability and release | Partly | ~10% | 4 client unit tests (`client/tests/`), Studio and combat tests, smoke test scripts, crash log, native server release workflow | Staging, load tests, client and server integration tests, service targets, staged rollouts |
-| 10. Rendering, avatars, audio | Partly | ~15% | Shaders (`Shader.*`), textures (`Texture.*`), materials (`Material.*`), configurable 1024/2048/4096/8192 shadow maps (`ShadowMap.*`), sky (`Sky.*`), models and meshes (`Model.*`, `Mesh.*`), HUD and UI kit (`Hud.h`, `UiKit.h`) | Physically based rendering, rigged avatars, clothing, 3D sound, animation, post effects, platform tuning |
+| 9. Reliability and release | Partly | ~10% | 7 client unit tests (`client/tests/`: settings, combat, KlyroScript, Studio features, geometry, history, plugins), smoke test scripts, crash log, native server release workflow | Staging, load tests, client and server integration tests, service targets, staged rollouts |
+| 10. Rendering, avatars, audio | Partly | ~15% | Shaders (`Shader.*`), textures (`Texture.*`), materials (`Material.*`), configurable 1024/2048/4096/8192 shadow maps (`ShadowMap.*`), sky (`Sky.*`), models and meshes (`Model.*`, `Mesh.*`), HUD and UI kit (`Hud.h`, `UiKit.h`), procedural avatar poses (`Character.*`) and first-person head fade for the local player only | Physically based rendering, rigged avatars, clothing, 3D sound, animation, post effects, platform tuning |
 | 11. Remaining product areas | Partly | ~5% | API keys with scopes (`docs/api-keys.md`), roles and permissions (`Roles.*`), admin console, client settings (`ClientSettings.*`), crash log | Accessibility, membership, multi-place games, global data, creator APIs, events, notifications, parental controls, copyright, support, cost plan |
 | 12. Data, analytics, experimentation | Not started | ~0% | No event pipeline, warehouse, dashboards, or A/B tests | Event schema, warehouse load, first dashboards, privacy rules |
 | 13. Community, docs, education | Partly | ~10% | `README.md` API and Studio docs, `docs/` pages, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `ROADMAP.md`, PR template | Docs site, templates, community hub, academy, status page |
@@ -523,9 +523,9 @@ join the same rooms with the same account and progress.
 format).
 
 **Progress today:** Partly, about 5%. A Windows OpenGL client exists with a
-branded splash during startup and deterministic, genre-aware vector artwork
-for Discover game cards (merged in [PR #81](https://github.com/klyroX101010/Klyro/pull/81)).
-There is no web, macOS, Linux, or phone build.
+third-person camera that zoom-scrolls into first person, a branded splash
+during startup, and deterministic, genre-aware vector artwork for Discover
+game cards. There is no web, macOS, Linux, or phone build.
 
 ### Work items
 - A web player on WebGL 2, then WebGPU where available. Share the asset format
@@ -762,8 +762,9 @@ without fear.
 
 **Depends on:** Phase 1 (staging, monitoring). Runs beside all phases.
 
-**Progress today:** Partly, about 10%. A few client unit tests, smoke tests,
-crash log, and release workflow exist. No load tests or rollback drill.
+**Progress today:** Partly, about 10%. 7 client unit tests, smoke tests,
+crash log, and release workflow exist. No launch-scale load tests or rollback
+drill.
 
 ### Work items
 - A test pyramid: unit tests for game logic and script runtime, integration
@@ -825,7 +826,8 @@ devices in the room.
 **Progress today:** Partly, about 15%. Shaders, textures, materials, sky,
 meshes, HUD, and the UI kit exist. Low/Medium/High/Ultra settings select 1024,
 2048, 4096, or 8192 pixel shadow maps, with fallback to the highest available
-tier if allocation fails. PBR, post effects, animation, and 3D sound remain
+tier if allocation fails. Avatars use procedural posing for idle, walk, run,
+jump, fall, and landing. PBR, post effects, skeletal rigs, and 3D sound remain
 open.
 
 ### Work items
