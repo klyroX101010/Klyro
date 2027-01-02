@@ -20,13 +20,17 @@ config_value() {
     fi
     case "$key" in
         KLYRO_PORT)
-            sed -nE 's/^[[:space:]]*reverse_proxy 127\.0\.0\.1:([0-9]+).*$/\1/p' \
-                "$caddy_fragment" 2>/dev/null | tail -n 1
+            if [[ -r "$caddy_fragment" ]]; then
+                sed -nE 's/^[[:space:]]*reverse_proxy 127\.0\.0\.1:([0-9]+).*$/\1/p' \
+                    "$caddy_fragment" | tail -n 1
+            fi
             ;;
         PUBLIC_BASE_URL)
-            local domain
-            domain="$(sed -n '1s/[[:space:]]*{.*$//p' "$caddy_fragment" 2>/dev/null)"
-            [[ -z "$domain" ]] || printf 'https://%s\n' "$domain"
+            if [[ -r "$caddy_fragment" ]]; then
+                local domain
+                domain="$(sed -n '1s/[[:space:]]*{.*$//p' "$caddy_fragment")"
+                [[ -z "$domain" ]] || printf 'https://%s\n' "$domain"
+            fi
             ;;
     esac
 }
@@ -54,8 +58,10 @@ show_dashboard() {
     local state response public_url commit caddy_state port
     state="$(systemctl is-active "$service" 2>/dev/null || true)"
     public_url="$(config_value PUBLIC_BASE_URL)"
-    commit="$(cat /opt/klyro/current/klyro-commit 2>/dev/null || printf 'unknown')"
-    caddy_state="$(systemctl is-active caddy 2>/dev/null || printf 'not installed')"
+    commit="$(cat /usr/local/share/klyro/klyro-commit 2>/dev/null ||
+        cat /opt/klyro/current/klyro-commit 2>/dev/null || printf 'unknown')"
+    caddy_state="$(systemctl is-active caddy 2>/dev/null || true)"
+    caddy_state="${caddy_state:-not installed}"
     port="$(config_value KLYRO_PORT)"
     port="${port:-8080}"
 

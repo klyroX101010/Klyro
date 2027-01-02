@@ -38,6 +38,8 @@ rollback() {
     if [[ -n "$current" && -d "$current" ]]; then
         set_link "$current" "$install_root/previous"
     fi
+    install -D -m 0644 "$install_root/current/klyro-commit" \
+        /usr/local/share/klyro/klyro-commit
     systemctl restart "$service_name" ||
         fail "rollback was switched, but the service did not restart; inspect journalctl -u $service_name"
     printf 'Klyro rolled back to %s\n' "$(cat "$install_root/current/klyro-commit")"
@@ -149,6 +151,7 @@ chmod 0640 "$config_file"
 install -m 0644 "$release_dir/systemd/klyro.service" "$service_file"
 install -D -m 0755 "$release_dir/install.sh" /usr/local/sbin/klyro-install
 install -D -m 0755 "$release_dir/bin/klyro" /usr/local/bin/klyro
+install -D -m 0644 "$release_dir/klyro-commit" /usr/local/share/klyro/klyro-commit
 systemctl daemon-reload
 
 old_release="$(readlink -f "$install_root/current" 2>/dev/null || true)"
