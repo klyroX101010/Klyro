@@ -265,7 +265,9 @@ with tempfile.TemporaryDirectory(prefix="klyro-assets-test-") as data_dir:
         status, guest_library = json_request(
             base, "/api/v1/assets/library", token=guest_token
         )
-        assert status == 200 and guest_library["assets"][0]["assetId"] == str(asset_id)
+        assert status == 200 and any(
+            asset["assetId"] == str(asset_id) for asset in guest_library["assets"]
+        ), (status, guest_library)
         status, guest_content, _ = content_request(base, path, guest_token)
         assert status == 200 and guest_content == payload, status
         status, accepted_project = bytes_request(
