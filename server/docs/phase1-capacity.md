@@ -18,17 +18,29 @@ sudo bash klyro-install.sh
 
 The installer creates `/etc/klyro/klyro.env`, a service account, and the
 `klyro.service` systemd unit. It binds the API to `127.0.0.1:8080` by default;
-put a TLS-terminating reverse proxy in front of it before public exposure.
+it can optionally install and configure Caddy when you provide a domain during
+the initial interactive install. For an existing installation, run
+`sudo klyro setup --domain api.example.com`. Before doing so, point the domain's
+DNS A record to the VM and allow inbound TCP ports 80 and 443 in the cloud
+firewall. Caddy obtains and renews TLS certificates automatically; the backend
+stays restricted to localhost.
 The release bundle includes the matching cpp-httplib shared library so it does
 not depend on the distribution's potentially different library ABI.
-Replace `PUBLIC_BASE_URL=https://example.invalid` with the actual HTTPS origin,
-then verify configuration and readiness:
+The installed `klyro` command displays a status dashboard and manages service
+operations:
 
 ```bash
-sudo python3 server/scripts/dry-run-config.py /etc/klyro/klyro.env
-sudo systemctl status klyro
-curl --fail http://127.0.0.1:8080/ready
+klyro
+klyro health
+klyro logs
+klyro restart
+klyro update
+klyro rollback
 ```
+
+Check `klyro logs caddy` if HTTPS is not yet available; certificate issuance
+requires public DNS resolution and reachable ports 80/443. `klyro config` opens
+the protected environment file for editing.
 
 The installer preserves the existing environment file when updating. Each
 release is installed into a versioned directory and activated via an atomic
@@ -41,11 +53,12 @@ sudo /usr/local/sbin/klyro-install --rollback
 SQLite data and local assets live in `/var/lib/klyro`. To use PostgreSQL, set
 `KLYRO_DATABASE_URL` in the protected environment file and change
 `KLYRO_MIGRATIONS` to `/opt/klyro/current/migrations_postgres`. PostgreSQL,
-Redis, S3-compatible object storage, and any TLS reverse proxy are independently
-operated services. The current object-storage code and Redis room state do not
-make local database records or asset files shared automatically; do not treat
-the backend as horizontally scalable until those application paths have been
-exercised on the intended infrastructure.
+PostgreSQL, Redis, and S3-compatible object storage remain separately operated
+services. The optional Caddy setup is managed by `klyro setup`. The current
+object-storage code and Redis room state do not make local database records or
+asset files shared automatically; do not treat the backend as horizontally
+scalable until those application paths have been exercised on the intended
+infrastructure.
 
 The GitHub Actions workflow compiles and tests the backend natively on Linux.
 On pushes to `main`, it packages the binary, web files, both migration sets,
