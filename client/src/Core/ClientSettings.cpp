@@ -125,7 +125,8 @@ nlohmann::json ClientSettings::ToJson() const
         {"moveRightKey", moveRightKey},
         {"jumpKey", jumpKey},
         {"sprintKey", sprintKey},
-        {"graphicsQuality", graphicsQuality},
+        {"graphicsQuality", graphicsQuality == 3 ? 2 : graphicsQuality},
+        {"ultraShadowQuality", graphicsQuality == 3},
         {"effectsEnabled", effectsEnabled},
         {"chatEnabled", chatEnabled},
         {"masterVolume", masterVolume},
@@ -185,6 +186,25 @@ bool ClientSettings::FromJson(const nlohmann::json& data, ClientSettings& settin
             !ReadNumber(data, "musicVolume", 0.0f, 1.0f,
                         parsed.musicVolume, error))
             return false;
+
+        const auto ultraShadowQuality = data.find("ultraShadowQuality");
+        if (ultraShadowQuality != data.end())
+        {
+            if (!ultraShadowQuality->is_boolean())
+            {
+                error = "Settings field 'ultraShadowQuality' must be a boolean";
+                return false;
+            }
+            if (ultraShadowQuality->get<bool>())
+            {
+                if (parsed.graphicsQuality != 2)
+                {
+                    error = "Ultra shadow quality requires the High compatibility setting";
+                    return false;
+                }
+                parsed.graphicsQuality = 3;
+            }
+        }
     }
     settings = parsed;
     return true;
